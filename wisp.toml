@@ -1,0 +1,8 @@
+[wisp]
+allow_wsproxy = false
+extensions = ["udp"]
+
+[stream]
+allow_multicast = false
+allow_tcp_hosts = ['(^|\.)factorio\.com$']
+block_tcp_hosts = ['.*']
