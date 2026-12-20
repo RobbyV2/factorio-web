@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Build Factorio from your game files</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="install.js" defer></script>
+<script src="build.js" defer></script>
+</head>
+<body data-state="loading">
+<main class="window">
+  <header class="bar"><h1>Build from your game files</h1><span class="grip"></span></header>
+  <div class="panel">
+    <div class="subheader" role="status">
+      <h2 data-in="loading">Starting</h2>
+      <h2 data-in="empty">Add your game archive</h2>
+      <h2 data-in="partial"><i class="dot no"></i>The Linux arm64 game is still missing</h2>
+      <h2 data-in="ready"><i class="dot ok"></i>Ready to build</h2>
+      <h2 data-in="building"><i class="dot busy"></i><span>Building <span data-text="game"></span></span></h2>
+      <h2 data-in="done"><i class="dot ok"></i><span><span data-text="game"></span> is ready</span></h2>
+      <h2 data-in="error"><i class="dot no"></i><span data-text="problem"></span></h2>
+    </div>
+    <div class="body">
+      <p data-in="empty partial" data-text="kept" hidden></p>
+      <ul class="files deep" data-in="partial ready"></ul>
+
+      <label class="drop deep" data-in="empty partial">
+        <input type="file" accept=".xz,application/x-xz" multiple>
+        <strong data-in="empty">Drop the archive here</strong>
+        <strong data-in="partial">Drop another archive here</strong>
+        <span class="btn">Choose file</span>
+        <span class="hint" data-in="empty">Factorio for Linux arm64 from your downloads on <a href="https://factorio.com">factorio.com</a>, with or without Space Age, such as <b>factorio-space-age_linux-arm64_2.1.25.tar.xz</b></span>
+      </label>
+      <section data-in="empty">
+        <h3>What happens</h3>
+        <ol class="how">
+          <li>The page reads the archive and translates the game code to WebAssembly.</li>
+          <li>Your processor compiles it in about 110&nbsp;parts, several at once. The first build takes a few minutes.</li>
+          <li>The game is stored in this browser, about 5&nbsp;GB. Play opens it from there.</li>
+        </ol>
+      </section>
+
+      <dl class="kv facts" data-in="ready">
+        <dt>Storage</dt><dd><span data-text="storage"></span><span class="meter"><i></i></span></dd>
+      </dl>
+
+      <ol class="steps" data-in="building error">
+        <li data-step="unpack"><i class="dot"></i><span>Read archive and store game data</span><span class="num"></span></li>
+        <li data-step="translate"><i class="dot"></i><span>Translate game code</span><span class="num"></span></li>
+        <li data-step="compile"><i class="dot"></i><span>Compile parts</span><span class="num"></span><div class="slots deep" hidden></div></li>
+        <li data-step="link"><i class="dot"></i><span>Link</span><span class="num"></span></li>
+        <li data-step="install"><i class="dot"></i><span>Install</span><span class="num"></span></li>
+      </ol>
+      <dl class="stats deep" data-in="building">
+        <div><dt>Elapsed</dt><dd data-text="elapsed"></dd></div>
+        <div><dt>Remaining</dt><dd data-text="remaining"></dd></div>
+      </dl>
+      <p data-in="building">Keep this tab open until the build finishes.</p>
+      <div class="alert deep" data-in="error"><p data-text="cause"></p><p data-text="advice"></p></div>
+
+      <dl class="kv facts" data-in="done">
+        <dt>Storage used</dt><dd data-text="used"></dd>
+        <dt>Built</dt><dd data-text="built"></dd>
+      </dl>
+      <p data-in="done" data-text="newer" hidden>This page has changed since the build. Rebuild from the archive to get its newest version.</p>
+      <p data-in="done">Rebuild starts again from an archive, for example after a game update. Delete removes the built game; saves and mods stay.</p>
+    </div>
+  </div>
+  <footer class="actions">
+    <button class="btn stop" data-in="partial ready" data-do="clear">Remove files</button>
+    <button class="btn stop" data-in="building" data-do="cancel">Cancel</button>
+    <button class="btn stop" data-in="done" data-do="remove">Delete</button>
+    <button class="btn stop" data-in="error" data-do="back">Back</button>
+    <button class="btn" data-in="done" data-do="again">Rebuild</button>
+    <span class="grip"></span>
+    <button class="btn go" data-in="empty partial" disabled>Build</button>
+    <button class="btn go" data-in="ready" data-do="build">Build</button>
+    <button class="btn go" data-in="building" disabled>Play</button>
+    <button class="btn go" data-in="done" data-do="play">Play</button>
+    <button class="btn go" data-in="error" data-do="build">Try again</button>
+  </footer>
+</main>
+<p class="note">Your archive and the built game stay on this device. Nothing is uploaded. <a href="licenses.txt">Licenses</a></p>
+<template id="file">
+  <li>
+    <div class="head"><i class="dot busy"></i><b></b><span class="num"></span></div>
+    <dl class="kv"></dl>
+    <p></p>
+  </li>
+</template>
+</body>
+</html>

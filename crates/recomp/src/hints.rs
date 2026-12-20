@@ -1,0 +1,368 @@
+use std::{collections::BTreeMap, fmt::Write, ops::Range};
+
+use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
+use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+
+use crate::section;
+
+// The export of branches.cpp that takes a condition and a branch index, counts and returns the condition.
+const COUNTER: &str = "count_branch";
+// The branches it has room for.
+const CAPACITY: usize = 1 << 21;
+// A side taken at most this often is unlikely: V8 moves it and the spills it needs out of the way of the other.
+const RARE: u64 = 50;
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+struct Module<'a> {
+    // the code section with its header
+    code: Range<usize>,
+    counter: Option<u32>,
+    functions: Vec<Function<'a>>,
+}
+
+struct Function<'a> {
+    index: u32,
+    // Its name and a hash of its control flow, so a profile of other code, or of the other memory width, does not apply.
+    key: String,
+    body: &'a [u8],
+    // offsets of its br_if and if instructions
+    branches: Vec<usize>,
+}
+
+impl<'a> Module<'a> {
+    // Function names come from the linker's map: the page's module has none.
+    fn parse(bytes: &'a [u8], map: &'a str) -> Result<Self> {
+        let (mut imports, mut end, mut code) = (0, 8, None);
+        let (mut counter, mut bodies) = (None, Vec::new());
+        for payload in Parser::new(0).parse_all(bytes) {
+            let payload = payload?;
+            match &payload {
+                Payload::ImportSection(r) => {
+                    for i in r.clone().into_imports() {
+                        imports += u32::from(matches!(i?.ty, TypeRef::Func(_)));
+                    }
+                }
+                Payload::ExportSection(r) => {
+                    for e in r.clone() {
+                        let e = e?;
+                        if e.kind == ExternalKind::Func && e.name == COUNTER {
+                            counter = Some(e.index);
+                        }
+                    }
+                }
+                Payload::CodeSectionStart { range, .. } => {
+                    code = Some(end..range.end);
+                }
+                Payload::CodeSectionEntry(body) => {
+                    bodies.push(body.clone());
+                    continue;
+                }
+                _ => {}
+            }
+            if let Some((_, range)) = payload.as_section() {
+                end = range.end;
+            }
+        }
+        let code = code.context("module without code")?;
+        let names = symbols(map);
+        ensure!(names.len() == bodies.len(), "the map is of another module");
+        let functions = bodies
+            .par_iter()
+            .zip(names)
+            .enumerate()
+            .map(|(i, (body, name))| {
+                let range = body.range();
+                let start = range.start;
+                let (mut branches, mut shape, mut before) = (Vec::new(), FNV_BASIS, 0);
+                for o in body.get_operators_reader()?.into_iter_with_offsets() {
+                    let (o, at) = o?;
+                    if matches!(o, Operator::BrIf { .. } | Operator::If { .. }) {
+                        branches.push(at - start);
+                    }
+                    // Opcodes below local.get are control flow. The one before a branch computes its condition.
+                    let code = u64::from(bytes[at]);
+                    if code < 0x20 {
+                        shape = (shape ^ (before << 8 | code)).wrapping_mul(FNV_PRIME);
+                    }
+                    before = code;
+                }
+                Ok(Function {
+                    index: imports + u32::try_from(i)?,
+                    key: format!("{name} {shape:x}"),
+                    body: &bytes[start..range.end],
+                    branches,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            code,
+            counter,
+            functions,
+        })
+    }
+}
+
+// Under its code section a wasm-ld map has a line per function, `file:(name)`, each followed by its symbols, further in.
+fn symbols(map: &str) -> Vec<&str> {
+    const TEXT: usize = 27;
+    map.lines()
+        .map(|line| line.get(TEXT..).unwrap_or_default())
+        .skip_while(|text| *text != "CODE")
+        .skip(1)
+        .take_while(|text| text.starts_with(' '))
+        .filter(|text| !text.starts_with(&" ".repeat(16)))
+        .map(|text| {
+            text.split_once(":(")
+                .map_or("", |(_, name)| name.trim_end_matches(')'))
+        })
+        .collect()
+}
+
+fn leb(out: &mut Vec<u8>, value: usize) -> Result<()> {
+    let mut value = u64::from(u32::try_from(value)?);
+    loop {
+        let byte = section::byte(value);
+        out.push(byte as u8);
+        if byte < 128 {
+            return Ok(());
+        }
+        value = section::rest(value);
+    }
+}
+
+fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) -> Result<()> {
+    out.push(id);
+    leb(out, body.len())?;
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+/// Pass the condition of every branch through the counter. Returns the module and, for `collect`, each function's
+/// branches.
+pub fn count(bytes: &[u8], map: &str) -> Result<(Vec<u8>, String)> {
+    let m = Module::parse(bytes, map)?;
+    let counter = m.counter.context("module without a branch counter")?;
+    let (mut code, mut key, mut next) = (Vec::new(), String::new(), 0);
+    leb(&mut code, m.functions.len())?;
+    for f in &m.functions {
+        let mut body = Vec::new();
+        let mut from = 0;
+        if f.index != counter {
+            writeln!(key, "{}\t{}", f.branches.len(), f.key)?;
+            for &at in &f.branches {
+                body.extend_from_slice(&f.body[from..at]);
+                // The immediate of i32.const is signed: a last group of zeros keeps the index positive.
+                body.push(0x41);
+                leb(&mut body, next)?;
+                if let Some(last) = body.last_mut() {
+                    *last |= 0x80;
+                }
+                body.extend([0, 0x10]);
+                leb(&mut body, counter as usize)?;
+                next += 1;
+                from = at;
+            }
+        }
+        body.extend_from_slice(&f.body[from..]);
+        leb(&mut code, body.len())?;
+        code.extend(body);
+    }
+    ensure!(next <= CAPACITY, "{next} branches exceed the counter table");
+    let mut out = bytes[..m.code.start].to_vec();
+    section(&mut out, 10, &code)?;
+    out.extend_from_slice(&bytes[m.code.end..]);
+    Ok((out, key))
+}
+
+/// A profile from the counts of a run: a line for each function that ran, with the times each branch was not taken and
+/// taken.
+pub fn collect(key: &str, counts: &[u8]) -> Result<String> {
+    let (pairs, rest) = counts.as_chunks::<16>();
+    ensure!(rest.is_empty(), "truncated branch counts");
+    let (mut out, mut from) = (String::new(), 0);
+    for line in key.lines() {
+        let (n, function) = line.split_once('\t').context("invalid branch key")?;
+        let to = from + n.parse::<usize>()?;
+        let pairs = pairs.get(from..to).context("missing branch counts")?;
+        from = to;
+        if pairs.iter().all(|p| *p == [0; 16]) {
+            continue;
+        }
+        write!(out, "{function}\t")?;
+        for p in pairs {
+            let both = u128::from_le_bytes(*p);
+            write!(out, "{}/{} ", both as u64, (both >> 64) as u64)?;
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+type Counts = Vec<[u64; 2]>;
+
+// Profiles of the same function add up.
+fn read(profile: &str) -> Result<BTreeMap<&str, Counts>> {
+    let mut all: BTreeMap<_, Counts> = BTreeMap::new();
+    for line in profile.lines() {
+        let (function, counts) = line.split_once('\t').context("invalid branch profile")?;
+        let sum = all.entry(function).or_default();
+        for (i, count) in counts.split_whitespace().enumerate() {
+            let (no, yes) = count.split_once('/').context("invalid branch count")?;
+            if i == sum.len() {
+                sum.push([0; 2]);
+            }
+            sum[i][0] += no.parse::<u64>()?;
+            sum[i][1] += yes.parse::<u64>()?;
+        }
+    }
+    Ok(all)
+}
+
+/// Add the branch hint section of the WebAssembly specification for the branches that nearly always go one way. A custom
+/// section carries no meaning for execution.
+pub fn hint(bytes: &[u8], map: &str, profile: &str) -> Result<(Vec<u8>, usize)> {
+    let m = Module::parse(bytes, map)?;
+    let counts = read(profile)?;
+    let (mut functions, mut hints, mut list) = (0, 0, Vec::new());
+    for f in &m.functions {
+        let Some(counts) = counts.get(f.key.as_str()) else {
+            continue;
+        };
+        let likely: Vec<(usize, u8)> = f
+            .branches
+            .iter()
+            .zip(counts)
+            .filter_map(|(&at, &[no, yes])| {
+                let rare = (no + yes) / RARE;
+                match (no <= rare, yes <= rare) {
+                    (true, false) => Some((at, 1)),
+                    (false, true) => Some((at, 0)),
+                    _ => None,
+                }
+            })
+            .collect();
+        if likely.is_empty() {
+            continue;
+        }
+        functions += 1;
+        hints += likely.len();
+        leb(&mut list, f.index as usize)?;
+        leb(&mut list, likely.len())?;
+        for (at, taken) in likely {
+            leb(&mut list, at)?;
+            list.extend([1, taken]);
+        }
+    }
+    const NAME: &[u8] = b"metadata.code.branch_hint";
+    let mut body = Vec::new();
+    leb(&mut body, NAME.len())?;
+    body.extend_from_slice(NAME);
+    leb(&mut body, functions)?;
+    body.extend(list);
+    let mut out = bytes[..m.code.start].to_vec();
+    section(&mut out, 0, &body)?;
+    out.extend_from_slice(&bytes[m.code.start..]);
+    Ok((out, hints))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Two functions of type [i32] -> [i32]: a br_if and an if around nops, and the counter.
+    const BRANCHES: &[u8] = &[
+        0, 0x02, 0x40, 0x20, 0, 0x0d, 0, 0x01, 0x0b, 0x20, 0, 0x04, 0x40, 0x01, 0x0b, 0x20, 0, 0x0b,
+    ];
+    const RETURN: &[u8] = &[0, 0x20, 0, 0x0b];
+    const MAP: &str = "    Addr      Off     Size Out     In      Symbol
+       -       10        6 FUNCTION
+       -       36       2a CODE
+       -       37       18         a.o:(f)
+       -       37       18                 f
+       -       4f        8         a.o:(count_branch)
+       -       4f        8                 count_branch
+       -       60       1e CUSTOM(producers)";
+
+    fn module() -> Vec<u8> {
+        let mut code = vec![2];
+        for body in [BRANCHES, RETURN] {
+            leb(&mut code, body.len()).unwrap();
+            code.extend(body);
+        }
+        let mut out = b"\0asm\x01\0\0\0".to_vec();
+        section(&mut out, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]).unwrap();
+        section(&mut out, 3, &[2, 0, 0]).unwrap();
+        section(
+            &mut out,
+            7,
+            &[&[1, 12], COUNTER.as_bytes(), &[0, 1]].concat(),
+        )
+        .unwrap();
+        section(&mut out, 10, &code).unwrap();
+        section(&mut out, 0, b"\x04tail").unwrap();
+        out
+    }
+
+    #[test]
+    fn hints_are_one_section_before_the_code() {
+        let module = module();
+        let m = Module::parse(&module, MAP).unwrap();
+        let (start, f) = (m.code.start, &m.functions[0].key);
+        let (out, hints) = hint(&module, MAP, &format!("{f}\t0/200 99/1 \ng\t5/0 \n")).unwrap();
+        assert_eq!(hints, 2);
+        let mut added = vec![25];
+        added.extend(b"metadata.code.branch_hint");
+        // one function with index 0, the br_if at 5 taken, the if at 11 not
+        added.extend([1, 0, 2, 5, 1, 1, 11, 1, 0]);
+        let mut expected = module[..start].to_vec();
+        section(&mut expected, 0, &added).unwrap();
+        expected.extend(&module[start..]);
+        assert_eq!(out, expected);
+        // even branches, other code and functions that did not run
+        for profile in [
+            format!("{f}\t60/40 50/50 \n"),
+            format!("{f}0\t0/9 0/9 \n"),
+            format!("{f}\t0/0 0/0 \n"),
+        ] {
+            assert_eq!(hint(&module, MAP, &profile).unwrap().1, 0);
+        }
+    }
+
+    #[test]
+    fn counts_become_a_profile() {
+        let (counted, key) = count(&module(), MAP).unwrap();
+        let module = module();
+        let f = &Module::parse(&module, MAP).unwrap().functions[0].key;
+        assert_eq!(key, format!("2\t{f}\n"));
+        let m = Module::parse(&counted, MAP).unwrap();
+        let call = |i| [&[0x41, 0x80 | i, 0, 0x10, 1][..]].concat();
+        for (i, &at) in m.functions[0].branches.iter().enumerate() {
+            assert!(m.functions[0].body[..at].ends_with(&call(i as u8)));
+        }
+        assert_eq!(m.functions[1].body, RETURN);
+        let counts: Vec<u8> = [3u64, 4, 5, 6]
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect();
+        assert_eq!(collect(&key, &counts).unwrap(), format!("{f}\t3/4 5/6 \n"));
+        assert_eq!(collect(&key, &[0; 32]).unwrap(), "");
+        assert!(collect(&key, &[0; 16]).is_err());
+    }
+
+    #[test]
+    fn section_lengths_are_leb128() {
+        for (value, bytes) in [
+            (0, &[0][..]),
+            (127, &[0x7f]),
+            (128, &[0x80, 1]),
+            (16384, &[0x80, 0x80, 1]),
+            (u32::MAX as usize, &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+        ] {
+            let mut out = Vec::new();
+            leb(&mut out, value).unwrap();
+            assert_eq!(out, bytes);
+        }
+    }
+}

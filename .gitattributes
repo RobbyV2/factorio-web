@@ -1,0 +1,4 @@
+third_party/SDL/** linguist-vendored upstream=https://github.com/libsdl-org/SDL/tree/829a65d769d935c4852f8159e964312c0957260a
+third_party/emsdk/** linguist-vendored upstream=https://github.com/emscripten-core/emsdk/tree/5ae2b4675db7bf3f066f9b2c74f6e45837e2c0dd
+third_party/epoxy-tls/** linguist-vendored upstream=https://github.com/MercuryWorkshop/epoxy-tls/tree/9cde724aea1a0f5e46b1c962b3d19ca1389af074
+third_party/mesa-wink/** linguist-vendored upstream=https://github.com/MercuryWorkshop/mesa-wink/tree/83a665eef4d10496044cdcc35fa69aa0b375e56e

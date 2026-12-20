@@ -6,13 +6,21 @@ Facts and repositories behind porting Factorio with Space Age to the browser.
 
 - Factorio's Linux executables are unstripped position-independent ELF files. Symbols name all but a few functions, and DWARF line tables and inlining records cover the code. Class and struct layouts are absent. The Windows build's `factorio.pdb` has full type records, and the macOS dSYM has line tables only. `just inspect` prints the details for a given build.
 - At load time the Linux builds link only glibc (`libc`, `libm`, `libresolv`, plus the `ld-linux` loader on x86-64). SDL 3, SDL_mixer 3, Wube's Lua 5.2 fork, libcurl, OpenSSL, zlib, zstd and Vorbis are compiled in. The window system, OpenGL, audio and Steam libraries are opened with `dlopen` while the game runs, and the executable loads without any of them installed.
+- Browsers without WebGPU expose no adapter and fall back to nothing. WebGL is a separate API with its own code path.
 - Linux rendering uses OpenGL 3.3. The shaders ship as GLSL 330 source in `data/core/graphics/shaders`, and some declare `samplerBuffer`, which WebGL2 lacks.
 - The arm64 Linux build, available since 2.1, uses explicit acquire and release instructions for atomics and almost no fused multiply-adds. The x86-64 build relies on x86's stronger ordering of plain memory accesses, which WebAssembly lacks, leaving arm64 as the build to translate.
 - The main menu, mod manager and save dialogs are native C++ on a modified Agui library. Lua mods can add GUI only inside a running game.
 - Multiplayer is deterministic lockstep over UDP, port 34197 by default, with its own reliability layer. A server accepts only clients of its exact version.
 - factorio.com endpoints send no CORS headers.
+- Lua mods run sandboxed without network access, so no mod can accept browser connections for a server. A wisp relay next to an unmodified server can, because it forwards UDP without reading the game's packets.
+- epoxy-server speaks wisp v2, and with it UDP, only when the client's WebSocket request names a subprotocol.
 - Wisp v2 carries TCP and UDP streams over one WebSocket. It cannot accept inbound connections, and hosting a game from a browser takes a separate relay with a public UDP port.
+- Without a config file, the Linux game reads its data from `/usr/share/factorio` and writes to `~/.factorio`, the layout of a system install.
+- Before the main menu, Space Age 2.1.25 reads 13,907 of its 17,470 data files (2,871 of 4,299 MiB), each in full. Lua, locale, fonts and 2,893 sound effects (146 MiB) come one file at a time, then all 8,827 sprite PNGs (2,725 MiB) on one loader thread per core. On the first start every PNG is read twice and the sprite bounds are cached in `crop-cache.dat` in the write directory. Music and ambient sounds load during play.
+- Emscripten's WASMFS fetch backend downloads a whole file to answer `stat`, keeps every downloaded file in worker memory, lists only files created while the program runs, and reports size 0 when offline.
+- Firefox commits every OPFS file creation and file open to disk, 20 to 50 ms each on btrfs against 0.2 to 0.4 ms in Chrome. On tmpfs both take 0.2 ms.
 - Chrome limits a WebAssembly module to 1 GiB and 1,000,000 functions. Memory64 makes memory access 10% to over 100% slower than wasm32. Firefox caps storage at 10 GiB until the user grants persistent storage.
+- Small browser compilers are practical. [browsercc](https://github.com/BertalanD/browsercc) ships a 43 MiB clang wasm binary, a 23 MiB lld binary and a 29 MiB sysroot, but documents that WASI lacks threading and C++ exceptions. [clang-in-browser](https://github.com/devtoolry/clang-in-browser) measures about 0.2 seconds for C and 1 to 2 seconds for cached-header C++ on a four-core laptop, for one translation unit without a filesystem or threads. Factorio's browser build needs the arm64 translator, 110 generated C++ translation units, Emscripten's threaded and exception-enabled runtime, SDL and Mesa-wink. `just page` assembles a page that does this: one 76 MB module holds clang and wasm-ld, everything but the game’s own code arrives compiled, and 113 parts compile on up to eight workers. In Chromium on eight cores of a Ryzen AI 9 HX 370 the whole build takes 6 minutes 44 seconds, 4 minutes 14 seconds of it compiling, with a peak of 6.0 GB.
 
 | Browser feature | Chrome | Firefox |
 |---|---|---|
@@ -22,17 +30,20 @@ Facts and repositories behind porting Factorio with Space Age to the browser.
 | WebGL2 in an OffscreenCanvas | 69 | 105 |
 | OPFS synchronous access (workers) | 102 | 111 |
 | File picker API | 86 | none |
+| WebGPU | 113, on Linux only for some GPUs | 141 on Windows, 147 on Apple silicon, off on Linux |
 
 ## Repositories
 
-Used, as submodules in `third_party/`:
+Sources included in `third_party/` (upstream revisions in [Git attributes](../.gitattributes))
 
 | Repository | Used for |
 |---|---|
-| [MercuryWorkshop/epoxy-tls](https://github.com/MercuryWorkshop/epoxy-tls) | wisp client library `wisp-mux` (MIT) and relay server `epoxy-server` (AGPL, run as a separate program) |
-| [libsdl-org/SDL](https://github.com/libsdl-org/SDL) | headers of the SDL version compiled into the game, which define the struct layouts a replacement SDL layer reproduces |
+| [MercuryWorkshop/epoxy-tls](https://github.com/MercuryWorkshop/epoxy-tls) | relay server `epoxy-server` (AGPL, run as a separate program), patched to flush each UDP datagram |
+| [libsdl-org/SDL](https://github.com/libsdl-org/SDL) | the SDL version compiled into the game, built with its Emscripten backend for the canvas, input and audio |
+| [emscripten-core/emsdk](https://github.com/emscripten-core/emsdk) | Emscripten: compiler, linker, wasm-opt, and the POSIX layer (threads on Web Workers, files on OPFS) |
+| [MercuryWorkshop/mesa-wink](https://github.com/MercuryWorkshop/mesa-wink) | Mesa's OpenGL 4.6 and GLSL compiler running on WebGPU, so the game's OpenGL calls and shaders work unchanged (MIT) |
 
-Rust crates come from crates.io, pinned in `Cargo.lock`.
+The source snapshots omit Mesa’s TensorFlow Lite test models. Rust crates come from crates.io, pinned in `Cargo.lock`. mesa-wink's build fetches and pins its own dependencies (Dawn's emdawnwebgpu and Tint).
 
 Studied for reference:
 

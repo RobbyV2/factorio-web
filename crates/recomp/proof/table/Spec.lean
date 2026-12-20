@@ -1,0 +1,190 @@
+prelude
+import Trusted.MirSemantics
+
+namespace Spec
+open Trusted.MirAst Trusted.MirSemantics
+
+abbrev Map := Nat → Nat
+abbrev Binary := Nat → Nat → Nat
+
+def write (m : Map) (key value : Nat) : Map :=
+  fun x => if x = key then value else m x
+
+def probe (advance : Map) (start n : Nat) : Nat :=
+  Nat.rec start (fun _ i => advance i) n
+
+-- n counts advances. The loop stops on the first equal or empty cell.
+-- The builder rejects duplicate keys and inserts only at an empty stop.
+def stop (path keys : Map) (a n : Nat) : Prop :=
+  (keys (path n) = a ∨ keys (path n) = 0) ∧
+  ∀ j, j < n → keys (path j) ≠ a ∧ keys (path j) ≠ 0
+
+inductive Built (path : Binary) : Map → Map → Map → Prop where
+  | empty : Built path (fun _ => 0) (fun _ => 0) (fun _ => 0)
+  | insert {target keys entries : Map} (a f n : Nat) :
+      Built path target keys entries → a ≠ 0 → a < 2^32 → f ≠ 0 →
+      stop (path a) keys a n → keys (path a n) = 0 →
+      Built path (write target a f) (write keys (path a n) a) (write entries (path a n) f)
+
+def lookup (path : Binary) (keys entries : Map) (count a result : Nat) : Prop :=
+  if a / 2^32 ≠ 0 then result = (if a / 2^32 = 0xffffffff then a % 2^32 else 0)
+  else
+    let x := a % 2^32
+    (∃ n, n < count ∧ stop (path x) keys x n) ∧
+    ∀ n, stop (path x) keys x n →
+      (keys (path x n) = 0 ↔ result = 0) ∧
+      (if keys (path x n) = x then entries (path x n) else 0) = result
+
+abbrev Select := Nat → Nat → Bool
+abbrev Guards := List (Nat × Nat) -- full guest address, callable entry
+
+-- The profile may propose any order. Each address must name the exact
+-- public entry, including its wrapper or thunk when one is present.
+def valid (target : Map) : Guards → Prop
+  | [] => True
+  | (pc,f) :: tail => target pc = f ∧ f ≠ 0 ∧ valid target tail
+
+def promote {Action : Type} (selects : Select) (call : Nat → Action)
+    (a : Nat) (fallback : Action) : Guards → Action
+  | [] => fallback
+  | (pc,f) :: tail => if selects a pc then call f else promote selects call a fallback tail
+
+-- Action can be a relation on machine state, traces and exits, including
+-- exceptions and longjmp. The fallback may already contain earlier guards.
+def preserves (selects : Select) (target : Map) (a f : Nat) : Prop :=
+  ∀ (Action : Type) (call trap : Nat → Action) (fallback : Action) (guards : Guards),
+    fallback = (if f = 0 then trap a else call f) → valid target guards →
+    promote selects call a fallback guards = fallback
+
+def correct (hash : Map) (slot tag : Binary) (selects : Select) : Prop :=
+  ∀ k : Nat, 4 ≤ k → k < 32 →
+    let count := 2^k
+    let start := fun a => tag (hash a) (32-k)
+    let advance := fun i => slot (i+1) (count-1)
+    let path := fun a => probe advance (start a)
+    (∀ i, i < count → i+1 < 2^32 ∧ advance i = (i+1) % count) ∧
+    (∀ a, a < 2^32 → hash a < 2^32 ∧ start a < count ∧ ∀ n, path a n < count) ∧
+    ∀ target keys entries, Built path target keys entries →
+      (∃ i, i < count ∧ keys i = 0) →
+      ∀ a, a < 2^64 →
+        lookup path keys entries count a (if 0xffffffff00000000 ≤ a then a % 2^32 else target a) ∧
+        ∀ f, lookup path keys entries count a f → preserves selects target a f
+
+namespace Registers
+
+abbrev Image := Fin 1024 → BitVec 8
+abbrev Bank := Nat → Image
+
+-- Distinct live contexts have private storage. Only the guard observes
+-- addresses. Calls pass the current thread's TLS pointer as their argument.
+structure Layout where
+  home : Nat → BitVec 64
+  slot : BitVec 64
+  separate : ∀ t, (home t).toNat ≠ slot.toNat
+
+def route (selects : Select) (l : Layout) (t : Nat) (incoming specialized : Bool) :=
+  let ptr := if incoming then l.slot else l.home t
+  if specialized && selects ptr.toNat l.slot.toNat then true else incoming
+
+def put {α : Type} (f : Nat → α) (t : Nat) (v : α) := fun u => if u = t then v else f u
+
+structure Context where
+  home : Bank
+  slot : Image
+  owner : Option (Nat × Nat) -- thread and claiming frame depth
+  tls : Nat → Bool
+  depth : Map
+
+def coherent (s : Context) : Prop :=
+  match s.owner with
+  | none => ∀ t, s.tls t = false
+  | some (t,n) => 0 < n ∧ n ≤ s.depth t ∧ s.tls t = true ∧ ∀ u, u ≠ t → s.tls u = false
+
+def visible (s : Context) : Bank := fun t => if s.tls t then s.slot else s.home t
+
+-- Claim and release are atomic here. An absent or mismatched TLS pointer
+-- prevents a claim. A failed switch leaves only an unowned copy.
+def enter (s : Context) (t : Nat) (eligible switched : Bool) : Context :=
+  let d := s.depth t + 1
+  let next := {s with depth := put s.depth t d}
+  if eligible && s.owner.isNone then
+    let copied := {next with slot := s.home t}
+    if switched then {copied with owner := some (t,d), tls := put s.tls t true}
+    else copied
+  else next
+
+-- A guest step supplies the complete new image. Remaining depth covers
+-- ordinary returns, unwinding to an older frame and thread exit at zero.
+def commit (s : Context) (t : Nat) (pinned : Bool) (v : Image) (remaining : Nat) : Context :=
+  let next := {s with depth := put s.depth t remaining}
+  if pinned then
+    let updated := {next with slot := v}
+    match s.owner with
+    | some (_,level) =>
+      if remaining < level then
+        {updated with home := put s.home t v, tls := put s.tls t false, owner := none}
+      else updated
+    | none => updated
+  else {next with home := put s.home t v}
+
+inductive Step where
+  | begin (t : Nat) (eligible switched : Bool)
+  | execute (t : Nat) (specialized : Bool) (image : Image) (remaining : Nat)
+
+def ordinary (s : Bank × Map) : Step → Bank × Map
+  | .begin t _ _ => (s.1,put s.2 t (s.2 t+1))
+  | .execute t _ v d => (put s.1 t v,put s.2 t d)
+
+def pinned (selects : Select) (l : Layout) (s : Context) : Step → Context
+  | .begin t w ok => enter s t w ok
+  | .execute t fast v d => commit s t (route selects l t (s.tls t) fast) v d
+
+def view (s : Context) := (visible s,s.depth)
+
+-- W can include shared memory and a trace. At each boundary the schedule
+-- chooses the next thread and effects from all public state and history.
+def run {S W : Type} (next : S → Step → S) (read : S → Bank × Map)
+    (schedule : Nat → Bank × Map → W → Step × W) (s : S) (w : W) (n : Nat) : S × W :=
+  Nat.rec (motive := fun _ => S × W) (s,w) (fun i p =>
+    let out := schedule i (read p.1) p.2
+    (next p.1 out.1,out.2)) n
+
+def ownership (selects : Select) : Prop :=
+  (∀ l t incoming fast, route selects l t incoming fast = incoming) ∧
+  (∀ s t w ready, s.owner ≠ none →
+    enter s t w ready = {s with depth := put s.depth t (s.depth t+1)}) ∧
+  (∀ s t v d, coherent s → ∀ u n, s.owner = some (u,n) →
+    let q := commit s t (s.tls t) v d
+    (t ≠ u → q.owner = s.owner ∧ q.slot = s.slot ∧ q.tls = s.tls) ∧
+    (t = u → n ≤ d → q.owner = s.owner ∧ q.slot = v ∧ q.tls = s.tls) ∧
+    (t = u → d < n → q.owner = none ∧ q.tls t = false ∧ q.home t = v)) ∧
+  ∀ (W : Type) (l : Layout) (schedule : Nat → Bank × Map → W → Step × W) bank slot world n,
+    let zero := fun _ : Nat => 0
+    let out := run (pinned selects l) view schedule ⟨bank,slot,none,fun _ => false,zero⟩ world n
+    let ref := run ordinary (fun s => s) schedule (bank,zero) world n
+    coherent out.1 ∧ (view out.1,out.2) = ref ∧
+    (∀ t u, out.1.tls t = true → out.1.tls u = true → t = u) ∧
+    (∀ t, ref.1.2 t = 0 → out.1.tls t = false ∧ out.1.home t = ref.1.1 t)
+
+end Registers
+
+noncomputable def specs : Specs :=
+  { safety := fun _ _ => True
+    property := fun program =>
+      ∃ hash slot tag selects, correct hash slot tag selects ∧ Registers.ownership selects ∧
+        (∀ a, a < 2^32 →
+          Behavior (entryProgForBody program 0) { args := [u32Val a] }
+            (.returned ⟨u32Val (hash a), ⟨[]⟩⟩)) ∧
+        (∀ h m, h < 2^32 → m < 2^32 →
+          Behavior (entryProgForBody program 1) { args := [u32Val h,u32Val m] }
+            (.returned ⟨u32Val (slot h m), ⟨[]⟩⟩)) ∧
+        (∀ h k, h < 2^32 → k < 32 →
+          Behavior (entryProgForBody program 2) { args := [u32Val h,u32Val k] }
+            (.returned ⟨u32Val (tag h k), ⟨[]⟩⟩)) ∧
+        (∀ a pc, a < 2^64 → pc < 2^64 →
+          (selects a pc = true ↔ a = pc) ∧
+          Behavior (entryProgForBody program 3)
+            { args := [scalarNatVal .i64 false a, scalarNatVal .i64 false pc] }
+            (.returned ⟨.bool (selects a pc), ⟨[]⟩⟩)) }
+
+end Spec

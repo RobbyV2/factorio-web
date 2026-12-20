@@ -1,0 +1,14 @@
+# The relay translated test programs reach this machine through: TCP and UDP to loopback only
+[server]
+bind = ["tcp", "127.0.0.1:4101"]
+
+[wisp]
+allow_wsproxy = false
+extensions = ["udp", "factorio"]
+auth_extension = "password"
+password_extension_users = {guest = "loopback"}
+host_port = 4101
+
+[stream]
+allow_hosts = ['^(localhost|127\.0\.0\.1|::1)$']
+block_hosts = ['.*']

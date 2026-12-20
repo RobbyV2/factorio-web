@@ -1,0 +1,6 @@
+[wrap-git]
+directory = dxvk
+
+url = https://github.com/MercuryWorkshop/dirk.git
+revision = f69873e5f463fcdc0d5eea30f0ec24c4327b6c31
+clone-recursive = true

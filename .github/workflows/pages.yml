@@ -1,0 +1,76 @@
+# Publishes the page that builds the game in a visitor's browser. Nothing here has a game file: `just page` links the
+# runtime for a stand-in program.
+name: Pages
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+# A push waits for the running build, and only the newest one waits.
+concurrency:
+  group: pages
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      # The image has Ninja and CMake 3.31. LLVM rejects Ubuntu's 3.28.
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison flex python3-venv
+      - name: Install just
+        run: cargo install just --locked
+      - name: Install Emscripten
+        run: just emsdk
+      - name: Name the caches
+        id: key
+        run: |
+          sdk=$(just --evaluate emsdk_version)
+          echo "llvm=llvm-$sdk-$(just --show llvm | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "wink=wink-$sdk-${{ hashFiles('third_party/mesa-wink/wink/**') }}" >> "$GITHUB_OUTPUT"
+      # LLVM takes 10,000 CPU seconds and changes only with the SDK. It is saved before anything else can fail.
+      - name: Restore LLVM
+        id: llvm
+        uses: actions/cache/restore@v6
+        with: &llvm
+          path: |
+            build/llvm/revision
+            build/llvm/bin/llvm.js
+            build/llvm/bin/llvm.wasm
+          key: ${{ steps.key.outputs.llvm }}
+      - name: Build LLVM
+        run: just llvm
+      - name: Save LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with: *llvm
+      - name: Restore Dawn
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/mesa-wink
+          key: ${{ steps.key.outputs.wink }}
+      - name: Build OpenGL for 32-bit memory
+        run: just wink
+      - name: Build OpenGL for 64-bit memory
+        run: WASM_BITS=64 just wink
+      - name: Build the page
+        run: just page
+      - name: Upload the page
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: build/page
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publish the page
+        id: deploy
+        uses: actions/deploy-pages@v5

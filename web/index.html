@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Factorio</title>
+<link rel="icon" href="icon.png">
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+canvas { display: block; width: 100%; height: 100%; }
+#status { position: fixed; inset: 0; margin: auto; width: min(90%, 32em); height: fit-content; text-align: center; font: 15px system-ui; color: #ccc; white-space: pre-line; }
+dialog { max-width: 40em; max-height: 80vh; overflow: auto; font: 14px sans-serif; color: #ddd; background: #222; border: 1px solid #555; white-space: pre-line; }
+dialog h1 { font-size: 1.2em; margin-top: 0; }
+#end { position: fixed; inset: 0; margin: auto; height: fit-content; text-align: center; font: 16px sans-serif; color: #ccc; }
+#end button { font: inherit; padding: 0.5em 1.5em; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1"></canvas>
+<div id="status">Starting Factorio</div>
+<div id="end" hidden><p></p><button onclick="location.reload()">Start again</button></div>
+<script src="main.js"></script>
+</body>
+</html>
