@@ -162,7 +162,7 @@ pub fn split(bits: u128, f: Float) -> (bool, Kind) {
     )
 }
 
-// Rounds (m + sticky) * 2^e to nearest-even; the flag reports a tiny inexact or overflowing result.
+// to nearest-even, and whether the result is tiny and inexact or overflows
 pub fn pack(m: u128, e: i32, sticky: bool, neg: bool, f: Float) -> (u128, bool) {
     let sign = (neg as u128) << (f.mant() + f.ebits());
     if m == 0 {
@@ -297,7 +297,6 @@ impl Big {
         rem as u32
     }
 
-    // The top 126 bits, the exponent of their last bit, and whether anything below was nonzero.
     fn top(&self) -> (u128, i32, bool) {
         let shift = self.bits().saturating_sub(126);
         let (limbs, bits) = ((shift / 32) as usize, shift % 32);
@@ -326,7 +325,7 @@ impl Big {
     }
 }
 
-// Exact decimal digits (ASCII, no trailing zeros) and point position p: value = 0.digits * 10^p.
+// value = 0.digits * 10^p
 pub fn decimal(m: u128, e: i32) -> (Vec<u8>, i32) {
     let mut n = Big::from(m);
     let shift = match e {
@@ -400,7 +399,6 @@ fn lower(at: &impl Fn(usize) -> u32, i: usize, word: &[u8]) -> bool {
         .all(|(k, &w)| at(i + k) | 0x20 == w as u32)
 }
 
-// Parses a C floating literal prefix; returns bits, consumed length (0 if none) and a range error.
 pub fn parse_float(at: impl Fn(usize) -> u32, f: Float) -> (u128, usize, bool) {
     let mut i = skip_space(&at);
     let neg = sign(&at, &mut i);
@@ -505,7 +503,7 @@ pub fn parse_float(at: impl Fn(usize) -> u32, f: Float) -> (u128, usize, bool) {
     (bits, k, range)
 }
 
-// glibc's TYPE_3 additive feedback generator, state seeded as by srand(1).
+// glibc's TYPE_3 generator, as seeded by srand(1)
 struct Rand {
     s: [i32; 31],
     f: usize,
@@ -545,7 +543,7 @@ impl Rand {
     }
 }
 
-// Stable like glibc's msort; unlike slice::sort_by it tolerates comparators that are not total orders.
+// glibc's msort: stable, and takes comparators that are no total order
 fn merge_sort(v: &mut [usize], tmp: &mut [usize], greater: &mut impl FnMut(usize, usize) -> bool) {
     let n = v.len();
     if n < 2 {
@@ -574,10 +572,7 @@ fn strto_int(c: &Ctx, s: u64, end: u64, base: i32, c23: bool, unsigned: bool, wi
         false => rd::<u8>(s + i as u64) as u32,
     };
     let (v, len) = match parse_int(at, base as u32, c23) {
-        Err(e) => {
-            set_errno(c, e);
-            return 0;
-        }
+        Err(e) => return or(c, Err(e), 0),
         Ok(p) => {
             let r = match unsigned {
                 true => p.unsigned(),
@@ -660,7 +655,6 @@ imports! {
         F128(strto_float(c, s, end, Float::F128))
     }
 
-    // A transfer leaving the comparison ends the sort, the array left as it was.
     fn imp_qsort[c](base: u64, n: usize, size: usize, cmp: u64) {
         let at = |i: usize| base + (i * size) as u64;
         let left = {
@@ -708,10 +702,7 @@ imports! {
                 entropy(slice_mut(buf, n));
                 0
             }
-            _ => {
-                set_errno(c, 5);
-                -1
-            }
+            _ => status(c, Err(EIO)),
         }
     }
 }

@@ -1,29 +1,35 @@
 addToLibrary({
-  // image.bin sits next to the module, as the translator wrote them
-  image_load__deps: ['$workerPoolCap', '$nodeStdio'],
 #if WASMFS
-  // Stream from Cache Storage into the reserved image range without a second full copy.
+  $imageBytes: null,
+  $imageBytes__postset: `if (!ENVIRONMENT_IS_PTHREAD) {
+    imageBytes = fetch(locateFile('image.bin')).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+  }`,
+  image_load__proxy: 'sync',
   image_load__async: 'auto',
+  image_load__deps: ['$imageBytes', '$workerPoolCap', '$workerReuse', '$nodeStdio'],
   image_load: async (at, len) => {
-    const response = await fetch(locateFile('image.bin'));
-    if (!response.ok || !response.body) return -1;
-    for await (const chunk of response.body) {
-      if (chunk.length > len) return -1;
-      HEAPU8.set(chunk, at);
-      at += chunk.length;
-      len -= chunk.length;
-    }
-    return len ? -1 : 0;
+    const image = await imageBytes;
+    imageBytes = null;
+    if (image?.byteLength != len) return -1;
+    HEAPU8.set(new Uint8Array(image), at);
+    return 0;
   },
 #else
+  image_load__deps: ['$workerPoolCap', '$workerReuse', '$nodeStdio'],
   image_load: (at, len) => {
     const image = readBinary(locateFile('image.bin'));
     if (image.length != len) return -1;
     HEAPU8.set(image, at);
     return 0;
   },
+  data_spare: () => 0,
 #endif
-  // Node reads real files; the browser module links files.cpp, whose web_mount replaces this one.
+  page_stop__sig: 'vpp',
+  page_stop__deps: ['$UTF8ToString'],
+  page_stop: (message, len) => {
+    if (!ENVIRONMENT_IS_NODE) abort(UTF8ToString(message, len));
+  },
+  // files.cpp replaces these in the page.
   web_mount: () => 0,
   web_sample: () => 0,
   game_scenes__sig: 'vpppp',
@@ -38,10 +44,9 @@ addToLibrary({
       channel.postMessage({ scene });
       channel.close();
     } catch {
-      // A hint is optional. Normal file opens request the exact pack.
     }
   },
-  // Use an installed locale, preferring the browser's region, then the same writing system (e.g. zh-HK and zh-TW).
+  // the browser's region, then the same writing system (zh-HK, zh-TW)
   game_language__sig: 'ppp',
   game_language__deps: ['$FS', '$stringToUTF8'],
   game_language: (buf, size) => {
@@ -58,8 +63,6 @@ addToLibrary({
     }
     return 0;
   },
-  // execv's new command line (argv, a NUL-ended array of strings) for a page's Module.onRestart, which starts the game
-  // with it once this one has exited. Without one, as in node, execv fails.
   game_restart__proxy: 'sync',
   game_restart__sig: 'ip',
   game_restart__deps: ['$UTF8ToString'],
@@ -74,13 +77,10 @@ addToLibrary({
     Module.onRestart(args);
     return 1;
   },
-  // Map generation can start hundreds of threads. Emscripten frees the pthread's stack
-  // on return, but its worker keeps a module instance (6 MB in Chromium). Reuse up to
-  // one worker per core during bursts, then keep the four most recently returned.
+  // Each idle worker keeps a 6 MB instance in Chromium.
   $workerPoolCap__deps: ['$PThread', '$terminateWorker', 'emscripten_num_logical_cores'],
   $workerPoolCap__postset: `{
-    // A join can publish a worker before its JSPI invocation unwinds.
-    // Acknowledge retirement on a later task, after the current microtasks.
+    // A join can publish a worker before its JSPI call unwinds, hence the later task.
     if (!ENVIRONMENT_IS_NODE && ENVIRONMENT_IS_PTHREAD) {
       self.addEventListener('message', ({ data }) => {
         if (data === 'retire') self.postMessage('retired');
@@ -122,8 +122,61 @@ addToLibrary({
     };
   }`,
   $workerPoolCap: {},
-  // Node leaves its stdout and stderr pipes non-blocking, so a write to a full pipe fails with EAGAIN and its output is
-  // lost; the guest writes them as glibc does, blocking.
+  // Emscripten returns a worker only at the join, and a save joins all its threads at the end.
+  $workerReuse__deps: ['$PThread', '$cleanupThread', '$invokeEntryPoint', '_emscripten_thread_free_data', 'pthread_self'],
+  $workerReuse__postset: `{
+    const ended = new Set();
+    const allocate = PThread.allocateUnusedWorker;
+    PThread.allocateUnusedWorker = () => {
+      const worker = allocate();
+      const receive = (data) => {
+        // late: a join was faster
+        if (!worker.pthread_ptr || data.ended != worker.runs) return;
+        ended.add(worker.pthread_ptr);
+        const free = __emscripten_thread_free_data;
+        __emscripten_thread_free_data = () => {};
+        PThread.returnWorkerToPool(worker);
+        __emscripten_thread_free_data = free;
+      };
+      if (ENVIRONMENT_IS_NODE) worker.on('message', receive);
+      else worker.addEventListener('message', ({ data }) => receive(data));
+      worker.runs = 0;
+      return worker;
+    };
+    const next = PThread.getNewWorker;
+    PThread.getNewWorker = () => {
+      const worker = next();
+      worker.runs++;
+      return worker;
+    };
+    const cleanup = cleanupThread;
+    cleanupThread = (thread) => {
+      if (ended.delete(thread)) __emscripten_thread_free_data(thread);
+      else cleanup(thread);
+    };
+    if (ENVIRONMENT_IS_PTHREAD) {
+      let runs = 0;
+      const enter = invokeEntryPoint;
+      invokeEntryPoint = (entry, arg) => {
+        runs++;
+        const leave = () => {
+          if (!_pthread_self()) postMessage({ ended: runs });
+        };
+        let result;
+        try {
+          result = enter(entry, arg);
+        } catch (e) {
+          leave();
+          throw e;
+        }
+        if (result?.then) return result.finally(leave);
+        leave();
+        return result;
+      };
+    }
+  }`,
+  $workerReuse: {},
+  // Node's pipes are non-blocking and lose output when full.
   $nodeStdio__postset: 'if (ENVIRONMENT_IS_NODE) for (const s of [process.stdout, process.stderr]) s._handle?.setBlocking?.(true);',
   $nodeStdio: {},
 });

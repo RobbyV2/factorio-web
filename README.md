@@ -2,13 +2,13 @@
 
 A project for porting Factorio (+ Space Age) to a browser by translating the game ahead of time into WebAssembly and also packaging it as an installable web app capable of joining multiplayer servers. This repository contains no game code or assets, you will need your own copy of the game.
 
-Uniquely, [Anneal](https://github.com/google/anneal) is used to [prove in Lean](crates/recomp/proof/) that low level code optimizations are valid. For example, we add a rule for skipping ARM64 register writes while provably ensuring that the game will never need them, keeping behavior identical.
+This project also contains a versatile system for optimizations to translated game code. Uniquely, for many of the optimizations, [Anneal](https://github.com/google/anneal) is used to [prove in Lean](crates/check/proof/rows/) that low level code optimizations are valid. For example, we add a rule for skipping ARM64 register writes while provably ensuring that the game will never need them, keeping behavior identical.
 
 Not affiliated with Wube Software. Factorio is a trademark of Wube Software.
 
 ![Factorio running in the browser](assets/factorio-web.gif)
 
-To play without installing anything, open [the build page](https://robbyv2.github.io/factorio-web/) and drop in your Linux arm64 archive from factorio.com. Your browser builds the game in about 7 minutes and keeps it on your device.
+To play without setting anything up, open [the build page](https://robbyv2.github.io/factorio-web/) and drop in your Linux arm64 archive from factorio.com. Your browser will build the game and store it locally.
 
 ## Linux setup
 
@@ -41,8 +41,6 @@ Place your game archives in `games/` (make sure they're the same version).
 
 Run `just extract` and then `just serve` to build and play on localhost. `just site` builds without starting the server. 
 
-[Research](research/README.md) lists the findings and repositories used in the creation of this port.
-
 The optional `just check` suite compares translated programs against AArch64 Linux under QEMU. On x86-64 Debian or Ubuntu, install `clang lld qemu-user g++-aarch64-linux-gnu libc6-dev-arm64-cross`. Set `AARCH64_PREFIX` if the cross toolchain lives outside `/usr`. `just doctor` reports test prerequisites separately.
 
 ## Profile-guided builds
@@ -51,7 +49,7 @@ The optional `just check` suite compares translated programs against AArch64 Lin
 
 ## Verifying optimizations
 
-`just prove` runs [Anneal](https://github.com/google/anneal) on the Rust code for each optimization in the proof suite. Each proof states what the game must observe before and after the change. For example, combining two comparisons must leave an inserter’s movement decision unchanged, and skipping a register write must preserve the value a later instruction reads, even across branches and loops.
+`just prove` runs [Anneal](https://github.com/google/anneal) on the Rust and C code for each optimization in the proof suite. Each proof states what the game must observe before and after the change. For example, shortening the calculation of an inserter’s arm position must leave the inserter in the same state, and skipping a register write must preserve the value a later instruction reads, even across branches and loops.
 
 Lean checks these claims for all inputs covered by their specifications. To check how the optimizations work together, `just check` runs the same programs under AArch64 Linux and WebAssembly and compares their output and exit status.
 

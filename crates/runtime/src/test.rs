@@ -1,9 +1,10 @@
 use crate::*;
 use std::boxed::Box;
 use std::ffi::CString;
+use std::string::String;
 use std::vec::Vec;
 
-// Test guest functions are host functions with the import signature.
+// Guest functions are host functions here.
 #[unsafe(no_mangle)]
 extern "C" fn guest_call(c: &mut Ctx, pc: u64) {
     let f: extern "C" fn(&mut Ctx) = unsafe { core::mem::transmute(pc as usize) };
@@ -78,6 +79,10 @@ where
     T: core::ops::Deref<Target = core::ffi::CStr>,
 {
     addr(s.as_ptr())
+}
+
+pub fn text(buf: &[u8]) -> String {
+    String::from_utf8_lossy(cstr(addr(buf.as_ptr()))).into_owned()
 }
 
 pub fn ptr<T>(v: &T) -> u64 {

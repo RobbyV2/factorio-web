@@ -1,8 +1,7 @@
 use crate::num::{Float, pack};
 use crate::*;
 
-// glibc 2.41+ rounds these correctly (CORE-MATH). The double result rounds correctly except at the
-// inputs listed, found by comparing every binary32 input against glibc (test `cr_exhaustive`).
+// where the rounded double differs from glibc (found by `cr_exhaustive`)
 const ACOSF: &[(u32, u32)] = &[(0x328885a3, 0x3fc90fdb), (0x39826222, 0x3fc907b5)];
 const ASINF: &[(u32, u32)] = &[];
 const ATANF: &[(u32, u32)] = &[(0x3d8d6b23, 0x3d8d31c3), (0xbd8d6b23, 0xbd8d31c3)];
@@ -16,7 +15,7 @@ fn cr(x: f32, f: fn(f64) -> f64, exceptions: &[(u32, u32)]) -> f32 {
     }
 }
 
-// value = m * 2^(e - 127) with the top bit of m set: a 128-bit significand for atan2f's hard cases.
+// m * 2^(e - 127), the top bit of m set
 #[derive(Clone, Copy)]
 struct Wide {
     m: u128,
@@ -132,11 +131,11 @@ fn atan2f_hard(y: f32, x: f32) -> f32 {
     if x.is_sign_negative() {
         r = PI.sub(r);
     }
-    // atan(z) < z, so landing exactly on a midpoint only means z^3/3 fell below the 128-bit precision.
+    // atan(z) < z, so a midpoint means that z^3/3 fell below 128 bits.
     f32::from_bits(pack(r.m - 1, r.e - 127, false, y.is_sign_negative(), Float::F32).0 as u32)
 }
 
-// The double result is within 2^-50 relative of atan2, so it rounds correctly unless that interval straddles a boundary.
+// within 2^-50 of atan2: right unless that interval straddles a boundary
 fn atan2f(y: f32, x: f32) -> f32 {
     let r = libm::atan2(y as f64, x as f64);
     let (lo, hi) = (
@@ -220,67 +219,86 @@ fn fmodl(x: u128, y: u128) -> u128 {
     }
 }
 
+// wasm leaves a NaN's bits open. Arm's rules, as in rt.h's nan32 and nan64.
+macro_rules! exact {
+    ($($name:ident: $t:ty, $quiet:expr;)*) => {$(
+        fn $name(r: $t, operands: &[$t]) -> $t {
+            let nans = || operands.iter().filter(|x| x.is_nan()).map(|x| x.to_bits());
+            let signaling = nans().find(|b| b & $quiet == 0);
+            if !r.is_nan() && signaling.is_none() {
+                return r;
+            }
+            let nan = signaling.or_else(|| nans().next());
+            <$t>::from_bits(nan.unwrap_or(<$t>::INFINITY.to_bits()) | $quiet)
+        }
+    )*};
+}
+exact! {
+    exact64: f64, 1 << 51;
+    exact32: f32, 1 << 22;
+}
+
 imports! {
-    fn imp_acos(x: f64) -> f64 { libm::acos(x) }
-    fn imp_asin(x: f64) -> f64 { libm::asin(x) }
-    fn imp_atan(x: f64) -> f64 { libm::atan(x) }
-    fn imp_atan2(y: f64, x: f64) -> f64 { libm::atan2(y, x) }
-    fn imp_cos(x: f64) -> f64 { libm::cos(x) }
-    fn imp_sin(x: f64) -> f64 { libm::sin(x) }
-    fn imp_tan(x: f64) -> f64 { libm::tan(x) }
-    fn imp_exp(x: f64) -> f64 { libm::exp(x) }
-    fn imp_log(x: f64) -> f64 { libm::log(x) }
-    fn imp_log10(x: f64) -> f64 { libm::log10(x) }
-    fn imp_pow(x: f64, y: f64) -> f64 { libm::pow(x, y) }
-    fn imp_hypot(x: f64, y: f64) -> f64 { libm::hypot(x, y) }
-    fn imp_fmod(x: f64, y: f64) -> f64 { libm::fmod(x, y) }
-    fn imp_nextafter(x: f64, y: f64) -> f64 { libm::nextafter(x, y) }
-    fn imp_ldexp | imp_scalbn(x: f64, n: i32) -> f64 { libm::scalbn(x, n) }
-    fn imp_acosf(x: f32) -> f32 { cr(x, libm::acos, ACOSF) }
-    fn imp_asinf(x: f32) -> f32 { cr(x, libm::asin, ASINF) }
-    fn imp_atanf(x: f32) -> f32 { cr(x, libm::atan, ATANF) }
-    fn imp_log10f(x: f32) -> f32 { cr(x, libm::log10, LOG10F) }
-    fn imp_tanf(x: f32) -> f32 { cr(x, libm::tan, TANF) }
-    fn imp_atan2f(y: f32, x: f32) -> f32 { atan2f(y, x) }
-    fn imp_hypotf(x: f32, y: f32) -> f32 { hypotf(x, y) }
-    fn imp_cosf(x: f32) -> f32 { libm::cos(x as f64) as f32 }
-    fn imp_sinf(x: f32) -> f32 { libm::sin(x as f64) as f32 }
-    fn imp_expf(x: f32) -> f32 { libm::exp(x as f64) as f32 }
-    fn imp_logf(x: f32) -> f32 { libm::log(x as f64) as f32 }
-    fn imp_powf(x: f32, y: f32) -> f32 { libm::pow(x as f64, y as f64) as f32 }
-    fn imp_fmodf(x: f32, y: f32) -> f32 { libm::fmodf(x, y) }
-    fn imp_ldexpf | imp_scalbnf(x: f32, n: i32) -> f32 { libm::scalbnf(x, n) }
+    fn imp_acos(x: f64) -> f64 { exact64(libm::acos(x), &[x]) }
+    fn imp_asin(x: f64) -> f64 { exact64(libm::asin(x), &[x]) }
+    fn imp_atan(x: f64) -> f64 { exact64(libm::atan(x), &[x]) }
+    fn imp_atan2(y: f64, x: f64) -> f64 { exact64(libm::atan2(y, x), &[x, y]) }
+    fn imp_cos(x: f64) -> f64 { exact64(libm::cos(x), &[x]) }
+    fn imp_sin(x: f64) -> f64 { exact64(libm::sin(x), &[x]) }
+    fn imp_tan(x: f64) -> f64 { exact64(libm::tan(x), &[x]) }
+    fn imp_exp(x: f64) -> f64 { exact64(libm::exp(x), &[x]) }
+    fn imp_log(x: f64) -> f64 { exact64(libm::log(x), &[x]) }
+    fn imp_log10(x: f64) -> f64 { exact64(libm::log10(x), &[x]) }
+    fn imp_pow(x: f64, y: f64) -> f64 { exact64(libm::pow(x, y), &[y, x]) }
+    fn imp_hypot(x: f64, y: f64) -> f64 { exact64(libm::hypot(x, y), &[x, y]) }
+    fn imp_fmod(x: f64, y: f64) -> f64 { exact64(libm::fmod(x, y), &[x, y]) }
+    fn imp_nextafter(x: f64, y: f64) -> f64 { exact64(libm::nextafter(x, y), &[x, y]) }
+    fn imp_ldexp | imp_scalbn(x: f64, n: i32) -> f64 { exact64(libm::scalbn(x, n), &[x]) }
+    fn imp_acosf(x: f32) -> f32 { exact32(cr(x, libm::acos, ACOSF), &[x]) }
+    fn imp_asinf(x: f32) -> f32 { exact32(cr(x, libm::asin, ASINF), &[x]) }
+    fn imp_atanf(x: f32) -> f32 { exact32(cr(x, libm::atan, ATANF), &[x]) }
+    fn imp_log10f(x: f32) -> f32 { exact32(cr(x, libm::log10, LOG10F), &[x]) }
+    fn imp_tanf(x: f32) -> f32 { exact32(cr(x, libm::tan, TANF), &[x]) }
+    fn imp_atan2f(y: f32, x: f32) -> f32 { exact32(atan2f(y, x), &[x, y]) }
+    fn imp_hypotf(x: f32, y: f32) -> f32 { exact32(hypotf(x, y), &[x, y]) }
+    fn imp_cosf(x: f32) -> f32 { exact32(libm::cos(x as f64) as f32, &[x]) }
+    fn imp_sinf(x: f32) -> f32 { exact32(libm::sin(x as f64) as f32, &[x]) }
+    fn imp_expf(x: f32) -> f32 { exact32(libm::exp(x as f64) as f32, &[x]) }
+    fn imp_logf(x: f32) -> f32 { exact32(libm::log(x as f64) as f32, &[x]) }
+    fn imp_powf(x: f32, y: f32) -> f32 { exact32(libm::pow(x as f64, y as f64) as f32, &[x, y]) }
+    fn imp_fmodf(x: f32, y: f32) -> f32 { exact32(libm::fmodf(x, y), &[x, y]) }
+    fn imp_ldexpf | imp_scalbnf(x: f32, n: i32) -> f32 { exact32(libm::scalbnf(x, n), &[x]) }
     fn imp_floorl(x: F128) -> F128 { F128(floorl(x.0)) }
     fn imp_fmodl(x: F128, y: F128) -> F128 { F128(fmodl(x.0, y.0)) }
 
     fn imp_frexp(x: f64, e: u64) -> f64 {
         let (m, n) = libm::frexp(x);
         wr(e, n);
-        m
+        exact64(m, &[x])
     }
 
     fn imp_modf(x: f64, ip: u64) -> f64 {
         let (f, i) = libm::modf(x);
-        wr(ip, i);
-        f
+        wr(ip, exact64(i, &[x]));
+        exact64(f, &[x])
     }
 
     fn imp_modff(x: f32, ip: u64) -> f32 {
         let (f, i) = libm::modff(x);
-        wr(ip, i);
-        f
+        wr(ip, exact32(i, &[x]));
+        exact32(f, &[x])
     }
 
     fn imp_sincos(x: f64, s: u64, c: u64) {
         let (sv, cv) = libm::sincos(x);
-        wr(s, sv);
-        wr(c, cv);
+        wr(s, exact64(sv, &[x]));
+        wr(c, exact64(cv, &[x]));
     }
 
     fn imp_sincosf(x: f32, s: u64, c: u64) {
         let (sv, cv) = libm::sincos(x as f64);
-        wr(s, sv as f32);
-        wr(c, cv as f32);
+        wr(s, exact32(sv as f32, &[x]));
+        wr(c, exact32(cv as f32, &[x]));
     }
 }
 
@@ -307,23 +325,6 @@ mod tests {
         fn ldexp(x: f64, e: i32) -> f64;
         fn modf(x: f64, i: *mut f64) -> f64;
         fn nextafter(x: f64, y: f64) -> f64;
-        fn sin(x: f64) -> f64;
-        fn cos(x: f64) -> f64;
-        fn tan(x: f64) -> f64;
-        fn exp(x: f64) -> f64;
-        fn log(x: f64) -> f64;
-        fn log10(x: f64) -> f64;
-        fn atan(x: f64) -> f64;
-        fn asin(x: f64) -> f64;
-        fn acos(x: f64) -> f64;
-        fn pow(x: f64, y: f64) -> f64;
-        fn atan2(y: f64, x: f64) -> f64;
-        fn hypot(x: f64, y: f64) -> f64;
-        fn sinf(x: f32) -> f32;
-        fn cosf(x: f32) -> f32;
-        fn expf(x: f32) -> f32;
-        fn logf(x: f32) -> f32;
-        fn powf(x: f32, y: f32) -> f32;
     }
 
     fn f128(r: &mut Rng) -> u128 {
@@ -366,6 +367,27 @@ mod tests {
     }
 
     #[test]
+    fn nan_results_are_those_of_arm() {
+        let mut t = T::new();
+        let (quiet, signaling) = (0xfff8_0000_0000_0abc, 0x7ff0_0000_0000_0123);
+        for (f, x, want) in [
+            (
+                imp_sin as Imp,
+                [f64::INFINITY.to_bits(), 0u64],
+                0x7ff8_0000_0000_0000u64,
+            ),
+            (imp_log, [(-1f64).to_bits(), 0], 0x7ff8_0000_0000_0000),
+            (imp_fmod, [1f64.to_bits(), 0], 0x7ff8_0000_0000_0000),
+            (imp_exp, [quiet, 0], quiet),
+            (imp_fmod, [quiet, signaling], signaling | 1 << 51),
+            (imp_pow, [2f64.to_bits(), quiet], quiet),
+        ] {
+            t.run(f, &[], &x.map(u128::from), &[]);
+            assert_eq!(t.c.v[0] as u64, want);
+        }
+    }
+
+    #[test]
     fn exact_functions_like_glibc() {
         let mut r = Rng(23);
         let mut t = T::new();
@@ -396,69 +418,6 @@ mod tests {
             }));
             assert!(same64(rd(ptr(&*i)), hi));
         }
-    }
-
-    #[test]
-    #[ignore = "prints how often the remaining functions agree with glibc"]
-    fn agreement_rates() {
-        type D = unsafe extern "C" fn(f64) -> f64;
-        type F = unsafe extern "C" fn(f32) -> f32;
-        let mut r = Rng(29);
-        let ds: [(&str, Imp, D, f64); 9] = [
-            ("sin", imp_sin, sin, 100.0),
-            ("cos", imp_cos, cos, 100.0),
-            ("tan", imp_tan, tan, 100.0),
-            ("exp", imp_exp, exp, 700.0),
-            ("log", imp_log, log, 1e6),
-            ("log10", imp_log10, log10, 1e6),
-            ("atan", imp_atan, atan, 100.0),
-            ("asin", imp_asin, asin, 1.0),
-            ("acos", imp_acos, acos, 1.0),
-        ];
-        let mut t = T::new();
-        for (name, ours, host, scale) in ds {
-            let n = 1_000_000;
-            let hits = (0..n).filter(|_| {
-                let x = (r.next() as f64 / u64::MAX as f64 * 2.0 - 1.0) * scale;
-                t.d(ours, &[x]).to_bits() == unsafe { host(x) }.to_bits()
-            });
-            std::println!("{name}: {:.4}%", 100.0 * hits.count() as f64 / n as f64);
-        }
-        let fs: [(&str, Imp, F, f32); 4] = [
-            ("sinf", imp_sinf, sinf, 100.0),
-            ("cosf", imp_cosf, cosf, 100.0),
-            ("expf", imp_expf, expf, 80.0),
-            ("logf", imp_logf, logf, 1e6),
-        ];
-        for (name, ours, host, scale) in fs {
-            let n = 1_000_000;
-            let hits = (0..n).filter(|_| {
-                let x = (r.next() as f32 / u64::MAX as f32 * 2.0 - 1.0) * scale;
-                t.f(ours, &[x]).to_bits() == unsafe { host(x) }.to_bits()
-            });
-            std::println!("{name}: {:.4}%", 100.0 * hits.count() as f64 / n as f64);
-        }
-        let n = 1_000_000;
-        let (mut p, mut pf, mut a2, mut h) = (0, 0, 0, 0);
-        for _ in 0..n {
-            let (x, y) = (
-                r.next() as f64 / u64::MAX as f64 * 10.0,
-                (r.next() as f64 / u64::MAX as f64 - 0.5) * 40.0,
-            );
-            p += (t.d(imp_pow, &[x, y]).to_bits() == unsafe { pow(x, y) }.to_bits()) as u32;
-            pf += (t.f(imp_powf, &[x as f32, y as f32]).to_bits()
-                == unsafe { powf(x as f32, y as f32) }.to_bits()) as u32;
-            a2 += (t.d(imp_atan2, &[y, x - 5.0]).to_bits()
-                == unsafe { atan2(y, x - 5.0) }.to_bits()) as u32;
-            h += (t.d(imp_hypot, &[y, x]).to_bits() == unsafe { hypot(y, x) }.to_bits()) as u32;
-        }
-        std::println!(
-            "pow {:.4}% powf {:.4}% atan2 {:.4}% hypot {:.4}%",
-            100.0 * p as f64 / n as f64,
-            100.0 * pf as f64 / n as f64,
-            100.0 * a2 as f64 / n as f64,
-            100.0 * h as f64 / n as f64
-        );
     }
 
     fn same(a: f32, b: f32) -> bool {

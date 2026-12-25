@@ -1,0 +1,2 @@
+Tiles _ZN7Surface21collideWithTileCommonERK11BoundingBoxS2_RK13CollisionMask
+GetTile _ZN9TileProxy7getTileE12TilePosition

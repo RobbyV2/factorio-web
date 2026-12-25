@@ -15,18 +15,14 @@ use anyhow::{Context, Result, anyhow, ensure};
 use flate2::Crc;
 use inotify::{EventMask, Inotify, WatchMask};
 
-// The game's caches of sprite crops and atlases in its write-data directory, ~/.factorio on the page.
+use crate::node;
+
 const CACHES: [&str; 2] = ["crop-cache.dat", "atlas-cache.dat"];
 const PROTOTYPES: &str = "data-cache.dat";
-// A native start to the main menu takes 30-60 s; a native error dialog on Xvfb would wait forever.
+// A start takes 30-60 s. An error dialog on Xvfb would wait forever.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-/// Makes the sprite and prototype caches the page installs and lists the data files the game reads up to its
-/// main menu once they exist, in the order it opens them. The native game of the host runs on `data` with the page's
-/// `config` under xvfb-run twice: the first start writes the caches, the second loads them, which checks that the game
-/// takes them (it rewrites a cache it rejects or extends). Writes out/home/.factorio/<cache>, out/reads.txt and
-/// out/config.ini, the native config, which names the executable and the data and leaves the step out while they
-/// and the page's config stay the same. Returns whether it ran the game.
+/// Starts the native game twice: the second start checks that it takes the first one's caches.
 pub fn cache(exe: &Path, data: &Path, config: &Path, out: &Path) -> Result<bool> {
     let text =
         fs::read_to_string(config).with_context(|| format!("reading {}", config.display()))?;
@@ -60,7 +56,15 @@ pub fn cache(exe: &Path, data: &Path, config: &Path, out: &Path) -> Result<bool>
     fs::create_dir_all(&home)?;
     fs::write(&stamp, native(&fs::canonicalize(&run)?))?;
 
-    start(&exe, &stamp, || Ok(()))?;
+    let game = || {
+        let mut game = Command::new("xvfb-run");
+        game.args(["-a", "-s", "-screen 0 1280x720x24"])
+            .arg(&exe)
+            .arg("--config")
+            .arg(&stamp);
+        game
+    };
+    start(game(), Duration::ZERO, || Ok(()))?;
     let made = |c: &str| {
         fs::metadata(run.join(c))
             .and_then(|m| Ok((m.len(), m.modified()?)))
@@ -72,6 +76,29 @@ pub fn cache(exe: &Path, data: &Path, config: &Path, out: &Path) -> Result<bool>
         .then(|| made(PROTOTYPES))
         .transpose()?;
 
+    let (reads, scripts) = watch(&data, game())?;
+    for (c, before) in CACHES.iter().zip(before) {
+        ensure!(
+            made(c)? == before,
+            "the game rewrote its {c} on the start that loads it"
+        );
+        fs::rename(run.join(c), home.join(c))?;
+    }
+    if prototype.try_exists()? {
+        if Some(made(PROTOTYPES)?) == generated
+            && let Some(bytes) = rebase(&fs::read(&prototype)?, &data, scripts)
+        {
+            fs::write(home.join(PROTOTYPES), bytes)?;
+        } else {
+            fs::remove_file(prototype)?;
+            eprintln!("Skipping incompatible prototype cache. The game will rebuild it.");
+        }
+    }
+    fs::write(out.join("reads.txt"), reads.join("\n") + "\n")?;
+    Ok(true)
+}
+
+fn watch(data: &Path, game: Command) -> Result<(Vec<String>, HashSet<PathBuf>)> {
     let mut inotify = Inotify::init()?;
     let mut dirs = HashMap::new();
     let mut scripts = HashSet::new();
@@ -90,7 +117,7 @@ pub fn cache(exe: &Path, data: &Path, config: &Path, out: &Path) -> Result<bool>
         dirs.insert(inotify.watches().add(&dir, WatchMask::OPEN)?, rel);
     }
     let (mut reads, mut seen, mut buffer) = (Vec::new(), HashSet::new(), vec![0; 1 << 16]);
-    start(&exe, &stamp, || {
+    start(game, Duration::ZERO, || {
         loop {
             let events = match inotify.read_events(&mut buffer) {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -113,31 +140,10 @@ pub fn cache(exe: &Path, data: &Path, config: &Path, out: &Path) -> Result<bool>
             }
         }
     })?;
-    drop(inotify);
-    for (c, before) in CACHES.iter().zip(before) {
-        ensure!(
-            made(c)? == before,
-            "the game rewrote its {c} on the start that loads it"
-        );
-        fs::rename(run.join(c), home.join(c))?;
-    }
-    if prototype.try_exists()? {
-        if Some(made(PROTOTYPES)?) == generated
-            && let Some(bytes) = rebase(&fs::read(&prototype)?, &data, scripts)
-        {
-            fs::write(home.join(PROTOTYPES), bytes)?;
-        } else {
-            fs::remove_file(prototype)?;
-            eprintln!("Skipping incompatible prototype cache. The game will rebuild it.");
-        }
-    }
-    fs::write(out.join("reads.txt"), reads.join("\n") + "\n")?;
-    Ok(true)
+    Ok((reads, scripts))
 }
 
-// The game records each Lua source as a length-prefixed absolute path and its CRC32.
-// Only rewrite entries that match the installed tree exactly. The game still validates
-// its own mod list, settings and source checksums before accepting the serialized data.
+// The game records each Lua source as a length, its absolute path and its CRC32.
 fn rebase(mut src: &[u8], data: &Path, mut scripts: HashSet<PathBuf>) -> Option<Vec<u8>> {
     const ROOT: &[u8] = b"/usr/share/factorio/";
     let dir = data.as_os_str().as_bytes();
@@ -179,14 +185,176 @@ fn rebase(mut src: &[u8], data: &Path, mut scripts: HashSet<PathBuf>) -> Option<
     scripts.is_empty().then_some(out)
 }
 
-// Starts the game with a config, without a display or sound, to its main menu and ends it. `poll` runs at least every
-// 50 ms meanwhile.
-fn start(exe: &Path, config: &Path, mut poll: impl FnMut() -> Result<()>) -> Result<()> {
-    let mut game = Command::new("xvfb-run")
-        .args(["-a", "-s", "-screen 0 1280x720x24"])
-        .arg(exe)
-        .arg("--config")
-        .arg(config)
+const SHADERS: [&str; 2] = ["shaders", "shaders64"];
+
+pub fn record(
+    exe: &Path,
+    out: &Path,
+    memory32: Option<&Path>,
+    memory64: Option<&Path>,
+) -> Result<()> {
+    let modules = [memory32, memory64].into_iter().zip(SHADERS);
+    let pages = modules.filter_map(|(m, name)| Some((name, m?)));
+    for (i, (name, module)) in pages.enumerate() {
+        let page = Page { module, exe, out };
+        if i == 0 {
+            page.sprites()?;
+        }
+        page.shaders(name)?;
+    }
+    Ok(())
+}
+
+struct Page<'a> {
+    module: &'a Path,
+    exe: &'a Path,
+    out: &'a Path,
+}
+
+impl Page<'_> {
+    fn start(&self, run: &Path, backend: &str, env: &[(&str, &OsStr)]) -> Result<()> {
+        fs::create_dir_all(run)?;
+        // The native run read the same data at the same paths.
+        let from = CACHES.map(|name| (name, "home/.factorio"));
+        for (name, dir) in from.into_iter().chain([(PROTOTYPES, "run")]) {
+            let (from, to) = (self.out.join(dir).join(name), run.join(name));
+            if from.exists() && !to.exists() {
+                fs::copy(from, to)?;
+            }
+        }
+        let text = fs::read_to_string(self.out.join("config.ini"))?;
+        let data = format!("{}/", setting(&text, "read-data=")?);
+        let write = setting(&text, "write-data=")?;
+        let config = run.join("config.ini");
+        let line = |dir: &str| format!("write-data={dir}\n");
+        let run = fs::canonicalize(run)?;
+        fs::write(
+            &config,
+            text.replace(&line(write), &line(&run.to_string_lossy())),
+        )?;
+        let mut game = node();
+        game.arg("--experimental-wasm-jspi")
+            .arg(self.module.canonicalize()?)
+            .arg(backend)
+            .arg(self.exe.canonicalize()?)
+            .arg("--config")
+            .arg(&config)
+            .env("HOME", &run)
+            .env("SDL_VIDEO_DRIVER", "dummy")
+            .env("SPRITES_DATA", data)
+            .env("READS", self.out.join("reads.txt").canonicalize()?)
+            .envs(env.iter().copied());
+        // The first menu frames build the pipelines a scene draws with.
+        start(
+            game,
+            Duration::from_secs(if backend == "webgpu" { 8 } else { 0 }),
+            || Ok(()),
+        )
+    }
+
+    // A second start uses the record and has to upload the same bytes to every texture.
+    fn sprites(&self) -> Result<()> {
+        let (kept, part) = (self.out.join("start"), self.out.join("start.part"));
+        if part.exists() {
+            fs::remove_dir_all(&part)?;
+        }
+        let run = part.join("run");
+        fs::create_dir_all(&run)?;
+        let part = fs::canonicalize(part)?;
+        let uploads = |variable: &str| -> Result<Vec<String>> {
+            let textures = run.join("textures");
+            self.start(
+                &run,
+                "webgl2",
+                &[
+                    (variable, part.join("sprites").as_os_str()),
+                    (
+                        "TEXTURES",
+                        fs::canonicalize(&run)?.join("textures").as_os_str(),
+                    ),
+                ],
+            )?;
+            let mut lines: Vec<_> = fs::read_to_string(&textures)?
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            fs::remove_file(textures)?;
+            Ok(lines)
+        };
+        let decoded = uploads("RECORD_SPRITES")?;
+        ensure!(
+            part.join("sprites").exists(),
+            "the game recorded no sprites"
+        );
+        let replayed = uploads("SPRITES")?;
+        ensure!(!decoded.is_empty(), "the game uploaded no textures");
+        let lost = |from: &[String], to: &[String]| {
+            let lines: HashSet<_> = to.iter().collect();
+            let lost: Vec<_> = from.iter().filter(|l| !lines.contains(l)).collect();
+            format!(
+                "{} of {}, such as {:?}",
+                lost.len(),
+                from.len(),
+                lost.first()
+            )
+        };
+        ensure!(
+            decoded == replayed,
+            "textures differ when the game takes its sprites from the record: missing {}, new {}",
+            lost(&decoded, &replayed),
+            lost(&replayed, &decoded),
+        );
+        fs::remove_dir_all(run)?;
+        if kept.exists() {
+            for name in SHADERS.iter().filter(|name| kept.join(name).exists()) {
+                fs::rename(kept.join(name), part.join(name))?;
+            }
+            fs::remove_dir_all(&kept)?;
+        }
+        fs::rename(part, kept)?;
+        Ok(())
+    }
+
+    // They hold for one build of wink, whose name heads the file.
+    fn shaders(&self, name: &str) -> Result<()> {
+        let wasm = fs::read(self.module.with_extension("wasm"))?;
+        let kept = fs::canonicalize(self.out)?.join("start");
+        let file = kept.join(name);
+        if let Ok(old) = fs::read(&file)
+            && let Some((head, rest)) = old.split_at_checked(20)
+            && let Some(name) = rest.get(..u32::from_le_bytes(head[16..].try_into()?) as usize)
+            && wasm.windows(name.len()).any(|w| w == name)
+        {
+            return Ok(());
+        }
+        let run = self.out.join("shaders.part");
+        self.start(
+            &run,
+            "webgpu",
+            &[
+                ("SHADERS", file.as_os_str()),
+                ("SPRITES", kept.join("sprites").as_os_str()),
+            ],
+        )?;
+        ensure!(
+            fs::metadata(&file).is_ok_and(|m| m.len() > 0),
+            "the game translated no shaders"
+        );
+        fs::remove_dir_all(run)?;
+        Ok(())
+    }
+}
+
+fn setting<'a>(config: &'a str, key: &str) -> Result<&'a str> {
+    config
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .with_context(|| format!("the cache's config has no {key}"))
+}
+
+fn start(mut game: Command, rest: Duration, mut poll: impl FnMut() -> Result<()>) -> Result<()> {
+    let mut game = game
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("EGL_PLATFORM")
@@ -196,8 +364,8 @@ fn start(exe: &Path, config: &Path, mut poll: impl FnMut() -> Result<()>) -> Res
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .context("running xvfb-run")?;
-    let stdout = game.stdout.take().context("no output from xvfb-run")?;
+        .context("starting the game")?;
+    let stdout = game.stdout.take().context("no output from the game")?;
     let (lines, log) = mpsc::channel();
     let reader = thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -224,7 +392,10 @@ fn start(exe: &Path, config: &Path, mut poll: impl FnMut() -> Result<()>) -> Res
             }
         }
     };
-    // xvfb-run, Xvfb and the game share the process group; the game's output ends when it has quit.
+    // The game, xvfb-run and Xvfb share the process group.
+    if reached.is_ok() {
+        thread::sleep(rest);
+    }
     unsafe { libc::kill(-(game.id() as i32), libc::SIGTERM) };
     game.wait()?;
     let _ = reader.join();

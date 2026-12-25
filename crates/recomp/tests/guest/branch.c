@@ -81,13 +81,13 @@ __asm__(".globl pair\n.type pair, %function\npair:\n"
         " add x0, x0, x1, lsl #2\n sub x0, x0, x2, lsl #3\n eor x0, x0, x16\n"
         " add x0, x0, x17\n ret\n.size observe_pair, .-observe_pair\n");
 
-// Observe frame bytes immediately after return. Modes 0 and 1 restore the entry state
+// Observe the result immediately after return. Modes 0 and 1 restore the entry state
 // except for a live result. Mode 2 follows a store and mode 3 adjusts the result after
 // dismantling the frame. Both must keep the ordinary epilogue.
 u64 probe_frame(u64 mode);
 __asm__(".globl probe_frame\n.type probe_frame, %function\nprobe_frame:\n"
         " stp x29, x30, [sp, #-32]!\n stp x20, x19, [sp, #16]\n mov x19, #7\n mov x20, #11\n"
-        " mov x1, x0\n bl early\n ldp x2, x3, [sp, #-16]\n add x0, x0, x2\n add x0, x0, x3, lsl #4\n"
+        " mov x1, x0\n bl early\n add x0, x0, x19\n add x0, x0, x20, lsl #4\n"
         " ldp x20, x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n.size probe_frame, .-probe_frame\n"
         ".type early, %function\nearly:\n"
         " sub sp, sp, #48\n stp x29, x30, [sp]\n str x21, [sp, #16]\n stp x20, x19, [sp, #32]\n"
@@ -159,8 +159,42 @@ __attribute__((noinline)) static i32 signed_cases(i32 x) {
   return r;
 }
 
+// The address of the jump table is set outside the loop.
+__attribute__((noinline)) static u64 interpret(const u8 *code) {
+  u64 a = 1, b = 0;
+  for (;;) {
+    switch (*code++) {
+    case 0: return a ^ b;
+    case 1: a += b; break;
+    case 2: b = a * 3; break;
+    case 3: a ^= b >> 2; break;
+    case 4: b -= 7; break;
+    case 5: a = a << 5 | a >> 59; break;
+    case 6: b += *code++; break;
+    case 7: acc += a; a = b; b = acc; break;
+    case 8: a = ~a; break;
+    case 9: a -= b >> 1; break;
+    case 10: b *= b; break;
+    case 11: a |= b << 3; break;
+    case 12: b += a >> 7; break;
+    case 13: a ^= 0x55; break;
+    default: b ^= 0x9e37; break;
+    }
+  }
+}
+
+#define CASES case 0: return x + 9; case 1: return x * 5; case 2: return x << 3; case 3: return fib(x & 3); case 4: return x ^ 77; \
+  case 5: return x - 1; case 6: return acc + x; case 7: return ~x; case 8: return x % 7; case 9: return x | 0x100;
+// The index is masked again behind the comparison, and lies on the stack over it.
+__attribute__((noinline)) static u64 masked(u64 x) { switch ((u8)x) { CASES } return 1; }
+__attribute__((noinline, optnone)) static u64 spilled(u64 x) { switch (x) { CASES } return 2; }
+
 int main(void) {
   u64 h = 0;
+  static const u8 program[] = {2, 1, 3, 6, 200, 4, 5, 7, 8, 9, 1, 2, 77, 5, 12, 10, 11, 255, 3, 8, 13, 14, 7, 6, 0, 1, 0};
+  hex("interpret", interpret(program));
+  for (u64 i = 0; i < 12; i++) h = h * 31 + masked(OPAQUE(i + 256 * i)) + spilled(OPAQUE(i));
+  hex("masked, spilled", h);
   for (u64 i = 0; i < 20; i++) h = h * 31 + dense(OPAQUE(i));
   hex("dense", h);
   for (int i = -20; i < 40; i++) h = h * 31 + (u64)small(OPAQUE(i));

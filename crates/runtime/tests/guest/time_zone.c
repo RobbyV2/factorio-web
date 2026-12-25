@@ -1,5 +1,4 @@
-// Local time from 1972 to 2100 in the zone TZ names, around every change of its UTC offset too. Zone names are left
-// out: glibc reads abbreviations from tzdata, the browser has only offsets.
+// No zone names: the browser has only offsets.
 #include <errno.h>
 #include <stdio.h>
 #include <sys/time.h>

@@ -184,7 +184,7 @@ fn build(src: &Path, dir: &Path, trace: bool) -> Result<(PathBuf, PathBuf), Fail
     let cxx = src.extension().is_some_and(|e| e == "cc");
     let exe = dir.join(name);
     ok(support::aarch64(if cxx { "clang++" } else { "clang" })
-        .args(["-pthread", "-static-libgcc"])
+        .args(["-pthread", "-static-libgcc", "-gmlt"])
         .args(cxx.then_some("-static-libstdc++"))
         .arg(src)
         .args(["-Wl,--as-needed", "-lresolv"])
@@ -209,11 +209,20 @@ fn build(src: &Path, dir: &Path, trace: bool) -> Result<(PathBuf, PathBuf), Fail
         );
         fs::write(dir.join("tick.cpuprofile"), samples)?;
     }
-    translate_into(&program, &out, trace, runtime()?, registers.then_some(dir))?;
+    let stats = translate_into(
+        &program,
+        &out,
+        trace,
+        runtime()?,
+        registers.then_some(dir),
+        &Default::default(),
+    )?;
     if registers {
         let c = fs::read_to_string(out.join("f0000.c"))?;
         assert!(c.contains("TAIL(plain_"));
     }
+    // the counts of shared_ptr and the guards of statics
+    assert!(name != "atomics" || stats.narrowed > 0);
     ok(&mut just(&["_link", out.to_str().ok_or("bad path")?]))?;
     Ok((exe, out))
 }
@@ -274,6 +283,7 @@ fn compare(
             .arg(out.join("main.js"))
             .arg(&exe)
             .envs(env.clone())
+            .env("FORK_BESIDE_THREADS", "1")
             .envs(tz.map(|tz| ("TZ", tz))),
     )?;
     let log = String::from_utf8_lossy(&got.stderr);
@@ -374,7 +384,10 @@ fn main() -> ExitCode {
         .expect("reading tests/guest");
     sources.retain(|p| {
         p.extension().is_some_and(|e| e == "c" || e == "cc")
-            && (memory64() || !p.ends_with("memory64.c"))
+            && (memory64()
+                || !p
+                    .file_stem()
+                    .is_some_and(|s| s.to_string_lossy().ends_with("memory64")))
     });
     sources.sort();
     let trials = sources

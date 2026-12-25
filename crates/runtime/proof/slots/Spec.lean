@@ -13,13 +13,13 @@ def live (c : Cell) : Prop :=
 
 def address (f : Nat → Nat) (c : Cell) := f c.1 + c.2
 
--- Inverse from the packed address, independent of the placement function.
+-- independent of the placement function
 def decode (a : Nat) : Cell :=
   let within := a % 262144
   let part := within % 131072
   (part / 256 + 512 * (a / 262144), part % 256 + 131072 * (within / 131072))
 
--- None reads and leaves the state untouched. Some b writes one byte.
+-- none reads, some b writes one byte.
 def after {α : Type} [DecidableEq α] (key : Cell → α) (initial : α → Byte)
     (events : Events) (n : Nat) : α → Byte :=
   Nat.rec (motive := fun _ => α → Byte) initial

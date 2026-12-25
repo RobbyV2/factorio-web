@@ -103,6 +103,8 @@ __attribute__((noinline)) static u64 rethrower(u64 depth, u64 *trail) {
 
 static u8 tls[256] __attribute__((aligned(64)));
 
+extern "C" __attribute__((weak, noinline)) u64 catches(u64 v) { return v; }
+
 int main(void) {
   __asm__ volatile("msr tpidr_el0, %0" : : "r"(tls));
   u64 h = 0, trail = 0;
@@ -122,5 +124,7 @@ int main(void) {
   }
   hex("throw", h);
   hex("trail", trail);
+  hex("thrown", catches(OPAQUE(3)));
+  hex("returned", catches(OPAQUE(0)));
   return 3;
 }

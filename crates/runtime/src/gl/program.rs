@@ -47,7 +47,6 @@ impl Programs {
             self.stages.remove(&shader);
             return;
         }
-        // The generated table owns the strings for the module's lifetime.
         let source = unsafe { CStr::from_ptr(pair.cast()) };
         self.stages.insert(
             shader,
@@ -72,7 +71,7 @@ impl Programs {
 
     fn unlink(&mut self, program: u32) {
         if let Some(pair) = self.pairs.remove(&program) {
-            unsafe { (mesa().unwrap().DeleteProgram)(pair.program) }
+            unsafe { raw!(DeleteProgram(pair.program)) }
         }
     }
 
@@ -83,7 +82,8 @@ impl Programs {
         let stage = |id| {
             self.stages
                 .get(&id)
-                .filter(|s| s.compiled)
+                // Emscripten forgets the name of a deleted shader
+                .filter(|s| s.compiled && !s.deleted)
                 .map(|s| s.source)
         };
         let (vertex, source) = match (stage(a)?.to_bytes(), stage(b)?.to_bytes()) {
@@ -91,41 +91,45 @@ impl Programs {
             ([_, ..], []) => (b, stage(a)?),
             _ => return None,
         };
-        let m = mesa().unwrap();
         let linked = |p| {
             let mut ok = 0i32;
-            unsafe { (m.GetProgramiv)(p, LINK_STATUS, (&raw mut ok).cast()) };
+            unsafe { raw!(GetProgramiv(p, LINK_STATUS, (&raw mut ok).cast())) };
             ok != 0
         };
         if !linked(program) {
             return None;
         }
-        let shader = unsafe { (m.CreateShader)(FRAGMENT_SHADER) };
+        let shader = unsafe { raw!(CreateShader(FRAGMENT_SHADER)) };
         if shader == 0 {
             return None;
         }
-        let pair = unsafe { (m.CreateProgram)() };
+        let pair = unsafe { raw!(CreateProgram()) };
         if pair == 0 {
-            unsafe { (m.DeleteShader)(shader) };
+            unsafe { raw!(DeleteShader(shader)) };
             return None;
         }
         let src = source.as_ptr();
         unsafe {
-            (m.ShaderSource)(shader, 1, (&raw const src).cast_mut().cast(), null_mut());
-            (m.CompileShader)(shader);
-            (m.AttachShader)(pair, vertex);
-            (m.AttachShader)(pair, shader);
-            (m.LinkProgram)(pair);
-            (m.DetachShader)(pair, vertex);
-            (m.DetachShader)(pair, shader);
-            (m.DeleteShader)(shader);
+            raw!(ShaderSource(
+                shader,
+                1,
+                (&raw const src).cast_mut().cast(),
+                null_mut()
+            ));
+            raw!(CompileShader(shader));
+            raw!(AttachShader(pair, vertex));
+            raw!(AttachShader(pair, shader));
+            raw!(LinkProgram(pair));
+            raw!(DetachShader(pair, vertex));
+            raw!(DetachShader(pair, shader));
+            raw!(DeleteShader(shader));
         }
         if linked(pair) {
-            let loc = |p, name: &CStr| unsafe { (m.GetUniformLocation)(p, name.as_ptr() as P) };
+            let loc = |p, name: &CStr| unsafe { raw!(GetUniformLocation(p, name.as_ptr() as P)) };
             let original = [loc(program, c"tex1"), loc(program, c"lut")];
             let locations = [loc(pair, c"tex1"), loc(pair, c"lut"), loc(pair, c"atlas2")];
             let blocks = [program, pair]
-                .map(|p| unsafe { (m.GetUniformBlockIndex)(p, c"vsConstants".as_ptr() as P) });
+                .map(|p| unsafe { raw!(GetUniformBlockIndex(p, c"vsConstants".as_ptr() as P)) });
             if !original.contains(&-1) && !locations.contains(&-1) && !blocks.contains(&u32::MAX) {
                 return Some(Pair {
                     program: pair,
@@ -136,13 +140,13 @@ impl Programs {
                 });
             }
         }
-        unsafe { (m.DeleteProgram)(pair) };
+        unsafe { raw!(DeleteProgram(pair)) };
         None
     }
 }
 
 pub(super) extern "C" fn compile_shader(shader: u32) {
-    unsafe { (mesa().unwrap().CompileShader)(shader) }
+    unsafe { raw!(CompileShader(shader)) }
     STATE.with(|s| {
         if let Some(stage) = s.programs.stages.get_mut(&shader) {
             stage.compiled = true;
@@ -151,12 +155,12 @@ pub(super) extern "C" fn compile_shader(shader: u32) {
 }
 
 pub(super) extern "C" fn attach_shader(program: u32, shader: u32) {
-    unsafe { (mesa().unwrap().AttachShader)(program, shader) }
+    unsafe { raw!(AttachShader(program, shader)) }
     STATE.with(|s| s.programs.attached.entry(program).or_default().push(shader));
 }
 
 pub(super) extern "C" fn detach_shader(program: u32, shader: u32) {
-    unsafe { (mesa().unwrap().DetachShader)(program, shader) }
+    unsafe { raw!(DetachShader(program, shader)) }
     STATE.with(|s| {
         if let Some(ids) = s.programs.attached.get_mut(&program) {
             ids.retain(|&id| id != shader);
@@ -166,7 +170,7 @@ pub(super) extern "C" fn detach_shader(program: u32, shader: u32) {
 }
 
 pub(super) extern "C" fn delete_shader(shader: u32) {
-    unsafe { (mesa().unwrap().DeleteShader)(shader) }
+    unsafe { raw!(DeleteShader(shader)) }
     STATE.with(|s| {
         if let Some(stage) = s.programs.stages.get_mut(&shader) {
             stage.deleted = true;
@@ -176,7 +180,7 @@ pub(super) extern "C" fn delete_shader(shader: u32) {
 }
 
 pub(super) extern "C" fn link_program(program: u32) {
-    unsafe { (mesa().unwrap().LinkProgram)(program) }
+    unsafe { raw!(LinkProgram(program)) }
     STATE.with(|s| {
         s.programs.unlink(program);
         if let Some(pair) = s.programs.link(program) {
@@ -186,7 +190,7 @@ pub(super) extern "C" fn link_program(program: u32) {
 }
 
 pub(super) extern "C" fn delete_program(program: u32) {
-    unsafe { (mesa().unwrap().DeleteProgram)(program) }
+    unsafe { raw!(DeleteProgram(program)) }
     STATE.with(|s| {
         s.programs.unlink(program);
         s.programs.attached.remove(&program);
@@ -195,13 +199,12 @@ pub(super) extern "C" fn delete_program(program: u32) {
 }
 
 pub(super) extern "C" fn use_program(program: u32) {
-    unsafe { (mesa().unwrap().UseProgram)(program) }
+    unsafe { raw!(UseProgram(program)) }
     STATE.with(|s| s.programs.current = program);
 }
 
 pub(super) extern "C" fn uniform_1i(location: i32, v: i32) {
-    let m = mesa().unwrap();
-    unsafe { (m.Uniform1i)(location, v) }
+    unsafe { raw!(Uniform1i(location, v)) }
     STATE.with(|s| {
         let current = s.programs.current;
         let Some(pair) = s.programs.pairs.get_mut(&current) else {
@@ -216,24 +219,23 @@ pub(super) extern "C" fn uniform_1i(location: i32, v: i32) {
         pair.units[i] = v;
         if pair.valid() {
             unsafe {
-                (m.UseProgram)(pair.program);
-                (m.Uniform1i)(pair.locations[0], pair.units[0]);
-                (m.Uniform1i)(pair.locations[1], pair.units[1]);
-                (m.Uniform1i)(pair.locations[2], EXTRA as i32);
-                (m.UseProgram)(current);
+                raw!(UseProgram(pair.program));
+                raw!(Uniform1i(pair.locations[0], pair.units[0]));
+                raw!(Uniform1i(pair.locations[1], pair.units[1]));
+                raw!(Uniform1i(pair.locations[2], EXTRA as i32));
+                raw!(UseProgram(current));
             }
         }
     });
 }
 
 pub(super) extern "C" fn uniform_block_binding(program: u32, index: u32, binding: u32) {
-    let m = mesa().unwrap();
-    unsafe { (m.UniformBlockBinding)(program, index, binding) }
+    unsafe { raw!(UniformBlockBinding(program, index, binding)) }
     STATE.with(|s| {
         if let Some(pair) = s.programs.pairs.get(&program)
             && pair.blocks[0] == index
         {
-            unsafe { (m.UniformBlockBinding)(pair.program, pair.blocks[1], binding) }
+            unsafe { raw!(UniformBlockBinding(pair.program, pair.blocks[1], binding)) }
         }
     });
 }

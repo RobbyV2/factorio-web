@@ -1,9 +1,7 @@
-// Emscripten converts 'p' arguments to JS numbers. Calls back into Wasm take native-width pointers.
+// Emscripten passes 'p' arguments as numbers. Calls back take native-width pointers.
 addToLibrary({
-  // by session (net.rs): the game's, and the relay settings' check of another relay
   $netSockets: [],
-  // 0 once the WebSocket opens, 1 for an address that is not a WebSocket URL, 2 when the browser refuses it: ws:// from
-  // an HTTPS page.
+  // 1: no WebSocket URL, 2: refused, as ws:// from an HTTPS page
   net_open__sig: 'ipp',
   net_open__deps: ['$netSockets', '$UTF8ToString', 'malloc', 'net_input', 'net_close'],
   net_open: (id, url) => {
@@ -28,7 +26,6 @@ addToLibrary({
     socket.onclose = () => receive(0, 0);
     return 0;
   },
-  // Ends a session whose events no longer reach the runtime.
   net_close__sig: 'vp',
   net_close__deps: ['$netSockets'],
   net_close: (id) => {
@@ -41,7 +38,6 @@ addToLibrary({
   net_send__sig: 'vppp',
   net_send__deps: ['$netSockets'],
   net_send: (id, p, n) => netSockets[id].send(HEAPU8.slice(p, p + n)),
-  // Whether the page takes `url` as the relay (web/main.js), which it keeps for later visits.
   net_relay__proxy: 'sync',
   net_relay__sig: 'ip',
   net_relay__deps: ['$UTF8ToString'],

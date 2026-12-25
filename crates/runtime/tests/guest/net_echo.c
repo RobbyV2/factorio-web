@@ -1,5 +1,4 @@
-// Needs UDP and TCP echo servers on localhost port ECHO_PORT, nothing on ECHO_PORT + 1, UDP port HOST_PORT free, and,
-// translated, a relay at WISP_URL that reaches the servers and leases HOST_PORT.
+// Needs echo servers on ECHO_PORT, nothing on ECHO_PORT + 1 and HOST_PORT free.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,7 +25,7 @@ static unsigned sum(const unsigned char *b, size_t n) {
   return s;
 }
 
-// 8 MiB in 64 KiB sends outruns the relay's buffer of 128 DATA packets, so its CONTINUE packets pace the sender
+// outruns the relay's buffer of 128 DATA packets
 static unsigned char out[1 << 23], in[1 << 23];
 
 static void udp(const char *port) {
@@ -52,7 +51,6 @@ static void udp(const char *port) {
   close(u);
 }
 
-// Two peers send first to the same socket.
 static void host(int port) {
   int server = socket(AF_INET, SOCK_DGRAM, 0);
   struct sockaddr_in dest = {.sin_family = AF_INET, .sin_port = htons(port)};

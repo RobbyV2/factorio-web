@@ -1,5 +1,3 @@
-// Builds the game from the visitor's archive: reads it, translates, compiles, links and installs, each in worker.js.
-// An interrupted build goes on from what the build's folder in OPFS holds.
 const scope = new URL('..', location.href).href;
 const find = (selector) => document.querySelector(selector);
 const all = (selector) => document.querySelectorAll(selector);
@@ -16,17 +14,19 @@ function show(state) {
   for (const e of all('[data-in]')) e.hidden = !e.dataset.in.split(' ').includes(state) || (e.dataset.text && !e.textContent);
 }
 
-// Memory64 as in the site's service worker: a shared memory with a 16 GiB maximum.
+// A shared memory of 16 GiB validates only with Memory64.
 const bits = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 6, 1, 7, 0, 128, 128, 16])) ? 64 : 32;
-// A compile takes up to 400 MB. Where the browser does not tell the memory, allow for 8 GB.
+// A compile takes up to 400 MB.
 const count = Math.max(1, Math.min(navigator.hardwareConcurrency, navigator.deviceMemory ?? 8));
-// The module and the caches of the first start. The game's data grows by 3% out of the archive.
+// The module and the first caches. Out of the archive the data grows by 3%.
 const made = 1.1e9;
 const need = (archive) => archive.size * 1.03 + made;
 
 let kit, tools, job, running;
-// All that a compiled part depends on. A page that changes only in other ways goes on with the parts it finds.
-const origin = () => JSON.stringify([bits, kit.modules, kit.kits[bits].compile, kit.kits[bits].placement, kit.kits[bits].files['libruntime.a']]);
+const origin = (game) => {
+  const { compile, placement, files } = kit.kits[bits];
+  return JSON.stringify([bits, kit.modules, compile, placement, files['libruntime.a'], kit.optimizations[game.version]]);
+};
 const files = new Map();
 
 const own = encodeURIComponent(new URL(scope).pathname);
@@ -35,8 +35,7 @@ const folder = async (create) => (await storage('.build')).getDirectoryHandle(ow
 const drop = async (kind) => (await storage(kind)).removeEntry(own, { recursive: true })
   .catch((e) => { if (e.name != 'NotFoundError') throw e; });
 
-// One tab at a time plays or builds: the game keeps its files open, and a build its parts. Firefox reports an error that
-// leaves the callback as uncaught.
+// Firefox reports an error that leaves the callback as uncaught.
 const alone = async (work) => {
   const error = await navigator.locks.request('factorio', { ifAvailable: true }, (lock) => (
     lock ? work().then(() => null, (e) => e) : new Error('Factorio is open in another tab. Close it first.')));
@@ -49,7 +48,6 @@ async function saveJob() {
   await writer.close();
 }
 
-// A worker answers one call at a time. Everything else it posts is progress.
 class Task {
   constructor(signal, progress) {
     signal?.throwIfAborted();
@@ -155,7 +153,6 @@ function mark(name, state, number) {
   if (number != null) row.querySelector('.num').textContent = number;
 }
 
-// Runs a step with its row in the list, which then shows how long it took.
 async function timed(name, work) {
   const start = performance.now();
   mark(name, 'busy');
@@ -176,11 +173,11 @@ async function build(file, game, signal, progress) {
   const known = file == job || (job?.name == file.name && job.size == file.size && job.modified == file.lastModified);
   if (!known) {
     await drop('.build');
-    job = { origin: origin(), name: file.name, size: file.size, modified: file.lastModified, game };
+    job = { origin: origin(game), name: file.name, size: file.size, modified: file.lastModified, game };
     await saveJob();
   }
 
-  // The executable comes first in the archive and is translated while the data is still being read.
+  // The executable comes first in the archive.
   let found;
   const executable = new Promise((resolve) => (found = resolve));
   const unpacked = job.unpacked && job.parts
@@ -195,7 +192,6 @@ async function build(file, game, signal, progress) {
       job.unpacked = true;
       await saveJob();
     });
-  // A failed read ends the build at once, whatever the other steps are doing.
   await Promise.all([unpacked, make()]);
   await timed('install', () => once('install', [scope, kit.shell, {
     kit: kit.id, game: { ...game }, built: Date.now(),
@@ -207,13 +203,13 @@ async function build(file, game, signal, progress) {
     if (job.parts) mark('translate', 'ok');
     else {
       job.parts = await timed('translate', async () => (
-        once('translate', [scope, module, await executable, link.files['libruntime.a'], navigator.hardwareConcurrency])));
+        once('translate', [scope, module, await executable, link.files['libruntime.a'], kit.optimizations[game.version], navigator.hardwareConcurrency])));
       await saveJob();
     }
 
-    // The largest parts first, so that none is left to finish alone.
+    // The largest first, so that none is left to finish alone.
     const parts = Object.keys(job.parts).filter((name) => /\.c$/.test(name)).sort((a, b) => job.parts[b] - job.parts[a]);
-    const sources = parts.filter((name) => /^f\d/.test(name)).sort();
+    const sources = parts.filter((name) => /^f[\d_]/.test(name)).sort();
     const placed = link.placement && job.parts['placement.rsp'] > 0;
     const objects = [...parts, 'shaders.c'].map((name) => name + '.o').concat(placed ? 'placement.o' : []);
     await timed('compile', async () => {
@@ -274,12 +270,11 @@ async function build(file, game, signal, progress) {
       await task.run('link', scope, link, args, objects);
       task.worker.terminate();
       URL.revokeObjectURL(url);
-      await once('glue', [scope, module, link.glue]);
+      await once('glue', [scope, module, link.glue, navigator.hardwareConcurrency]);
     });
   }
 }
 
-// The archive takes as long as its unread part, the compiler as long as its parts share the workers.
 function remaining(progress) {
   const seconds = (performance.now() - progress.start) / 1000;
   const left = [progress.read ? (seconds * (1 - progress.read)) / progress.read : 0];
@@ -311,7 +306,7 @@ async function start() {
     signal.addEventListener('abort', () => reject(signal.reason));
   });
   failed.catch(() => {});
-  // Persistent storage has the larger quota. Firefox asks the player for it, so only when the build would not fit.
+  // Firefox asks the player, so only when the build would not fit.
   const { quota = 0, usage = 0 } = await navigator.storage.estimate();
   if (!job && quota - usage < need(file)) await navigator.storage.persist().catch(() => {});
   const screen = await navigator.wakeLock?.request('screen').catch(() => null);
@@ -355,7 +350,6 @@ const opened = async () => {
   return site && { site, about: await (await caches.match(scope + 'build/built.json', { cacheName: site }))?.json() };
 };
 
-// Shows the installed game, or what an interrupted build left.
 async function installed() {
   const game = await opened();
   if (!game?.about) return kept();
@@ -373,13 +367,12 @@ async function kept() {
   try {
     const work = await folder(false);
     job = JSON.parse(await (await (await work.getFileHandle('job.json')).getFile()).text());
-    if (job.origin != origin()) job = null;
+    if (job.origin != origin(job.game)) job = null;
   } catch {
     job = null;
   }
   text('kept', '');
   if (job?.unpacked && job.parts && !files.size) {
-    // Nothing more is read from the archive.
     files.set(job.name, { file: job, game: job.game });
   } else if (job) {
     text('kept', `An interrupted build of ${job.name} is kept. Choose the same archive again to go on with it.`);
@@ -417,7 +410,7 @@ async function begin() {
   if (!navigator.serviceWorker || !WebAssembly.Suspending || !navigator.storage?.getDirectory) {
     throw new Error('This page builds and stores the game with service workers, JavaScript promise integration and private file storage. This browser, or a private window of it, lacks one of them.');
   }
-  // The site's service worker isolates the page across origins, which threads need, once it controls the page.
+  // Threads need the isolation that the service worker adds.
   const registration = await navigator.serviceWorker.register('../sw.js', { updateViaCache: 'none' });
   if (!crossOriginIsolated) {
     if (navigator.serviceWorker.controller) throw new Error('The browser did not isolate this page across origins.');

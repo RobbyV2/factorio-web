@@ -1,0 +1,1 @@
+Text literal.c trunc_s_i32_f64 trunc_s_i32_f32 snan64 snan32 nannm64 nannm32 fmaxnm64 fmaxnm32 fminnm64 fminnm32 cond cc csub64 csub32 cadd64 cadd32 cand64 cand32 cfcmp64 cfcmp32 fcmp64 fcmp32 add64 add32 nz64 nz32 packed_flags literal_csub64 literal_csub32 literal_cadd64 literal_cadd32 literal_cfcmp64 literal_cfcmp32

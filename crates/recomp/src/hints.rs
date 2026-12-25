@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt::Write, ops::Range};
 
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
-use wasmparser::{ExternalKind, Operator, Parser, Payload, TypeRef};
+use wasmparser::{ExternalKind, FunctionBody, Operator, Parser, Payload, TypeRef};
 
 use crate::section;
 
@@ -72,7 +72,7 @@ impl<'a> Module<'a> {
             .par_iter()
             .zip(names)
             .enumerate()
-            .map(|(i, (body, name))| {
+            .map(|(i, (body, (_, name)))| {
                 let range = body.range();
                 let start = range.start;
                 let (mut branches, mut shape, mut before) = (Vec::new(), FNV_BASIS, 0);
@@ -105,7 +105,7 @@ impl<'a> Module<'a> {
 }
 
 // Under its code section a wasm-ld map has a line per function, `file:(name)`, each followed by its symbols, further in.
-fn symbols(map: &str) -> Vec<&str> {
+pub(crate) fn symbols(map: &str) -> Vec<(&str, &str)> {
     const TEXT: usize = 27;
     map.lines()
         .map(|line| line.get(TEXT..).unwrap_or_default())
@@ -114,13 +114,14 @@ fn symbols(map: &str) -> Vec<&str> {
         .take_while(|text| text.starts_with(' '))
         .filter(|text| !text.starts_with(&" ".repeat(16)))
         .map(|text| {
-            text.split_once(":(")
-                .map_or("", |(_, name)| name.trim_end_matches(')'))
+            text.trim()
+                .split_once(":(")
+                .map_or(("", ""), |(file, name)| (file, name.trim_end_matches(')')))
         })
         .collect()
 }
 
-fn leb(out: &mut Vec<u8>, value: usize) -> Result<()> {
+pub(crate) fn leb(out: &mut Vec<u8>, value: usize) -> Result<()> {
     let mut value = u64::from(u32::try_from(value)?);
     loop {
         let byte = section::byte(value);
@@ -132,11 +133,42 @@ fn leb(out: &mut Vec<u8>, value: usize) -> Result<()> {
     }
 }
 
-fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) -> Result<()> {
+pub(crate) fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) -> Result<()> {
     out.push(id);
     leb(out, body.len())?;
     out.extend_from_slice(body);
     Ok(())
+}
+
+/// The module with each function body as `edit` makes it.
+pub(crate) fn rewrite(
+    bytes: &[u8],
+    mut edit: impl FnMut(&FunctionBody) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    // the code section with its header
+    let (mut end, mut old, mut code) = (8, 0..0, Vec::new());
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload?;
+        match &payload {
+            Payload::CodeSectionStart { count, range, .. } => {
+                old = end..range.end;
+                leb(&mut code, *count as usize)?;
+            }
+            Payload::CodeSectionEntry(body) => {
+                let body = edit(body)?;
+                leb(&mut code, body.len())?;
+                code.extend(body);
+            }
+            _ => {}
+        }
+        if let Some((_, range)) = payload.as_section() {
+            end = range.end;
+        }
+    }
+    let mut out = bytes[..old.start].to_vec();
+    section(&mut out, 10, &code)?;
+    out.extend_from_slice(&bytes[old.end..]);
+    Ok(out)
 }
 
 /// Pass the condition of every branch through the counter. Returns the module and, for `collect`, each function's
@@ -144,9 +176,9 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) -> Result<()> {
 pub fn count(bytes: &[u8], map: &str) -> Result<(Vec<u8>, String)> {
     let m = Module::parse(bytes, map)?;
     let counter = m.counter.context("module without a branch counter")?;
-    let (mut code, mut key, mut next) = (Vec::new(), String::new(), 0);
-    leb(&mut code, m.functions.len())?;
-    for f in &m.functions {
+    let (mut key, mut next, mut functions) = (String::new(), 0, m.functions.iter());
+    let out = rewrite(bytes, |_| {
+        let f = functions.next().context("more code than functions")?;
         let mut body = Vec::new();
         let mut from = 0;
         if f.index != counter {
@@ -166,13 +198,9 @@ pub fn count(bytes: &[u8], map: &str) -> Result<(Vec<u8>, String)> {
             }
         }
         body.extend_from_slice(&f.body[from..]);
-        leb(&mut code, body.len())?;
-        code.extend(body);
-    }
+        Ok(body)
+    })?;
     ensure!(next <= CAPACITY, "{next} branches exceed the counter table");
-    let mut out = bytes[..m.code.start].to_vec();
-    section(&mut out, 10, &code)?;
-    out.extend_from_slice(&bytes[m.code.end..]);
     Ok((out, key))
 }
 

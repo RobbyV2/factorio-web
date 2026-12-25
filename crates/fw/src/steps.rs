@@ -1,15 +1,14 @@
 #![cfg(target_family = "wasm")]
-//! The steps of a build in the browser that this workspace does itself. web/build/worker.js calls them on a thread of
-//! its own, passing files in memory from `alloc`, and takes what they make through `write`.
+//! What web/build/worker.js calls: files come in through `alloc`, results leave through `write`.
 use std::{
     io::{self, BufReader, Read},
     slice, str,
 };
 
-use anyhow::{Error, Result};
-use recomp::Program;
+use anyhow::{Error, Result, bail};
+use recomp::{Optimizations, Program};
 
-// Both suspend the step until the worker is done. A failed write ends it with the worker's error.
+// Both suspend the step. A failed write ends it.
 #[link(wasm_import_module = "page")]
 unsafe extern "C" {
     fn page_read(buf: *mut u8, len: usize) -> usize;
@@ -43,7 +42,6 @@ fn bytes(at: *const u8, len: usize) -> &'static [u8] {
     unsafe { slice::from_raw_parts(at, len) }
 }
 
-/// Memory for one input, kept until the instance ends.
 #[unsafe(no_mangle)]
 extern "C" fn alloc(len: usize) -> *mut u8 {
     vec![0; len].leak().as_mut_ptr()
@@ -62,23 +60,59 @@ extern "C" fn unpack() {
     finish(assets::unpack::unpack(archive(), &mut put))
 }
 
+fn share(threads: usize) -> Result<()> {
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .use_current_thread()
+        .build_global()?)
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn translate(
     exe: *const u8,
     exe_len: usize,
     runtime: *const u8,
     runtime_len: usize,
+    optimizations: *const u8,
+    optimizations_len: usize,
     threads: usize,
 ) {
     let run = || {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .use_current_thread()
-            .build_global()?;
+        share(threads)?;
         let runtime = recomp::defined(bytes(runtime, runtime_len))?;
-        let program = Program::parse(bytes(exe, exe_len))?;
-        recomp::translate(&program, &mut put, false, &runtime, None)?;
-        Ok(())
+        let exe = bytes(exe, exe_len);
+        let optimizations = match bytes(optimizations, optimizations_len) {
+            [] => Optimizations::default(),
+            bundle => Optimizations::new(bundle, exe)?,
+        };
+        let program = Program::parse(exe)?;
+        let stats = recomp::translate(&program, &mut put, false, &runtime, None, &optimizations)?;
+        let checked = match &stats.optimizations.checked {
+            Some(text) if *text != stats.text => bail!("not the translation that was checked"),
+            Some(_) => "checked",
+            None => "not checked",
+        };
+        let report = format!("{}, translation {checked}", stats.optimizations);
+        put("optimizations", report.as_bytes())
+    };
+    finish(run())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn settle(
+    wasm: *const u8,
+    wasm_len: usize,
+    map: *const u8,
+    map_len: usize,
+    threads: usize,
+) {
+    let run = || {
+        share(threads)?;
+        let map = str::from_utf8(bytes(map, map_len))?;
+        put(
+            "game.wasm",
+            &recomp::open::settle(bytes(wasm, wasm_len), map)?.0,
+        )
     };
     finish(run())
 }

@@ -1,5 +1,6 @@
 prelude
 import Trusted.MirSemantics
+import Lists
 
 namespace Spec
 open Trusted.MirAst Trusted.MirSemantics
@@ -102,10 +103,12 @@ def extrema : Prop :=
       | .quiet, .number => unordered a b = y
       | _, .quiet => unordered a b = x
 
+-- `Lists.groups`, which the translator writes: each group of float instructions in the C of this build agrees with its list. A list says of
+-- every result whether the group tests it, and `sinks` chose those tests.
 noncomputable def specs : Specs :=
   { safety := fun _ _ => True
     property := fun program =>
-      extrema ∧ ∃ step : Step,
+      extrema ∧ Lists.groups ∧ Group.Alike Rt.Fmt.D 64 ∧ Group.Alike Rt.Fmt.S 32 ∧ ∃ step : Step,
         (∀ p a r, Behavior (entryProgForBody program 0)
           { args := [word p, word a, word r] }
           (.returned ⟨word (step p a r), ⟨[]⟩⟩)) ∧

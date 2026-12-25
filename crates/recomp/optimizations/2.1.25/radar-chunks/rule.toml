@@ -1,0 +1,19 @@
+# Every tick a 50th of the chunks near radars is queued for charting, and the queue emptied. A chunk whose
+# last change is older than its chart leaves it with nothing but a new chart tick. When that holds for these chunks and for all
+# that wait already, no limit stops the emptying and nothing depends on its order, so they get their tick without the queue.
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
+[functions]
+_ZN3Map13runUpdateTickEP10LuaContext = "652c36b4c8142ebd68262e6fb5d66bde0df5c53ef26343bdb3b62c0f5f3b4628"
+_ZN5Chart19requestToChartChunkERK13ChunkPositionNS_8PriorityE = "9f0e926f8af47a498faed0dff39f79dccc64f1ef9e2271ba19d9b9b760fd3dc3"
+_ZN5Chart27requestToChartChunkInternalERK13ChunkPositionNS_8PriorityE = "40e2399f033876b2106ee18fc354c30da343d5f3b138e0c82797d716fbabad00"
+_ZN38ChartRequestsByPriorityMappingIterator16eraseAndIncreaseEm = "04076811b66dac2630606d0b8271e8ebad29ec9744622808f98381cb619296b5"
+
+[[edit]]
+function = "_ZN3Map13runUpdateTickEP10LuaContext"
+at = 0x21d4
+insert = "renew.h"
+
+[[edit]]
+function = "_ZN3Map13runUpdateTickEP10LuaContext"
+at = 0x21f4
+insert = "renewed: "

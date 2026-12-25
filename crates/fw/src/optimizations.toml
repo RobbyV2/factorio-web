@@ -1,0 +1,268 @@
+# all but the rules of crates/recomp/optimizations/, which have their tags in rule.toml
+[registers-in-locals]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "download-size", "fewer-instructions", "safe-relaxed", "differs-in-unused-memory"]
+files = ["crates/check/proof/rows", "crates/recomp/src/frame.rs", "crates/recomp/src/lift.rs", "crates/recomp/src/sem.rs", "crates/recomp/src/sem/bank.rs"]
+
+[flags-from-operands]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/check/proof/rows", "crates/recomp/proof/condition", "crates/recomp/proof/deferred", "crates/recomp/src/rt.h", "crates/recomp/src/sem.rs"]
+
+[one-nan-test-per-run]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions", "needs-a-profile"]
+files = ["crates/recomp/proof/nan_guard", "crates/recomp/proof/open", "crates/recomp/src/open.rs", "crates/recomp/src/sem/arithmetic.rs"]
+
+[whole-vector-floats]
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/recomp/src/rt.h"]
+
+[short-float-helpers]
+tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/recomp/proof/condition", "crates/recomp/src/rt.h"]
+
+[doubles-in-scalar-locals]
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions", "needs-a-profile"]
+files = ["crates/recomp/src/sem.rs"]
+
+[divisions-written-back]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/recomp/proof/quotient", "crates/recomp/src/sem/arithmetic.rs", "crates/recomp/src/sem/division.rs"]
+
+[offsets-in-the-access]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/recomp/proof/offset", "crates/recomp/src/lift.rs", "crates/recomp/src/sem.rs"]
+
+[plain-loads-and-stores]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/recomp/proof/access", "crates/recomp/src/program.rs", "crates/recomp/src/sem.rs"]
+
+[paired-saves]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions", "needs-a-profile"]
+files = ["crates/check/proof/rows", "crates/recomp/src/sem.rs"]
+
+[returns-without-epilogue]
+tags = ["proven-in-part", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work", "needs-a-profile"]
+files = ["crates/check/proof/rows", "crates/recomp/src/sem/frame.rs"]
+
+[typed-leaf-calls]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/check/proof/rows", "crates/recomp/src/sem.rs"]
+
+[inlined-callees]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions", "needs-a-profile"]
+files = ["crates/check/proof/rows", "crates/recomp/src/lift.rs", "crates/recomp/src/profile.rs"]
+
+[guarded-calls]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "skips-work", "needs-a-profile"]
+files = ["crates/check/proof/rows", "crates/recomp/proof/table", "crates/recomp/src/calls.cpp", "crates/recomp/src/profile.rs", "crates/recomp/src/sem.rs"]
+
+[hashed-call-table]
+tags = ["proven-in-part", "tested-in-all-cases", "tested-by-checksum", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/recomp/proof/table", "crates/recomp/src/lift.rs"]
+
+[jumps-by-table-index]
+tags = ["proven-in-part", "tested-in-all-cases", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions", "download-size"]
+files = ["crates/check/proof/rows", "crates/check/src/table.rs", "crates/recomp/src/lift.rs", "crates/recomp/src/sem.rs"]
+
+[shared-call-table-entries]
+tags = ["proven-in-part", "tested-in-all-cases", "tested-by-checksum", "memory-use", "better-layout"]
+files = ["crates/recomp/proof/group", "crates/recomp/src/lift.rs", "crates/recomp/src/rt.h"]
+
+[fixed-registers]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "drawing", "fewer-instructions", "needs-a-profile"]
+files = ["crates/recomp/proof/table", "crates/recomp/src/lift.rs", "crates/recomp/src/profile.rs", "crates/runtime/src/start.rs"]
+
+[prefetches]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "reads-ahead"]
+files = ["crates/recomp/proof/prefetch", "crates/recomp/src/sem/prefetch.rs"]
+
+[hot-functions-together]
+tags = ["tested-by-checksum", "tested-in-multiplayer", "game-update", "better-layout", "needs-a-profile"]
+files = ["crates/recomp/src/lift.rs", "crates/recomp/src/profile.rs"]
+
+[branch-hints]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "better-layout", "needs-a-profile"]
+files = ["crates/recomp/proof/section", "crates/recomp/src/branches.cpp", "crates/recomp/src/hints.rs"]
+
+[entities-in-update-order]
+tags = ["proven-in-part", "tested-by-checksum", "tested-in-multiplayer", "game-update", "better-layout", "64-bit-only"]
+files = ["crates/recomp/proof/occupancy", "crates/recomp/src/archive.h", "crates/recomp/src/groups.h", "crates/recomp/src/placement.cpp", "crates/recomp/src/placement.rs", "crates/runtime/src/references.rs"]
+
+[short-lived-blocks-apart]
+tags = ["tested-by-checksum", "memory-use", "better-layout", "64-bit-only", "needs-a-profile"]
+files = ["crates/recomp/src/placement.cpp", "crates/recomp/src/placement.rs"]
+
+[stripped-module]
+tags = ["tested-byte-for-byte", "download-size", "done-at-build-time"]
+files = ["justfile"]
+
+[merged-sprite-draws]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-pixel-for-pixel", "tested-by-planted-mistakes", "drawing", "merges-calls"]
+files = ["crates/assets/src/lib.rs", "crates/runtime/proof/batch", "crates/runtime/src/geometry.rs", "crates/runtime/src/gl/program.rs", "crates/runtime/src/gl/sprites.rs"]
+
+[remembered-sprite-inputs]
+tags = ["proven-in-part", "tested-pixel-for-pixel", "drawing", "skips-work"]
+files = ["crates/runtime/proof/quads", "crates/runtime/src/gl/sprites.rs"]
+
+[known-quad-indices]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-planted-mistakes", "drawing", "skips-work"]
+files = ["crates/runtime/proof/quads", "crates/runtime/src/geometry.rs"]
+
+[late-uploads]
+tags = ["tested-byte-for-byte", "tested-pixel-for-pixel", "tested-by-planted-mistakes", "drawing", "skips-work", "merges-calls"]
+files = ["crates/runtime/src/geometry.rs", "crates/runtime/src/gl.rs"]
+
+[gl-answers-kept]
+tags = ["tested-byte-for-byte", "tested-pixel-for-pixel", "drawing", "skips-work", "safe-relaxed", "differs-in-draw-times"]
+files = ["crates/runtime/src/gl.rs", "crates/runtime/src/gl/sprites.rs"]
+
+[bounded-draws]
+tags = ["tested-byte-for-byte", "tested-pixel-for-pixel", "drawing", "merges-calls", "webgpu-only"]
+files = ["crates/runtime/src/gl.rs", "third_party/mesa-wink/src/mesa/main/glthread_draw.c"]
+
+[first-vertex-shading]
+tags = ["tested-pixel-for-pixel", "drawing", "skips-work", "webgpu-only"]
+files = ["crates/runtime/src/gl.rs"]
+
+[merged-buffer-writes]
+tags = ["tested-byte-for-byte", "drawing", "merges-calls", "webgpu-only"]
+files = ["third_party/mesa-wink/src/gallium/drivers/gex_wgpu/gex_wgpu_screen.c"]
+
+[textures-set-with-the-draw]
+tags = ["tested-pixel-for-pixel", "drawing", "merges-calls", "webgpu-only"]
+files = ["third_party/mesa-wink/src/gallium/drivers/gex_wgpu/gex_wgpu_screen.c", "third_party/mesa-wink/src/gallium/targets/wink-wasm/library_wink.js"]
+
+[queued-compressed-uploads]
+tags = ["tested-pixel-for-pixel", "loading", "skips-work", "webgpu-only"]
+files = ["crates/runtime/src/gl/textures.rs", "third_party/mesa-wink/src/mesa/glapi/glapi/gen/marshal_generated_c.py", "third_party/mesa-wink/src/mesa/main/glthread.c"]
+
+[one-error-check-for-all-sprites]
+tags = ["tested-in-play", "loading", "skips-work"]
+files = ["crates/runtime/src/game.rs"]
+
+[fewer-frames-while-loading]
+tags = ["tested-in-play", "loading", "skips-work", "webgl2-only"]
+files = ["crates/runtime/src/gl.rs"]
+
+[mipmaps-compressed-on-the-gpu]
+tags = ["tested-pixel-for-pixel", "loading", "skips-work", "safe-relaxed", "differs-in-distant-sprites"]
+files = ["crates/runtime/src/config.ini", "crates/runtime/src/config.rs"]
+
+[four-sprite-loaders]
+tags = ["tested-in-play", "loading", "several-threads"]
+files = ["crates/runtime/src/start.rs"]
+
+[caches-made-with-the-site]
+tags = ["tested-byte-for-byte", "loading", "done-at-build-time"]
+files = ["crates/assets/src/cache.rs", "crates/runtime/src/config.rs"]
+
+[recorded-sprites]
+tags = ["tested-byte-for-byte", "loading", "done-at-build-time"]
+files = ["crates/assets/src/cache.rs", "crates/runtime/src/bitmaps.rs"]
+
+[recorded-shaders]
+tags = ["tested-in-play", "loading", "done-at-build-time", "webgpu-only"]
+files = ["crates/assets/src/cache.rs", "crates/runtime/src/gl.rs"]
+
+[atlases-saved-on-webgl2]
+tags = ["tested-in-play", "loading", "skips-work", "webgl2-only"]
+files = ["crates/runtime/src/game.rs", "crates/runtime/src/gl.js", "crates/runtime/src/gl/textures.rs"]
+
+[packs-in-reading-order]
+tags = ["proven-in-part", "tested-byte-for-byte", "loading", "better-layout"]
+files = ["crates/assets/proof/packing", "crates/assets/src/cache.rs", "crates/assets/src/site.rs", "web/install.js"]
+
+[each-file-once-and-compressed]
+tags = ["tested-byte-for-byte", "download-size", "done-at-build-time"]
+files = ["crates/assets/src/site.rs"]
+
+[unchanged-files-kept]
+tags = ["tested-in-play", "download-size", "skips-work"]
+files = ["web/install.js", "web/sw.js"]
+
+[packs-held-ahead]
+tags = ["tested-in-play", "loading", "reads-ahead"]
+files = ["crates/runtime/src/files.cpp", "crates/runtime/src/files.js"]
+
+[menu-scenes-first]
+tags = ["tested-in-play", "loading", "reads-ahead"]
+files = ["crates/runtime/src/game.rs", "web/install.js", "web/loader.js"]
+
+[packs-opened-when-read]
+tags = ["tested-in-play", "loading", "skips-work"]
+files = ["crates/runtime/src/files.js"]
+
+[folders-in-memory]
+tags = ["tested-in-play", "loading", "saving", "skips-work"]
+files = ["crates/runtime/src/files.cpp"]
+
+[large-files-by-handle]
+tags = ["tested-in-play", "loading", "fewer-instructions"]
+files = ["crates/runtime/src/files.js"]
+
+[streamed-module]
+tags = ["tested-in-play", "loading", "skips-work"]
+files = ["web/main.js"]
+
+[short-update-check]
+tags = ["tested-in-play", "loading", "skips-work"]
+files = ["web/main.js", "web/sw.js"]
+
+[whole-blocks-past-the-buffer]
+tags = ["proven", "tested-byte-for-byte", "loading", "saving", "fewer-instructions"]
+files = ["crates/runtime/proof/blocks", "crates/runtime/src/fs.rs"]
+
+[background-save]
+tags = ["tested-byte-for-byte", "tested-in-multiplayer", "saving", "several-threads", "64-bit-only", "safe-relaxed", "differs-in-moment-of-saving"]
+files = ["crates/runtime/src/fork.js", "crates/runtime/src/fork.rs", "crates/runtime/src/spans.cpp"]
+
+[workers-back-at-thread-end]
+tags = ["tested-byte-for-byte", "tested-by-checksum", "saving", "memory-use", "skips-work"]
+files = ["crates/runtime/src/start.js"]
+
+[idle-workers-ended]
+tags = ["tested-by-planted-mistakes", "memory-use"]
+files = ["crates/runtime/src/start.js"]
+
+[slower-arena-growth]
+tags = ["tested-by-checksum", "memory-use", "better-layout", "64-bit-only"]
+files = ["crates/runtime/src/arena.cpp"]
+
+[rare-page-walks]
+tags = ["tested-by-checksum", "tested-in-multiplayer", "game-update", "skips-work", "64-bit-only"]
+files = ["crates/runtime/src/arena.cpp"]
+
+[blocks-grown-in-place]
+tags = ["tested-by-checksum", "memory-use", "skips-work"]
+files = ["crates/runtime/src/lib.rs"]
+
+[clock-read-directly]
+tags = ["tested-byte-for-byte", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+files = ["crates/runtime/src/lib.rs"]
+
+[no-wake-without-waiters]
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "skips-work"]
+files = ["crates/runtime/src/sync.rs"]
+
+[tip-log-closed-once]
+tags = ["tested-byte-for-byte", "tested-in-multiplayer", "game-update", "merges-calls", "safe-relaxed", "differs-in-moment-of-logging"]
+files = ["crates/runtime/src/fs.rs"]
+
+[packed-sound-samples]
+tags = ["proven-in-part", "tested-byte-for-byte", "memory-use", "better-layout"]
+files = ["crates/runtime/proof/slots", "crates/runtime/src/game.rs", "crates/runtime/src/samples.rs"]
+
+[decoded-sounds]
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-planted-mistakes", "sound", "drawing", "done-at-build-time"]
+files = ["crates/assets/src/site.rs", "crates/runtime/proof/sound", "crates/runtime/src/files.js", "crates/runtime/src/pcm.rs"]
+
+[sound-feeder]
+tags = ["tested-in-play", "sound", "several-threads", "safe-relaxed", "differs-in-sound-delay"]
+files = ["crates/runtime/src/sdl.rs"]
+
+[network-thread]
+tags = ["tested-in-multiplayer", "network", "several-threads"]
+files = ["crates/runtime/src/net.rs"]
+
+[datagrams-sent-at-once]
+tags = ["tested-in-multiplayer", "network"]
+files = ["third_party/epoxy-tls/server/src/handle/wisp/mod.rs"]

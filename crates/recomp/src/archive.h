@@ -22,6 +22,14 @@ inline uint64_t arg(const Ctx* c, unsigned index) {
   return load(reinterpret_cast<uintptr_t>(c) + index * sizeof(uint64_t));
 }
 
+// A guest exception unwinds these frames, so what points into them is put back by a destructor.
+template <class T>
+struct Reset {
+  T& slot;
+  T old;
+  ~Reset() { slot = old; }
+};
+
 #ifdef intercept_factory
 // Bind the path to the package and its exact level stream. A nested factory
 // shadows the outer one even when it receives an existing deserialiser.
@@ -50,7 +58,7 @@ extern "C" void intercept_factory(Ctx* c) {
   Archive frame;
   frame.owner = c;
   frame.path = arg(c, 1);
-  auto* outer = archive;
+  Reset<Archive*> outer{archive, archive};
   archive = nullptr;
   uint64_t size;
   const char* p = arg(c, 5) ? nullptr : path_bytes(frame.path, size);
@@ -60,7 +68,6 @@ extern "C" void intercept_factory(Ctx* c) {
     archive = &frame;
   }
   delegate_factory(c);
-  archive = outer;
 }
 
 extern "C" void intercept_package(Ctx* c) {

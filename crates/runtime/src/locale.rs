@@ -34,7 +34,7 @@ const fn class(c: u8) -> u16 {
         | bit(c.is_ascii_punctuation(), PUNCT)
 }
 
-// glibc tables are indexed from -128 so signed chars and EOF work directly.
+// glibc indexes them from -128, for signed chars and EOF.
 const fn tables() -> ([u16; 384], [i32; 384], [i32; 384]) {
     let (mut b, mut lo, mut up) = ([0; 384], [0; 384], [0; 384]);
     let mut i = 0;
@@ -100,22 +100,13 @@ const GLOBAL_LOCALE: u64 = u64::MAX;
 
 #[repr(C)]
 struct Lconv {
-    strings: [GPtr<u8>; 10],
+    decimal_point: GPtr<u8>,
+    strings: [GPtr<u8>; 9],
     chars: [u8; 14],
 }
 static LCONV: Lconv = Lconv {
-    strings: [
-        GPtr::new(c".".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-        GPtr::new(c"".as_ptr().cast()),
-    ],
+    decimal_point: GPtr::new(c".".as_ptr().cast()),
+    strings: [const { GPtr::new(c"".as_ptr().cast()) }; 9],
     chars: [u8::MAX; 14],
 };
 
@@ -193,7 +184,7 @@ pub enum Bad {
     Incomplete,
 }
 
-// glibc's UTF-8 accepts the original 31-bit form (up to six bytes) but no overlongs or surrogates.
+// glibc accepts up to six bytes, but no overlongs or surrogates.
 pub fn utf8_decode(get: impl Fn(usize) -> Option<u8>) -> Result<(u32, usize), Bad> {
     let lead = get(0).ok_or(Bad::Incomplete)?;
     let (n, min) = match lead {
@@ -219,7 +210,6 @@ pub fn utf8_decode(get: impl Fn(usize) -> Option<u8>) -> Result<(u32, usize), Ba
     }
 }
 
-// UTF-8 as wide characters, a byte that starts no character standing for itself
 pub fn utf8_chars(s: &[u8]) -> impl Iterator<Item = u32> + '_ {
     let mut k = 0;
     core::iter::from_fn(move || {
@@ -249,7 +239,7 @@ pub fn utf8_encode(c: u32, out: &mut [u8; 6]) -> Option<usize> {
     Some(n)
 }
 
-// mbstate_t holds the bytes of an unfinished sequence: [count, bytes...].
+// mbstate_t: the count, then the bytes of an unfinished sequence
 static MB_STATE: Lock<[u8; 8]> = Lock::new([0; 8]);
 
 fn with_state<R>(ps: u64, f: impl FnOnce(&mut [u8; 8]) -> R) -> R {
@@ -299,10 +289,7 @@ fn mbrtowc(c: &Ctx, pwc: u64, s: u64, n: usize, ps: u64) -> u64 {
             }
             if w == 0 { 0 } else { k as u64 }
         }
-        Mb::Bad => {
-            set_errno(c, EILSEQ);
-            u64::MAX
-        }
+        Mb::Bad => or(c, Err(EILSEQ), u64::MAX),
         Mb::Partial => u64::MAX - 1,
     })
 }
@@ -325,10 +312,7 @@ fn mbsnrtowcs(c: &Ctx, dst: u64, srcp: u64, mut nms: usize, len: usize, ps: u64)
                     nms -= k;
                     n += 1;
                 }
-                Mb::Bad => {
-                    set_errno(c, EILSEQ);
-                    return u64::MAX;
-                }
+                Mb::Bad => return or(c, Err(EILSEQ), u64::MAX),
                 Mb::Partial => {
                     s += nms as u64;
                     break;
@@ -379,9 +363,9 @@ fn wcsnrtombs(c: &Ctx, dst: u64, srcp: u64, nwc: usize, len: usize) -> u64 {
 enum Enc {
     Utf8,
     Ascii,
-    // be: None means byte order from a BOM, little-endian without one and when writing, like glibc on LE hosts.
+    // None: by the byte-order mark, else little-endian
     U16 { be: Option<bool>, ucs2: bool },
-    // ucs4: UCS-4 and WCHAR_T carry any 31-bit value, surrogates included; UTF-32 stops at U+10FFFF.
+    // ucs4 goes up to 31 bits, UTF-32 to U+10FFFF.
     U32 { be: Option<bool>, ucs4: bool },
 }
 
@@ -393,7 +377,7 @@ const UCS2BE: Enc = Enc::U16 {
 struct Conv {
     from: Enc,
     to: Enc,
-    // glibc reads a byte-order mark only first after opening or a reset, and only a big-endian one changes its order
+    // glibc reads a mark only at the start, and only a big-endian one counts.
     from_be: bool,
     mark: bool,
     bom_done: bool,
@@ -568,18 +552,14 @@ impl Conv {
     }
 }
 
-// glibc converts in two steps through UCS-4: decoding skips or stops at bad input, encoding at characters the target
-// lacks or a full buffer. Input the encoding step never saw stays unread when it stops, and it needs room for the
-// target's shortest character before each one. Its last skip fails the call; a transliteration after it reruns the
-// decoding step on what is left, which forgets earlier skips. A successful call counts the encoding step's skipped and
-// transliterated characters.
+// glibc converts through UCS-4: what the encoding step never saw stays unread.
 fn iconv(cv: &mut Conv, inp: u64, inleft: u64, outp: u64, outleft: u64) -> Result<usize, i32> {
     if inp == 0 || rd::<u64>(inp) == 0 {
         cv.mark = true;
         cv.bom_done = false;
         return Ok(0);
     }
-    // size_t is 64-bit in the guest, where SIZE_MAX room is common
+    // SIZE_MAX room is common.
     let (start, have, first, room) = (
         rd::<u64>(inp),
         rd::<u64>(inleft),
@@ -625,8 +605,7 @@ fn iconv(cv: &mut Conv, inp: u64, inleft: u64, outp: u64, outleft: u64) -> Resul
         }
         out.clear();
         if !cv.encode(c, &mut out) {
-            // glibc drops Unicode tag characters the target lacks, transliterates surrogates only into UTF-8 and
-            // ASCII, and its UCS-2BE skips them without reporting
+            // glibc drops tag characters and transliterates surrogates only into UTF-8 and ASCII.
             let tag = (0xe0000..0xe0080).contains(&c);
             let surrogate =
                 (0xd800..0xe000).contains(&c) && !matches!(cv.to, Enc::Utf8 | Enc::Ascii);
@@ -651,7 +630,7 @@ fn iconv(cv: &mut Conv, inp: u64, inleft: u64, outp: u64, outleft: u64) -> Resul
         slice_mut(o, out.len()).copy_from_slice(&out);
         (o, ol, i, done, passed) = (o + out.len() as u64, ol - out.len(), i + k, i + k, true);
     };
-    // A call that passes no character to the encoding step leaves glibc to look for a byte-order mark again.
+    // glibc looks for a mark again after a call that passed no character.
     if stop.is_some() && !passed {
         cv.mark |= marked;
     }
@@ -688,6 +667,27 @@ const WCLASSES: [(&[u8], u16); 12] = [
     (b"xdigit", XDIGIT),
 ];
 
+macro_rules! classes {
+    ($($name:ident: $class:ident),*) => {
+        imports! {$(
+            fn $name(c: i32) -> i32 {
+                is(c as u32, $class) as i32
+            }
+        )*}
+    };
+}
+classes! {
+    imp_isalnum: ALNUM,
+    imp_isalpha: ALPHA,
+    imp_iscntrl: CNTRL,
+    imp_isgraph: GRAPH,
+    imp_islower: LOWER,
+    imp_ispunct: PUNCT,
+    imp_isspace: SPACE,
+    imp_isupper: UPPER,
+    imp_isxdigit: XDIGIT
+}
+
 imports! {
     fn imp___ctype_b_loc() -> u64 {
         addr(&CTYPE_B)
@@ -699,42 +699,6 @@ imports! {
 
     fn imp___ctype_get_mb_cur_max() -> usize {
         6
-    }
-
-    fn imp_isalnum(c: i32) -> i32 {
-        is(c as u32, ALNUM) as i32
-    }
-
-    fn imp_isalpha(c: i32) -> i32 {
-        is(c as u32, ALPHA) as i32
-    }
-
-    fn imp_iscntrl(c: i32) -> i32 {
-        is(c as u32, CNTRL) as i32
-    }
-
-    fn imp_isgraph(c: i32) -> i32 {
-        is(c as u32, GRAPH) as i32
-    }
-
-    fn imp_islower(c: i32) -> i32 {
-        is(c as u32, LOWER) as i32
-    }
-
-    fn imp_ispunct(c: i32) -> i32 {
-        is(c as u32, PUNCT) as i32
-    }
-
-    fn imp_isspace(c: i32) -> i32 {
-        is(c as u32, SPACE) as i32
-    }
-
-    fn imp_isupper(c: i32) -> i32 {
-        is(c as u32, UPPER) as i32
-    }
-
-    fn imp_isxdigit(c: i32) -> i32 {
-        is(c as u32, XDIGIT) as i32
     }
 
     fn imp_tolower(c: i32) -> i32 {
@@ -783,10 +747,7 @@ imports! {
         match mb_step(&mut st, s, n) {
             Mb::Char(0, _) => 0,
             Mb::Char(_, k) => k as i32,
-            Mb::Bad | Mb::Partial => {
-                set_errno(c, EILSEQ);
-                -1
-            }
+            Mb::Bad | Mb::Partial => or(c, Err(EILSEQ), -1),
         }
     }
 
@@ -815,10 +776,7 @@ imports! {
                 slice_mut(s, n).copy_from_slice(&b[..n]);
                 n as u64
             }
-            (_, None) => {
-                set_errno(c, EILSEQ);
-                u64::MAX
-            }
+            (_, None) => or(c, Err(EILSEQ), u64::MAX),
         }
     }
 
@@ -832,15 +790,11 @@ imports! {
                 let cv = Conv { from, to, from_be: false, mark: true, bom_done: false, translit, ignore };
                 addr(Box::into_raw(Box::new(cv)))
             }
-            _ => {
-                set_errno(c, EINVAL);
-                u64::MAX
-            }
+            _ => or(c, Err(EINVAL), u64::MAX),
         }
     }
 
     fn imp_iconv[c](cd: u64, inp: u64, inleft: u64, outp: u64, outleft: u64) -> u64 {
-        // a failed iconv_open's (iconv_t)-1 is no descriptor
         let r = match cd {
             u64::MAX => Err(EBADF),
             cd => iconv(unsafe { &mut *(cd as usize as *mut Conv) }, inp, inleft, outp, outleft),
@@ -861,19 +815,13 @@ imports! {
     fn imp_setlocale[c](cat: i32, _name: u64) -> u64 {
         match cat {
             0..13 => addr(NAME.as_ptr()),
-            _ => {
-                set_errno(c, EINVAL);
-                0
-            }
+            _ => or(c, Err(EINVAL), 0),
         }
     }
 
     fn imp___newlocale[c](_mask: i32, name: u64, base: u64) -> u64 {
         match (name, base) {
-            (0, _) => {
-                set_errno(c, EINVAL);
-                0
-            }
+            (0, _) => or(c, Err(EINVAL), 0),
             (_, 0) => addr(&C_LOCALE),
             (_, b) => b,
         }

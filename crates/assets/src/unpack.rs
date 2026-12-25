@@ -7,7 +7,7 @@ use tar::{Archive, Entry};
 
 use crate::proof::packing;
 
-/// The data store holds packs of at most this many bytes. No file spans two.
+/// No file spans two packs.
 pub const PACK: u64 = 64 << 20;
 const PART: usize = 1 << 20;
 
@@ -19,7 +19,6 @@ fn open<R: Read>(archive: R) -> Archive<XzReader<R>> {
     Archive::new(XzReader::new(archive, false))
 }
 
-// The path of an entry below the archive's top directory.
 fn path(entry: &Entry<impl Read>) -> Result<String> {
     let path = entry.path()?;
     let path = path.to_str().context("a file name is not UTF-8")?;
@@ -36,8 +35,7 @@ fn contents(entry: &mut Entry<impl Read>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Which game an archive holds, from its executable, which comes first: the processor, the version and whether it
-/// is a headless server.
+/// The executable comes first in the archive.
 pub fn identify(archive: impl Read, file_name: &str) -> Result<Value> {
     let mut archive = open(archive);
     for entry in archive.entries()?.take(16) {
@@ -72,8 +70,6 @@ pub fn identify(archive: impl Read, file_name: &str) -> Result<Value> {
     bail!("no game executable at the start of the archive")
 }
 
-/// Splits an archive, in its own order, into what a browser build starts from: `factorio`, the executable in parts and
-/// an empty one; every full `pack` of data; `icon.png`; `shaders.c`; and `data.txt`, the listing `site` writes for a packed site.
 pub fn unpack(archive: impl Read, out: &mut Out) -> Result<()> {
     split(archive, PACK, out)
 }

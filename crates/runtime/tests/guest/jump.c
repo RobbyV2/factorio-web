@@ -18,7 +18,7 @@ __attribute__((noinline)) static void fail(char *p) {
   if (p[0] == 'x') longjmp(env, 3);
 }
 
-// the array moves sp between setjmp and the call that longjmps
+// The array moves sp between setjmp and longjmp.
 __attribute__((noinline)) static int vla(int n) {
   if (setjmp(env)) return 100;
   char buf[n];
@@ -27,7 +27,7 @@ __attribute__((noinline)) static int vla(int n) {
   return buf[n - 1];
 }
 
-// leaves the runtime's qsort, which called it, at its one comparison
+// leaves the runtime's qsort, which called it
 static int leave(const void *a, const void *b) { longjmp(env, *(const int *)a + *(const int *)b); }
 
 int main(int argc, char **argv) {

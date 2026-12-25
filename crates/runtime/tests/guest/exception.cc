@@ -17,7 +17,7 @@ __attribute__((noinline)) static int thrower(int n) {
 
 thread_local std::vector<int> per_thread{1, 2, 3};
 
-// leaves the runtime's qsort, which called it, at its one comparison
+// leaves the runtime's qsort, which called it
 static int refuse(const void *a, const void *b) { throw *static_cast<const int *>(a) + *static_cast<const int *>(b); }
 
 int main() {

@@ -3,6 +3,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64};
 
 #[repr(C)]
@@ -73,6 +74,12 @@ fn image() -> &'static Image {
 
 // glibc's main-thread stack limit, and the default it gives new threads
 const STACK: usize = 8 << 20;
+// For a thread when there is no memory for the stack it asks for. A save whose helper thread does not start can wait for
+// another one forever. The threads that load and save maps use 70 KiB.
+const SMALL_STACK: usize = 1 << 20;
+// Set aside for threads that find no memory even for that, a few at a time.
+const SPARE_SIZE: usize = 8 << 20;
+static SPARE: AtomicU64 = AtomicU64::new(0);
 // The host stack holds only what C and Rust frames spill: the guest stack is separate.
 const HOST_STACK: usize = 1 << 20;
 const PAGE: u64 = 4096;
@@ -153,7 +160,8 @@ impl Drop for Guest {
 static WEBGPU: AtomicBool = AtomicBool::new(false);
 static CPU_LIMIT: AtomicI32 = AtomicI32::new(i32::MAX);
 
-fn logical_cores() -> i32 {
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn logical_cores() -> i32 {
     let host = unsafe { emscripten_num_logical_cores() };
     host.min(CPU_LIMIT.load(Ordering::Relaxed))
 }
@@ -234,6 +242,11 @@ extern "C" fn main(argc: i32, argv: *const usize) -> i32 {
         fatal(format_args!("no thread key for guest contexts"));
     }
     CONTEXT.store(key, Ordering::Relaxed);
+    let mut asking = 0;
+    if unsafe { libc::pthread_key_create(&mut asking, asking_end) } != 0 {
+        fatal(format_args!("no thread key for how memory is asked for"));
+    }
+    ASKING.store(asking + 1, Ordering::Relaxed);
     let mut g =
         Guest::new(STACK).unwrap_or_else(|| fatal(format_args!("no memory for the main thread")));
     unsafe { libc::pthread_setspecific(key, (&raw const *g).cast()) };
@@ -329,6 +342,9 @@ fn thread_dtors(c: &mut Ctx) {
 // Emscripten's _exit and exit end only the calling thread where the runtime is kept alive, as in the page. This ends
 // every thread and runs only Emscripten's own handlers.
 fn quit(status: i32) -> ! {
+    if crate::fork::child() {
+        crate::fork::exit(status)
+    }
     unsafe { emscripten_force_exit(status) }
 }
 
@@ -347,11 +363,99 @@ fn thread_exit(c: &mut Ctx, r: u64) -> ! {
         0
     );
     context_end((c as *mut Ctx).cast());
-    unsafe { pthread_exit(r as usize as *mut c_void) }
+    // The host's result is a pointer, on wasm32 too small for the guest's. Most are 0, also a detached thread's, which
+    // nobody frees.
+    let r = match r {
+        0 => null_mut(),
+        r => Box::into_raw(Box::new(r)),
+    };
+    unsafe { pthread_exit(r.cast()) }
 }
 
 // The thread key holding each host thread's Guest
 static CONTEXT: AtomicU32 = AtomicU32::new(0);
+
+// Loads and saves of a map under way. The game updates no map meanwhile.
+static MAP_WORK: AtomicU32 = AtomicU32::new(0);
+// One more than the thread key that holds whether a thread can do without what it asks for, or runs a script that would
+// catch the failure.
+static ASKING: AtomicU32 = AtomicU32::new(0);
+const OPTIONAL: usize = 1;
+const SCRIPT: usize = 2;
+
+fn asking() -> usize {
+    match ASKING.load(Ordering::Relaxed) {
+        0 => 0,
+        key => unsafe { libc::pthread_getspecific(key - 1) as usize },
+    }
+}
+
+fn set_asking(how: usize) {
+    unsafe { libc::pthread_setspecific(ASKING.load(Ordering::Relaxed) - 1, how as *const _) };
+}
+
+extern "C" fn asking_end(_: *mut c_void) {}
+
+// Memory may run out on one multiplayer client only. The game then throws, and a script that catches it plays on in
+// another state. So running out ends the program, unless a map is loaded or saved: that fails as a whole, and the game
+// tells the player. A size above PTRDIFF_MAX fails everywhere, as in glibc.
+pub fn short(n: usize) {
+    let may_fail = match asking() {
+        OPTIONAL => true,
+        SCRIPT => false,
+        _ => MAP_WORK.load(Ordering::Relaxed) != 0,
+    };
+    if n as u64 <= i64::MAX as u64 && !may_fail {
+        fatal(format_args!("out of memory: {n} bytes"));
+    }
+}
+
+// These two are the whole of a thread.
+#[unsafe(export_name = "wrap__ZN22ParallelScenarioLoader6doLoadE12MapInterfacePS_P15MapDeserialiser9InputTypeP11InputSourceP22MultiplayerManagerBase9NamedBoolI15EnableReplayTagE")]
+extern "C" fn load_map(c: &mut Ctx, real: Real) {
+    MAP_WORK.fetch_add(1, Ordering::Relaxed);
+    real(c);
+    MAP_WORK.fetch_sub(1, Ordering::Relaxed);
+}
+
+#[unsafe(export_name = "wrap__ZN21ParallelScenarioSaver6doSaveEPS_")]
+extern "C" fn save_map(c: &mut Ctx, real: Real) {
+    load_map(c, real)
+}
+
+// Starts the thread above, whose stack may be what does not fit.
+#[unsafe(export_name = "wrap__ZN21ParallelScenarioSaver4saveESt8functionIFvvEEP8ScenarioRKN10Filesystem4PathERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEb8SaveType")]
+extern "C" fn start_save(c: &mut Ctx, real: Real) {
+    load_map(c, real)
+}
+
+#[unsafe(export_name = "wrap__ZL10luaB_pcallP9lua_State")]
+extern "C" fn pcall(c: &mut Ctx, real: Real) {
+    if MAP_WORK.load(Ordering::Relaxed) == 0 {
+        return real(c);
+    }
+    let before = asking();
+    set_asking(SCRIPT);
+    let ok = catch_call(c, guest_fn(real), &[]).is_some();
+    set_asking(before);
+    if !ok {
+        rethrow();
+    }
+}
+
+#[unsafe(export_name = "wrap__ZL11luaB_xpcallP9lua_State")]
+extern "C" fn xpcall(c: &mut Ctx, real: Real) {
+    pcall(c, real)
+}
+
+// std::stable_sort and its like ask for a buffer, and sort the same without one.
+#[unsafe(export_name = "wrap__ZnwmRKSt9nothrow_t")]
+extern "C" fn new_or_null(c: &mut Ctx, real: Real) {
+    let before = asking();
+    set_asking(OPTIONAL);
+    real(c);
+    set_asking(before);
+}
 
 // The calling thread's guest context: a guest thread's own, or on a thread the guest did not start, such as SDL's,
 // one made on first use and ended with the thread as a guest thread ends.
@@ -369,6 +473,40 @@ pub fn context() -> &'static mut Ctx {
         g => g,
     };
     unsafe { &mut *c }
+}
+
+// Makes `c`, a guest context of a thread that is not running, the calling thread's.
+pub(crate) fn adopt_context(c: *mut c_void) {
+    let key = CONTEXT.load(Ordering::Relaxed);
+    assert_eq!(unsafe { libc::pthread_setspecific(key, c) }, 0);
+}
+
+pub(crate) fn spawn_detached(
+    f: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+) -> Result<(), i32> {
+    spawn(&mut 0, f, arg, 1)
+}
+
+fn spawn(
+    out: *mut usize,
+    f: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+    detach: i32,
+) -> Result<(), i32> {
+    let mut a = HostAttr([0; 11]);
+    let e = unsafe {
+        pthread_attr_init(&mut a);
+        pthread_attr_setstacksize(&mut a, HOST_STACK);
+        pthread_attr_setdetachstate(&mut a, detach);
+        let e = pthread_create(out, &a, f, arg);
+        pthread_attr_destroy(&mut a);
+        e
+    };
+    match e {
+        0 => Ok(()),
+        e => Err(errno_to_guest(e)),
+    }
 }
 
 extern "C" fn context_end(g: *mut c_void) {
@@ -444,6 +582,24 @@ mod registers {
     }
 }
 
+fn start_thread(out: u64, stack: usize, detach: i32, start: u64, arg: u64) -> i32 {
+    let Some(mut g) = Guest::new(stack) else {
+        return EAGAIN;
+    };
+    g.start = start;
+    g.ctx.x[0] = arg;
+    let g = Box::into_raw(g);
+    // pthread_create writes a host pointer into a 64-bit guest slot before starting the thread.
+    wr(out, 0u64);
+    match spawn(out as usize as *mut usize, thread_main, g.cast(), detach) {
+        Ok(()) => 0,
+        Err(e) => {
+            drop(unsafe { Box::from_raw(g) });
+            e
+        }
+    }
+}
+
 extern "C" fn thread_main(g: *mut c_void) -> *mut c_void {
     let g = unsafe { &mut *g.cast::<Guest>() };
     unsafe { libc::pthread_setspecific(CONTEXT.load(Ordering::Relaxed), (&raw const *g).cast()) };
@@ -457,6 +613,7 @@ const ATTR_STACK: u64 = 0;
 const ATTR_DETACH: u64 = 8;
 
 const SIGABRT: i32 = 6;
+pub(crate) const SIGCHLD: i32 = 17;
 const NSIG: usize = 65;
 const SIG_IGN: u64 = 1;
 // SIGCHLD, SIGCONT, SIGURG, SIGWINCH: what a default disposition ignores
@@ -474,7 +631,7 @@ fn signal(sig: i32) -> Result<usize, i32> {
         .ok_or(EINVAL)
 }
 
-fn raise(c: &mut Ctx, sig: i32) -> Result<(), i32> {
+pub(crate) fn raise(c: &mut Ctx, sig: i32) -> Result<(), i32> {
     let s = signal(sig)?;
     let (handler, flags) = SIGNALS.with(|t| {
         let h = t[s];
@@ -514,7 +671,7 @@ fn fail<T: From<i8>>(c: &Ctx, e: i32) -> T {
 }
 
 // Mappings are heap blocks: anonymous ones zeroed, file ones read in, protections ignored.
-static MAPS: Lock<BTreeMap<u64, u64>> = Lock::new(BTreeMap::new());
+pub(crate) static MAPS: Lock<BTreeMap<u64, u64>> = Lock::new(BTreeMap::new());
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_FAILED: u64 = u64::MAX;
@@ -682,38 +839,38 @@ imports! {
             0 => STACK,
             n => n,
         };
-        let Some(mut g) = Guest::new(stack) else {
-            return EAGAIN;
-        };
-        g.start = start;
-        g.ctx.x[0] = arg;
-        let mut a = HostAttr([0; 11]);
-        let g = Box::into_raw(g);
-        // pthread_create writes a host pointer into a 64-bit guest slot before starting the thread.
-        wr(out, 0u64);
-        let e = unsafe {
-            pthread_attr_init(&mut a);
-            pthread_attr_setstacksize(&mut a, HOST_STACK);
-            pthread_attr_setdetachstate(&mut a, detach);
-            let e = pthread_create(out as usize as *mut usize, &a, thread_main, g.cast());
-            pthread_attr_destroy(&mut a);
-            e
-        };
-        match e {
-            0 => 0,
-            e => {
-                drop(unsafe { Box::from_raw(g) });
-                errno_to_guest(e)
+        let small = stack.min(SMALL_STACK);
+        let before = asking();
+        set_asking(OPTIONAL);
+        let mut e = start_thread(out, stack, detach, start, arg);
+        if e == 0 {
+            if SPARE.load(Ordering::Relaxed) == 0 {
+                free(SPARE.swap(malloc(SPARE_SIZE), Ordering::Relaxed));
             }
+        } else {
+            e = start_thread(out, small, detach, start, arg);
         }
+        if e != 0 {
+            free(SPARE.swap(0, Ordering::Relaxed));
+            e = start_thread(out, small, detach, start, arg);
+        }
+        set_asking(before);
+        if e != 0 {
+            short(HOST_STACK);
+        }
+        e
     }
 
     fn imp_pthread_join(t: u64, out: u64) -> i32 {
-        let mut r = core::ptr::null_mut();
+        let mut r = null_mut();
         match unsafe { pthread_join(t as usize, &mut r) } {
             0 => {
+                let r = match r.cast::<u64>() {
+                    r if r.is_null() => 0,
+                    r => *unsafe { Box::from_raw(r) },
+                };
                 if out != 0 {
-                    wr(out, addr(r));
+                    wr(out, r);
                 }
                 0
             }
@@ -1026,7 +1183,7 @@ imports! {
     }
 
     fn imp_getpid() -> i32 {
-        unsafe { getpid() }
+        crate::fork::pid()
     }
 
     fn imp_getuid | imp_geteuid() -> u32 {
@@ -1104,8 +1261,13 @@ imports! {
         fail(c, EPERM)
     }
 
-    // A browser tab has one process: everything that would start another fails as unsupported.
-    fn imp_fork | imp_vfork | imp_execl[c]() -> i32 {
+    // Only the game's background save forks. A browser tab starts no other program.
+    fn imp_fork[c]() -> i32 {
+        let r = crate::fork::fork(c);
+        or(c, r, -1)
+    }
+
+    fn imp_vfork | imp_execl[c]() -> i32 {
         fail(c, ENOSYS)
     }
 
@@ -1131,8 +1293,8 @@ imports! {
         fail(c, ECHILD)
     }
 
-    fn imp_waitpid[c](_pid: i32, _status: u64, _options: i32) -> i32 {
-        fail(c, ECHILD)
+    fn imp_waitpid[c](pid: i32, status: u64, options: i32) -> i32 {
+        or(c, crate::fork::wait(pid, status, options), -1)
     }
 
     fn imp_posix_spawnp() -> i32 {

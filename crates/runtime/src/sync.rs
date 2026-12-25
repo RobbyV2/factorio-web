@@ -2,14 +2,14 @@ use crate::*;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 
 unsafe extern "C" {
     fn gettid() -> i32;
     fn sched_yield() -> i32;
 }
 
-// Emscripten's futex busy-waits on the browser main thread, where Atomics.wait is forbidden.
+// Emscripten busy-waits on the browser's main thread, where Atomics.wait is forbidden.
 #[cfg(target_family = "wasm")]
 pub(crate) mod futex {
     use super::*;
@@ -66,12 +66,11 @@ pub(crate) mod futex {
     }
 }
 
-// Guest objects keep their glibc layout and are used in place, so glibc's static initializers work unchanged.
+// glibc's layout, so that its static initializers work
 fn obj<'a, T>(a: u64) -> &'a T {
     unsafe { &*(a as usize as *const T) }
 }
 
-// glibc's owner field holds the kernel thread id.
 fn tid() -> i32 {
     unsafe { gettid() }
 }
@@ -80,11 +79,28 @@ fn park(w: &AtomicU32, v: u32) {
     let _ = futex::wait(w, v, None);
 }
 
+// A lock word: 0 free, 1 held, 2 held with waiters
+fn take(w: &AtomicU32, block: bool) -> bool {
+    let free = w.compare_exchange(0, 1, Acquire, Relaxed).is_ok();
+    if !free && block {
+        while w.swap(2, Acquire) != 0 {
+            park(w, 2);
+        }
+    }
+    free || block
+}
+
+fn give(w: &AtomicU32) {
+    if w.swap(0, Release) == 2 {
+        futex::wake(w, 1);
+    }
+}
+
 pub(crate) fn nanos(s: i64, ns: i64) -> i64 {
     s.saturating_mul(1_000_000_000).saturating_add(ns)
 }
 
-// Nanoseconds in a guest timespec (`unit` 1) or timeval (1000), saturating; EINVAL for a fraction outside a second.
+// `unit`: 1 for a timespec, 1000 for a timeval
 pub(crate) fn span(t: u64, unit: i64) -> Result<i64, i32> {
     match rd::<[i64; 2]>(t) {
         [s, f] if (0..1_000_000_000 / unit).contains(&f) => Ok(nanos(s, f * unit)),
@@ -92,7 +108,6 @@ pub(crate) fn span(t: u64, unit: i64) -> Result<i64, i32> {
     }
 }
 
-// A timespec timeout, which may not be negative
 pub(crate) fn relative(t: u64) -> Result<i64, i32> {
     match span(t, 1)? {
         n @ 0.. => Ok(n),
@@ -122,7 +137,6 @@ impl Deadline {
     }
 }
 
-// One futex wait bounded by the deadline; a wake, a changed word and a spurious return all count as Ok.
 fn wait_until(w: &AtomicU32, v: u32, d: Option<Deadline>) -> Result<(), i32> {
     match futex::wait(w, v, d.map(Deadline::left).transpose()?) {
         Err(ETIMEDOUT) => Err(ETIMEDOUT),
@@ -146,7 +160,6 @@ enum Kind {
     Check,
 }
 
-// Lock word as in glibc: 0 free, 1 held, 2 held with sleepers.
 impl Mutex {
     fn kind(&self) -> Result<Kind, i32> {
         match self.kind.load(Relaxed) & 127 {
@@ -172,13 +185,8 @@ impl Mutex {
                 (_, false) => Err(EBUSY),
             };
         }
-        if self.lock.compare_exchange(0, 1, Acquire, Relaxed).is_err() {
-            if !block {
-                return Err(EBUSY);
-            }
-            while self.lock.swap(2, Acquire) != 0 {
-                park(&self.lock, 2);
-            }
+        if !take(&self.lock, block) {
+            return Err(EBUSY);
         }
         self.owner.store(me, Relaxed);
         self.count.store(1, Relaxed);
@@ -198,14 +206,12 @@ impl Mutex {
             }
         }
         self.owner.store(0, Relaxed);
-        if self.lock.swap(0, Release) == 2 {
-            futex::wake(&self.lock, 1);
-        }
+        give(&self.lock);
         Ok(())
     }
 }
 
-// Two words of glibc's 48-byte condition. Keep the full 32-bit futex sequence.
+// two words of glibc's 48 bytes
 #[repr(C)]
 struct Condition {
     seq: AtomicU32,
@@ -214,8 +220,7 @@ struct Condition {
 
 fn cond_wait(cv: u64, m: u64, d: Option<Deadline>) -> Result<(), i32> {
     let (cv, m, me) = (obj::<Condition>(cv), obj::<Mutex>(m), tid());
-    // Either the waker sees the registration or the waiter sees the new
-    // sequence, even for a signal sent without locking the associated mutex.
+    // Either the waker sees the waiter or the waiter the new sequence.
     cv.waiters.fetch_add(1, SeqCst);
     let s = cv.seq.load(SeqCst);
     let unlocked = m.unlock(me);
@@ -245,7 +250,7 @@ const WRITER: u32 = 1 << 30;
 const PARKED: u32 = 1 << 31;
 const READERS: u32 = WRITER - 1;
 
-// glibc's default kind prefers readers: a reader enters whenever no writer holds the lock.
+// glibc's default kind prefers readers.
 impl RwLock {
     fn lock(&self, write: bool, block: bool) -> Result<(), i32> {
         let me = tid();
@@ -332,9 +337,16 @@ fn sem_wait(s: u64, block: bool, d: Option<Deadline>) -> Result<(), i32> {
     }
 }
 
+// wasm does not order accesses of different width: the first byte is only accessed as a byte.
+#[repr(C)]
+struct Guard {
+    done: AtomicU8,
+    lock: AtomicU32,
+}
+
 const KEYS_MAX: usize = 1024;
 
-// seq is odd while the key is allocated; a value counts only if stored under the key's current seq.
+// seq is odd while the key is allocated. A value counts only under its key's seq.
 struct Key {
     seq: AtomicU32,
     dtor: AtomicU64,
@@ -361,7 +373,6 @@ unsafe extern "C" fn drop_values(p: *mut c_void) {
     drop(unsafe { Box::from_raw(p.cast::<Values>()) })
 }
 
-// A guest thread is a host thread, so its key values hang off one host key that frees them at thread exit.
 fn values<'a>() -> &'a mut Values {
     static HOST: AtomicU32 = AtomicU32::new(0);
     let key = match HOST.load(Acquire) {
@@ -389,7 +400,7 @@ fn values<'a>() -> &'a mut Values {
     }
 }
 
-// Run by the thread start code when a guest thread ends: glibc's four destructor rounds while values remain.
+// glibc's destructor rounds
 pub fn thread_exit(c: &mut Ctx) {
     for _ in 0..4 {
         let mut ran = false;
@@ -412,7 +423,7 @@ pub fn thread_exit(c: &mut Ctx) {
     }
 }
 
-fn sleep(ns: i64) -> Result<(), i32> {
+pub(crate) fn sleep(ns: i64) -> Result<(), i32> {
     let ts = libc::Timespec {
         sec: ns / 1_000_000_000,
         nsec: (ns % 1_000_000_000) as isize,
@@ -423,7 +434,7 @@ fn sleep(ns: i64) -> Result<(), i32> {
     }
 }
 
-// The futex operations libstdc++ issues: WAIT with a relative timeout, WAIT_BITSET with an absolute one, WAKE.
+// WAIT has a relative timeout, WAIT_BITSET an absolute one.
 fn sys_futex(a: u64, op: i32, v: u32, ts: u64, bits: u32) -> Result<i64, i32> {
     let w = obj::<AtomicU32>(a);
     let ns = match (op & 127, ts) {
@@ -437,7 +448,7 @@ fn sys_futex(a: u64, op: i32, v: u32, ts: u64, bits: u32) -> Result<i64, i32> {
     futex::wait(w, v, ns).map(|()| 0)
 }
 
-// glibc clears this when a second thread starts; starting at 0 keeps libstdc++ on its atomic paths throughout.
+// 0 keeps libstdc++ on its atomic paths.
 #[unsafe(export_name = "imp___libc_single_threaded")]
 pub static SINGLE_THREADED: u8 = 0;
 
@@ -492,8 +503,7 @@ imports! {
     }
 
     fn imp_pthread_cond_destroy(cv: u64) -> i32 {
-        // Broadcast permits immediate destruction. Waiters drop their last
-        // reference before relocking the mutex the destroyer may still hold.
+        // The destroyer may still hold the mutex, so waiters let go before relocking it.
         while obj::<Condition>(cv).waiters.load(SeqCst) != 0 {
             unsafe { sched_yield(); }
         }
@@ -589,8 +599,7 @@ imports! {
         }
     }
 
-    // A transfer leaving the init routine resets the control, so the next call runs it again: glibc's cleanup on
-    // cancellation, and what std::call_once promises for an exception (glibc on AArch64 aborts instead).
+    // An exception resets the control, so that the next call runs init again.
     fn imp_pthread_once[c](o: u64, init: u64) -> i32 {
         let st = obj::<AtomicU32>(o);
         loop {
@@ -608,6 +617,31 @@ imports! {
                 Err(s) => park(st, s),
             }
         }
+    }
+
+    #[export_name = "hook___cxa_guard_acquire"]
+    fn guard_acquire(g: u64) -> i32 {
+        let g = obj::<Guard>(g);
+        if g.done.load(Acquire) == 0 {
+            take(&g.lock, true);
+            if g.done.load(Acquire) == 0 {
+                return 1;
+            }
+            give(&g.lock);
+        }
+        0
+    }
+
+    #[export_name = "hook___cxa_guard_release"]
+    fn guard_release(g: u64) {
+        let g = obj::<Guard>(g);
+        g.done.store(1, Release);
+        give(&g.lock);
+    }
+
+    #[export_name = "hook___cxa_guard_abort"]
+    fn guard_abort(g: u64) {
+        give(&obj::<Guard>(g).lock);
     }
 
     fn imp_sem_init[c](s: u64, _shared: i32, v: u32) -> i32 {
@@ -656,7 +690,6 @@ imports! {
         unsafe { sched_yield() }
     }
 
-    // The browser schedules every thread alike: SCHED_OTHER at priority 0 is the only policy there is.
     fn imp_sched_getscheduler(_pid: i32) -> i32 {
         0
     }
@@ -680,7 +713,7 @@ imports! {
         })
     }
 
-    // Raising the nice value is always permitted on Linux and has nothing to act on here; lowering it needs privilege.
+    // Linux always lets a process raise its nice value.
     fn imp_setpriority[c](which: i32, _who: u32, prio: i32) -> i32 {
         status(c, match (which, prio) {
             (0..=2, 0..) => Ok(()),
@@ -700,7 +733,6 @@ imports! {
         }
     }
 
-    // Nothing cancels guest threads, so the type is never consulted.
     fn imp_pthread_setcanceltype(ty: i32, old: u64) -> i32 {
         match ty {
             0 | 1 => {
@@ -721,7 +753,7 @@ imports! {
         status(c, sleep(i64::from(us) * 1000))
     }
 
-    // The game issues futex (98), gettid (178), getrandom (278) and mlock2 (284); wasm memory is never paged out.
+    // futex 98, gettid 178, getrandom 278, mlock2 284
     fn imp_syscall[c](nr: i64, a: u64, b: u64, d: u64, e: u64, _f: u64, g: u64) -> i64 {
         let r = match nr {
             98 => sys_futex(a, b as i32, d as u32, e, g as u32),
@@ -748,7 +780,6 @@ mod tests {
         addr(Box::leak(Box::new([0u64; N])).as_ptr())
     }
 
-    // A mutex as glibc's static initializers leave it: zero but for the kind.
     fn mutex(kind: u32) -> u64 {
         let m = mem::<6>();
         wr(m + 16, kind);
@@ -969,7 +1000,6 @@ mod tests {
         RUNS.fetch_add(1, SeqCst);
     }
 
-    // Stores its value again until it reaches 3, so glibc's rounds call it three times per thread.
     extern "C" fn dtor(c: &mut Ctx) {
         RUNS.fetch_add(1, SeqCst);
         if c.x[0] < 3 {

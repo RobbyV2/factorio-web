@@ -266,7 +266,6 @@ static void directories(void) {
   errno = EPERM;
   n = scandir("d", &list, none, alphasort);
   printf("scandir none %d list %p errno %d\n", n, (void *)list, errno);
-  // a filter or comparison leaving by longjmp ends scandir there
   if (setjmp(out) == 0) scandir("d", &list, leave_second, alphasort);
   printf("filter left after %d calls\n", calls);
   calls = 0;
@@ -295,7 +294,7 @@ static void paths(const char *exe) {
   getcwd(b, sizeof b);
   printf("cwd [%s]\n", !strncmp(b, cwd, len) ? b + len : "?");
   show("x");
-  // resolved when the program started, as Linux resolves it at exec
+  // Linux resolves it at exec.
   ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
   b[n < 0 ? 0 : n] = 0;
   say("chdir back", chdir(".."));

@@ -1,5 +1,3 @@
-// Starts the game: one tab at a time, the newest build installed by sw.js (which also isolates the page across
-// origins), persistent storage, the relay, the graphics backend, then the module.
 const status = document.getElementById('status');
 const mib = (bytes) => Math.round(bytes / 2 ** 20);
 const report = (what, { stored, total, stopped }) => {
@@ -13,8 +11,7 @@ const settled = (worker) =>
     check();
   });
 
-// A standalone launch waits for an entire verified build, even after an
-// interrupted installation. A regular first visit can play during the download.
+// An installed app waits for the whole build, a tab can play during the download.
 const fullInstall = 'installed:' + new URL('.', location.href).pathname;
 const app = () => localStorage.setItem(fullInstall, '1');
 const launched = new URL(location.href).searchParams.has('app') || navigator.standalone ||
@@ -23,9 +20,7 @@ addEventListener('appinstalled', app);
 
 async function compileGame() {
   const response = await fetch('game.wasm');
-  // Chromium can pause simulation for tens of milliseconds each time it
-  // serializes optimized code for this large module. Stream the installed
-  // bytes without the fetch response's code cache or a second byte buffer.
+  // Chromium's code cache for a fetched response pauses the game for tens of ms.
   return WebAssembly.compileStreaming(new Response(response.body, response));
 }
 
@@ -57,7 +52,7 @@ function prepare(scope, build, signal) {
         playing = true;
         resolve(data.reload);
       }
-      // Offer browser installation only when all offline content is committed.
+      // only once the game works offline
       if (data.done && !data.reload) {
         const manifest = document.createElement('link');
         manifest.rel = 'manifest';
@@ -74,7 +69,6 @@ function prepare(scope, build, signal) {
   });
 }
 
-// The page takes the game's place when it ends, offering to start it again.
 const end = (text) => {
   status.textContent = '';
   document.getElementById('canvas')?.remove();
@@ -82,13 +76,13 @@ const end = (text) => {
   document.getElementById('end').hidden = false;
 };
 
-// The game data files take one tab's exclusive OPFS handles; a second tab waits for the first to close.
+// The data's OPFS handles are exclusive to one tab.
 const lock = (options) =>
   new Promise((held) =>
     navigator.locks.request('factorio', options, (lock) => (held(!!lock), lock && new Promise(() => {}))),
   );
 
-// Only a server address can enter the game's command line from a link.
+// Only an address can enter the command line from a link.
 function serverAddress(value) {
   const match = /^(?:web\+factorio:(?:\/\/)?)?(\[[\da-f:.]+\]|[a-z\d][a-z\d.-]*)(?::(\d{1,5}))?\/?$/i.exec(value);
   if (!match) return;
@@ -98,25 +92,21 @@ function serverAddress(value) {
   return port ? host + ':' + port : host;
 }
 
+// The page keeps a relay's address, never a login.
 function relayAddress(value) {
   let url;
   try { url = new URL(value); } catch { return; }
-  if (url && /^wss?:\/\//i.test(value) && !url.href.includes('#')) return url;
+  if (/^wss?:\/\//i.test(value) && !url.href.includes('#') && !url.username && !url.password) return url;
 }
 
-// The page stores only an address. Strip credentials from addresses saved by earlier builds.
 function network() {
   const own = `${location.protocol == 'https:' ? 'wss' : 'ws'}://${location.hostname}:4000/`;
-  const saved = localStorage.getItem('relay');
-  const previous = relayAddress(saved);
-  if (previous) {
-    previous.username = previous.password = '';
-    if (previous.href != saved) localStorage.setItem('relay', previous.href);
-  } else if (saved != null) localStorage.removeItem('relay');
-  let relay = previous?.href ?? own;
+  const saved = relayAddress(localStorage.getItem('relay'));
+  if (!saved) localStorage.removeItem('relay');
+  let relay = saved?.href ?? own;
   const useRelay = (value, fromLink = false) => {
     const url = relayAddress(value);
-    if (!url || url.username || url.password) {
+    if (!url) {
       alert('Enter a ws:// or wss:// address without a login or fragment. Use the separate login fields in Settings → Relay.');
       return false;
     }
@@ -141,6 +131,39 @@ function network() {
     else if (confirm(`Join ${address} through ${relay}?`)) server = address;
   }
   return { relay, useRelay, server };
+}
+
+// SDL handles input on the game's thread, too late to cancel it.
+function takeInput(canvas, live) {
+  // SDL gives text input focus only while the canvas has it.
+  canvas.focus();
+  const stop = (e) => e.preventDefault();
+  canvas.addEventListener('contextmenu', stop, live);
+  canvas.addEventListener('wheel', stop, { ...live, passive: false });
+  // middle-click scrolling and paste, back and forward
+  for (const type of ['mousedown', 'mouseup', 'auxclick']) {
+    canvas.addEventListener(type, (e) => (e.button == 1 || e.button > 2) && stop(e), live);
+  }
+  const game = (e) => !e.target.closest?.('dialog');
+  addEventListener('keydown', (e) => {
+    if (!game(e)) return;
+    if (e.isComposing || e.keyCode == 229) return e.stopImmediatePropagation();
+    if (canvas.onpaste && ((e.ctrlKey || e.metaKey) && !e.altKey && e.code == 'KeyV' ||
+        e.shiftKey && e.key == 'Insert')) return;
+    const named = e.key.length > 1 && e.key != 'Dead' && [...e.key].length > 1;
+    const combined = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState('AltGraph');
+    if (named || combined) stop(e);
+  }, live);
+  // With EditContext text comes by textupdate. Otherwise this stops find-as-you-type.
+  addEventListener('keypress', (e) => {
+    if (!game(e)) return;
+    if (canvas.editContext) e.stopImmediatePropagation();
+    else stop(e);
+  }, live);
+  // Escape and reserved combinations need a keyboard lock (Chromium).
+  document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement) navigator.keyboard?.lock().catch((e) => console.warn(`No keyboard lock: ${e.message}`));
+  }, live);
 }
 
 function playSession(signal) {
@@ -180,7 +203,7 @@ async function start() {
   if (launched) app();
   const running = new AbortController();
   const live = { signal: running.signal };
-  // A launch can deliver file handles before the service worker reloads the page to install a new build.
+  // Files can arrive before the reload to a new build.
   const { factorioExit, ...state } = history.state ?? {};
   const openedFiles = state.openedFiles ?? [];
   const reload = (message) => {
@@ -199,8 +222,7 @@ async function start() {
     window.Module?.onFiles?.();
   };
   window.launchQueue?.setConsumer(({ files }) => openFiles(files));
-  // Reloading drops the Wasm heap, workers and game lock. Consume the exit message once,
-  // before taking the lock or compiling the game. Leave pending files for Start again.
+  // Reloading drops the heap, the workers and the lock.
   if (factorioExit) {
     history.replaceState(state, '');
     return end(factorioExit);
@@ -209,7 +231,7 @@ async function start() {
     delete state.openedFiles;
     history.replaceState(state, '');
   }
-  // Take files before SDL copies them into its temporary filesystem. SDL keeps text drops.
+  // SDL would copy them into its temporary file system.
   for (const type of ['dragover', 'drop']) {
     addEventListener(type, (e) => {
       if (!e.dataTransfer.types.includes('Files')) return;
@@ -226,12 +248,10 @@ async function start() {
     status.textContent = '';
   }
   if (navigator.serviceWorker.controller != controller) return reload();
-  // The installed build compiles and the graphics adapter comes while the host is asked for its build (the first line
-  // of its sw.js), which installs when it is another (registration.update() alone takes 3 s in Chromium). A host that
-  // does not answer within 5 s counts as offline, and the installed build starts.
+  // registration.update() alone takes 3 s in Chromium.
   const compiled = controller && crossOriginIsolated ? compileGame() : null;
   compiled?.catch(() => {});
-  // Browsers fall back to nothing when WebGPU has no adapter; the module then renders with WebGL2.
+  // Without an adapter the game draws with WebGL2.
   const gpu = navigator.gpu?.requestAdapter();
   let installed;
   if (controller) {
@@ -253,9 +273,9 @@ async function start() {
     if ((await settled(update)) == 'activated') return reload();
     if (!crossOriginIsolated) throw new Error(`${status.textContent}. Reloading the page continues the download.`);
   }
-  // Another tab's update, activated while this one waited, serves another build's files.
+  // Another tab's update serves another build's files.
   if (navigator.serviceWorker.controller != controller) return reload();
-  // A page loaded around the service worker, as with a forced reload, goes through it once reloaded.
+  // A forced reload goes around the service worker.
   if (!crossOriginIsolated || !controller) {
     if (!registration.active) throw new Error('Installing the game failed. Reloading the page tries again.');
     if (controller) throw new Error('The page is not cross-origin isolated.');
@@ -263,7 +283,7 @@ async function start() {
   }
   if (await prepare(registration.scope, await installed, running.signal)) return reload();
   status.textContent = 'Starting Factorio';
-  // Firefox asks the player, so only once. Chromium (userAgentData) decides silently and may agree later.
+  // Firefox asks the player, so only once. Chromium decides silently and may agree later.
   const noticed = localStorage.getItem('storageNotice');
   const asked = (!noticed || navigator.userAgentData) && navigator.storage.persist().catch(() => {});
   if (navigator.userAgentData) await asked;
@@ -274,40 +294,7 @@ async function start() {
   const { relay, useRelay, server } = network();
   const adapter = await gpu;
   const canvas = document.getElementById('canvas');
-  // SDL gives the game keyboard focus, which text input needs, at each window focus event only while the canvas is
-  // the focused element; otherwise a tab switch during loading leaves text fields dead.
-  canvas.focus();
-  // While the game runs it takes the input it uses before the browser acts on it (SDL passes keys and the wheel to
-  // the game's thread, too late to cancel them), and leaving during play asks first. Page dialogs keep their keys.
-  const stop = (e) => e.preventDefault();
-  canvas.addEventListener('contextmenu', stop, live);
-  canvas.addEventListener('wheel', stop, { ...live, passive: false });
-  // middle-click scrolling and paste, back and forward
-  for (const type of ['mousedown', 'mouseup', 'auxclick']) {
-    canvas.addEventListener(type, (e) => (e.button == 1 || e.button > 2) && stop(e), live);
-  }
-  const game = (e) => !e.target.closest?.('dialog');
-  addEventListener('keydown', (e) => {
-    if (!game(e)) return;
-    if (e.isComposing || e.keyCode == 229) return e.stopImmediatePropagation();
-    if (canvas.onpaste && ((e.ctrlKey || e.metaKey) && !e.altKey && e.code == 'KeyV' ||
-        e.shiftKey && e.key == 'Insert')) return;
-    const named = e.key.length > 1 && e.key != 'Dead' && [...e.key].length > 1;
-    const combined = (e.ctrlKey || e.altKey || e.metaKey) && !e.getModifierState('AltGraph');
-    if (named || combined) stop(e);
-  }, live);
-  // EditContext delivers text through textupdate. Otherwise SDL receives keypress, and the browser skips its
-  // find-as-you-type action.
-  addEventListener('keypress', (e) => {
-    if (!game(e)) return;
-    if (canvas.editContext) e.stopImmediatePropagation();
-    else stop(e);
-  }, live);
-  // Escape and the browser's reserved combinations reach the game only through a keyboard lock (Chromium).
-  document.addEventListener('fullscreenchange', () => {
-    if (document.fullscreenElement) navigator.keyboard?.lock().catch((e) => console.warn(`No keyboard lock: ${e.message}`));
-  }, live);
-  // The game restarts itself (after mod changes, for one) with new arguments, which the reloaded page passes on.
+  takeInput(canvas, live);
   const restart = JSON.parse(sessionStorage.getItem('arguments') ?? '[]');
   sessionStorage.removeItem('arguments');
   if (server && !restart.length) restart.push('--mp-connect', server);
@@ -317,7 +304,7 @@ async function start() {
     try {
       reload(message);
     } catch (e) {
-      // If the browser cannot save the history entry, keep the original error visible.
+      // If the history entry cannot be saved, the error stays visible.
       end(message ?? e.message);
     }
   };
@@ -325,10 +312,10 @@ async function start() {
     onFirstFrame: () => { status.textContent = ''; },
     onPlaying: playSession(running.signal),
     openedFiles,
-    // Emscripten moves Module.canvas to the game's thread, where WebGL2 draws; wink draws WebGPU from this thread.
+    // Emscripten moves Module.canvas to the game's thread. wink draws from this one.
     canvas: adapter ? document.createElement('canvas') : canvas,
     winkCanvas: canvas,
-    // The backend, then the command line; at /usr/bin the game looks for its data in /usr/share/factorio.
+    // At /usr/bin the game looks for its data in /usr/share/factorio.
     arguments: [adapter ? 'webgpu' : 'webgl2', '/usr/bin/factorio', ...restart],
     preRun: [() => (Module.ENV.WISP_URL = relay)],
     useRelay,
@@ -339,7 +326,7 @@ async function start() {
         void compiled
           .then(async (module) => done(await WebAssembly.instantiate(module, imports), module))
           .catch((e) => Module.onAbort(e.message))),
-    // Defined here, output of every thread reaches the page's console.
+    // Defined here, output of every thread reaches the console.
     print: (text) => console.log(text),
     printErr: (text) => console.error(text),
     onAbort: (what) => finish(`Stopped: ${what}`),

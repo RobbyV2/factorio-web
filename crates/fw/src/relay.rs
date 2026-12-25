@@ -1,7 +1,3 @@
-// The wisp relay browser clients reach the network through: epoxy-server with a configuration for one of two scopes,
-// which it reports to clients as its message of the day. Both carry the game's HTTPS requests to factorio.com (login,
-// the server list, user verification); UDP goes to public addresses, or with a server given, only to that server.
-
 use std::{
     fs::{self, File},
     io::{self, Seek, Write},
@@ -14,11 +10,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 
 const MIB: f64 = (1 << 20) as f64;
-// Per connection in the internet scope, sized for Factorio with room to spare: play sends about 60 small UDP packets a
-// second each way, a map download arrives at a few MB/s, and the client sends little more than input actions.
+// per connection: a map download takes a few MB/s, play sends 60 small packets a second
 const DOWNLOAD: f64 = 8.0 * MIB;
 const UPLOAD: f64 = MIB;
-// One wisp packet in a WebSocket message: the client's 32 KiB TCP chunks and any UDP datagram (65,507 bytes).
+// 32 KiB TCP chunks and datagrams of up to 65,507 bytes
 const MESSAGE: u32 = 64 << 10;
 
 #[derive(clap::Args)]
@@ -62,63 +57,17 @@ impl Options {
             .exec();
         Err(e).with_context(|| format!("running {}", self.exe.display()))
     }
-}
 
-fn origin(value: &str) -> Result<String> {
-    let uri: http::Uri = value.parse()?;
-    let scheme = uri
-        .scheme_str()
-        .context("expected an HTTP or HTTPS page origin")?;
-    let authority = uri.authority().context("missing origin host")?;
-    let host = authority.host().to_ascii_lowercase();
-    ensure!(
-        matches!(scheme, "http" | "https")
-            && !host.is_empty()
-            && !authority.as_str().contains(['@', '*', '%'])
-            && !value.contains('#')
-            && uri.path() == "/"
-            && uri.query().is_none(),
-        "expected a page origin such as https://play.example"
-    );
-    let mut origin = format!("{scheme}://{host}");
-    if authority.as_str().len() != host.len() {
-        let port = authority.port_u16().context("invalid origin port")?;
-        if !matches!((scheme, port), ("http", 80) | ("https", 443)) {
-            origin.push_str(&format!(":{port}"));
-        }
-    }
-    Ok(origin)
-}
-
-// A pipe can fill before exec starts its reader. Keep the account list off disk and out of argv.
-fn relay_input(config: &Value) -> io::Result<File> {
-    let fd = unsafe { libc::memfd_create(c"relay".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(config.to_string().as_bytes())?;
-    file.rewind()?;
-    Ok(file)
-}
-
-impl Options {
     fn config(&self) -> Result<Value> {
         let server = self.server.as_deref();
         let bind = &self.bind;
         let tls = &self.tls;
         let users = self.users.as_deref();
         let host_port = self.host_port;
-        if let Some(port) = host_port {
-            ensure!(
-                port >= 1024 && users.is_some() && server.is_none(),
-                "--host-port requires --users, an unprivileged port and no fixed server"
-            );
-            ensure!(
-                bind.parse::<std::net::SocketAddr>().is_ok(),
-                "--host-port requires an IP address in --bind"
-            );
-        }
+        ensure!(
+            host_port.is_none() || bind.parse::<std::net::SocketAddr>().is_ok(),
+            "--host-port requires an IP address in --bind"
+        );
         let accounts = match users {
             Some(file) => accounts(file)?,
             None => Map::new(),
@@ -145,8 +94,7 @@ impl Options {
                 "block_tcp_ports": [[0, 65535]],
             },
         });
-        // UDP to one server, or to any public address on ports from 1024: below lie DNS, NTP and other services no
-        // Factorio server uses
+        // Below 1024 lie DNS, NTP and others that no Factorio server uses.
         let (scope, udp, ports) = match server {
             None => {
                 c["wisp"]["extensions"] = json!(["udp", "motd", "factorio"]);
@@ -181,7 +129,44 @@ impl Options {
     }
 }
 
-// A server as host:port, an IPv6 host in brackets.
+fn origin(value: &str) -> Result<String> {
+    let uri: http::Uri = value.parse()?;
+    let scheme = uri
+        .scheme_str()
+        .context("expected an HTTP or HTTPS page origin")?;
+    let authority = uri.authority().context("missing origin host")?;
+    let host = authority.host().to_ascii_lowercase();
+    ensure!(
+        matches!(scheme, "http" | "https")
+            && !host.is_empty()
+            && !authority.as_str().contains(['@', '*', '%'])
+            && !value.contains('#')
+            && uri.path() == "/"
+            && uri.query().is_none(),
+        "expected a page origin such as https://play.example"
+    );
+    let mut origin = format!("{scheme}://{host}");
+    if authority.as_str().len() != host.len() {
+        let port = authority.port_u16().context("invalid origin port")?;
+        if !matches!((scheme, port), ("http", 80) | ("https", 443)) {
+            origin.push_str(&format!(":{port}"));
+        }
+    }
+    Ok(origin)
+}
+
+// A pipe can fill before the relay reads it. The accounts stay off disk and out of argv.
+fn relay_input(config: &Value) -> io::Result<File> {
+    let fd = unsafe { libc::memfd_create(c"relay".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(config.to_string().as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
 fn address(server: &str) -> Result<(&str, u16)> {
     let (host, port) = server
         .rsplit_once(':')
@@ -201,7 +186,6 @@ fn address(server: &str) -> Result<(&str, u16)> {
     }
 }
 
-// name:password lines
 fn accounts(file: &Path) -> Result<Map<String, Value>> {
     let text = fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let users = text

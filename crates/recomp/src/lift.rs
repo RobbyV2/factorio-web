@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use object::{Architecture, read::archive::ArchiveFile};
 use rayon::prelude::*;
 use yaxpeax_arch::{Decoder, U8Reader};
@@ -14,12 +14,19 @@ use yaxpeax_arm::armv8::a64::{InstDecoder, Instruction, Opcode, Operand, ShiftSt
 
 use crate::profile::Profile;
 use crate::program::{ImportKind, Program};
-use crate::{group, table};
+use crate::rules::{INSERTED, Optimizations, Report, digest};
+use crate::sem::bank::Contract;
+use crate::{group, offset, table};
 
 pub const LOAD_BASE: u64 = 0x100_0000;
 pub(crate) const NZCV: u16 = 0x5a10;
+// Imports that neither throw nor run other code
+const QUIET: [&str; 10] = [
+    "memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen", "malloc", "calloc", "realloc",
+    "free",
+];
 // Functions that do not return to their fallthrough (imports or static C++ unwind/abort symbols)
-const NORETURN: [&str; 22] = [
+const NORETURN: [&str; 21] = [
     "abort",
     "exit",
     "_exit",
@@ -36,7 +43,6 @@ const NORETURN: [&str; 22] = [
     "__cxa_throw",
     "__cxa_rethrow",
     "_Unwind_Resume",
-    "_Unwind_Resume_or_Rethrow",
     "_ZSt9terminatev",
     "__cxa_bad_cast",
     "__cxa_bad_typeid",
@@ -46,7 +52,9 @@ const NORETURN: [&str; 22] = [
 const FILE_BYTES: usize = 4 << 20;
 // instructions per piece of a giant function
 const PIECE: u64 = 16384;
-const RT_H: &str = include_str!("rt.h");
+pub const RT_H: &str = include_str!("rt.h");
+// the first address an offset may reach is the first the guest has
+const _: () = assert!(offset::folds(LOAD_BASE) && !offset::folds(LOAD_BASE + 1));
 
 #[derive(Default)]
 pub struct Stats {
@@ -60,8 +68,14 @@ pub struct Stats {
     pub samples: u64,
     pub hot: usize,
     pub promoted: usize,
+    // 8-byte loads of shared_ptr counts and guards, made as wide as the writes they read
+    pub narrowed: usize,
     pub specialized: usize,
-    pub scans: usize,
+    // by a constant, written back from a multiplication
+    pub divisions: usize,
+    pub optimizations: Report,
+    // the digest of all it wrote, which names a translation
+    pub text: String,
     pub c_bytes: usize,
     pub files: usize,
     pub hooks: usize,
@@ -78,6 +92,7 @@ impl Stats {
         self.unrecovered += o.unrecovered;
         self.indirect += o.indirect;
         self.promoted += o.promoted;
+        self.narrowed += o.narrowed;
         self.c_bytes += o.c_bytes;
         for (k, n) in &o.unsupported {
             *self.unsupported.entry(k.clone()).or_default() += n;
@@ -88,11 +103,9 @@ impl Stats {
 impl fmt::Display for Stats {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let pct = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
-        writeln!(
-            f,
-            "functions      {}, {} optimized scans",
-            self.functions, self.scans
-        )?;
+        writeln!(f, "functions      {}", self.functions)?;
+        writeln!(f, "optimizations  {}", self.optimizations)?;
+        writeln!(f, "text           {}", self.text)?;
         writeln!(
             f,
             "instructions   {} of {} ({:.3}%)",
@@ -104,6 +117,11 @@ impl fmt::Display for Stats {
             f,
             "jump tables    {} recovered, {} unrecovered, {} other indirect br",
             self.tables, self.unrecovered, self.indirect
+        )?;
+        writeln!(
+            f,
+            "narrowed       {} loads of shared_ptr counts and guards",
+            self.narrowed
         )?;
         if self.hooks + self.unhooked.len() > 0 {
             writeln!(
@@ -120,6 +138,11 @@ impl fmt::Display for Stats {
                 self.samples, self.hot, self.promoted, self.specialized
             )?;
         }
+        writeln!(
+            f,
+            "divisions      {} by a constant, each compared with its instructions",
+            self.divisions
+        )?;
         writeln!(
             f,
             "C              {:.1} MiB in {} files",
@@ -146,15 +169,43 @@ pub(crate) struct Env<'p> {
     pub wraps: BTreeSet<u64>,
     pub noreturn: BTreeSet<u64>,
     pub nothrow: BTreeSet<u64>,
+    // functions that lead to nothing but `QUIET` imports, so that no landing pad of a caller follows them
+    pub quiet: BTreeSet<u64>,
     pub guards: BTreeMap<u64, u64>,
     pub counted: BTreeMap<u64, Vec<u64>>,
+    // where every jump table starts
+    pub tables: BTreeSet<u64>,
+    pub bank: BTreeMap<u64, Contract>,
+    // what functions whose address is taken read of the bank or return changed: a call through a pointer, which may
+    // reach any of them, passes it and takes it back, and so does every function
+    pub shared: Contract,
+    // entries that are no functions of their own: pieces of cut functions, and code only jumps lead to
+    pub parts: BTreeSet<u64>,
 }
 
 impl Env<'_> {
+    // whether its caller has to know that it reads registers of the bank or returns them changed
+    fn shares(&self, a: u64) -> bool {
+        let c = self.bank.get(&a);
+        c.is_some_and(|c| c.join(self.shared) != self.shared)
+    }
+
     pub fn decode(&self, a: u64) -> Option<Instruction> {
         let word = self.p.word(a)?;
         match InstDecoder::default().decode(&mut U8Reader::new(&word.to_le_bytes()[..])) {
-            Ok(i) if i.opcode != Opcode::Invalid => Some(i),
+            Ok(mut i) if i.opcode != Opcode::Invalid => {
+                // yaxpeax calls the zero extension of w<m> in a 64-bit sum a left shift, which keeps 32 bits
+                if let [
+                    _,
+                    Operand::RegisterOrSP(SizeCode::X, _),
+                    Operand::RegShift(style @ ShiftStyle::LSL, _, SizeCode::W, _),
+                    _,
+                ] = &mut i.operands
+                {
+                    *style = ShiftStyle::UXTW;
+                }
+                Some(i)
+            }
             // SVE and SME encodings, undefined on the modeled CPU: its hwcaps report neither
             _ if word >> 25 & 0xf == 0b0010 || word >> 25 & 0xf == 0 && word >> 31 == 1 => {
                 Some(Instruction {
@@ -233,6 +284,52 @@ impl Env<'_> {
             for entry in remove {
                 self.nothrow.remove(&entry);
             }
+        }
+    }
+
+    // whether a call of `t` can neither throw nor longjmp
+    pub fn is_quiet(&self, t: u64) -> bool {
+        match self.imports.get(&t) {
+            Some(n) => QUIET.contains(&n.trim_start_matches("imp_")),
+            None => self.quiet.contains(&t) && !self.wraps.contains(&t),
+        }
+    }
+
+    fn compute_quiet(&mut self) {
+        // where each function goes, none if a register decides it
+        let leads = |(&start, &end): (&u64, &u64)| {
+            let mut to = Vec::new();
+            for a in (start..end).step_by(4) {
+                let Some(i) = self.decode(a) else { continue };
+                match flow(a, &i) {
+                    Flow::Call => match i.operands[0] {
+                        Operand::PCOffset(off) if !self.calls_noreturn(a, &i) => {
+                            to.push(a.wrapping_add_signed(off));
+                        }
+                        _ => return None,
+                    },
+                    Flow::Jump(t) | Flow::Branch(t) if !(start..end).contains(&t) => to.push(t),
+                    _ if matches!(i.opcode, Opcode::BR | Opcode::SVC) => return None,
+                    _ if i.opcode == Opcode::RET
+                        && i.operands[0] != Operand::Register(SizeCode::X, 30) =>
+                    {
+                        return None;
+                    }
+                    Flow::Next if a + 4 == end => to.push(end),
+                    _ => {}
+                }
+            }
+            Some((start, to))
+        };
+        let mut found: Vec<(u64, Vec<u64>)> = self.entries.par_iter().filter_map(leads).collect();
+        self.quiet = found.iter().map(|f| f.0).collect();
+        loop {
+            let before = found.len();
+            found.retain(|(_, to)| to.iter().all(|&t| self.is_quiet(t)));
+            if found.len() == before {
+                return;
+            }
+            self.quiet = found.iter().map(|f| f.0).collect();
         }
     }
 
@@ -325,8 +422,12 @@ pub(crate) struct Lifted {
     pub c: String,
     pub callees: BTreeSet<u64>,
     pub promotions: Vec<(String, String)>,
+    // where its jump tables start
+    pub tables: Vec<u64>,
+    pub divisions: Vec<crate::sem::division::Division>,
     pub imports: BTreeSet<String>,
     pub stats: Stats,
+    pub groups: Vec<crate::sem::arithmetic::Group>,
     pub stores: crate::sem::Stores,
 }
 
@@ -350,10 +451,16 @@ pub fn translate(
     trace: bool,
     runtime: &BTreeSet<String>,
     profile: Option<&Path>,
+    optimizations: &Optimizations,
 ) -> Result<Stats> {
     if p.arch != Architecture::Aarch64 {
         bail!("translation reads AArch64 only, not {:?}", p.arch);
     }
+    let mut written = BTreeMap::new();
+    let out: &mut Out = &mut |name: &str, bytes: &[u8]| {
+        written.insert(name.to_owned(), digest(bytes));
+        out(name, bytes)
+    };
     let image = Image::new(p, runtime)?;
     let imports: BTreeMap<u64, &str> = image
         .stubs
@@ -387,7 +494,7 @@ pub fn translate(
             .filter_map(|&(h, a)| Some((a?, h)))
     };
     // calls to a wrapped function enter w_<address>, which hands the wrapper the original
-    let wraps: BTreeMap<u64, &String> = found("wrap_").collect();
+    let mut wraps: BTreeMap<u64, String> = found("wrap_").map(|(a, h)| (a, h.clone())).collect();
     let syms: Vec<(u64, &String)> = found("sym_").collect();
     let hooked = found("hook_")
         .map(|(a, h)| (a, h.clone()))
@@ -417,8 +524,13 @@ pub fn translate(
             )
             .collect(),
         nothrow: BTreeSet::new(),
+        quiet: BTreeSet::new(),
+        tables: BTreeSet::new(),
+        bank: BTreeMap::new(),
+        shared: Contract::default(),
+        parts: BTreeSet::new(),
     };
-    let starts: BTreeSet<u64> = p
+    let mut starts: BTreeSet<u64> = p
         .symbols
         .keys()
         .chain(p.unwind.keys())
@@ -456,6 +568,8 @@ pub fn translate(
         }
     }
 
+    env.parts = pieces.clone();
+    env.parts = pieces.clone();
     let entries: Vec<u64> = env.entries.keys().copied().collect();
     loop {
         let found: Vec<bool> = entries
@@ -474,7 +588,32 @@ pub fn translate(
             break;
         }
     }
+    let (mut replacements, mut report) = optimizations.replacements(&env);
+    for (a, name) in replacements.iter().flat_map(|r| &r.hooks) {
+        let entered = if name.starts_with("wrap_") {
+            wraps.insert(*a, name.clone());
+            env.wraps.insert(*a);
+            format!("w_{a:x}")
+        } else {
+            env.entries.remove(a);
+            starts.remove(a);
+            name.clone()
+        };
+        if let Some(other) = env.imports.insert(*a, entered) {
+            bail!("{name} and {other} replace the same function");
+        }
+    }
     env.compute_nothrow();
+    env.compute_quiet();
+    let jumps = env.entries.iter().filter(|&(&a, &end)| {
+        let mut code = (a..end).step_by(4).filter_map(|a| p.word(a));
+        code.any(|w| w & 0xffff_fc1f == 0xd61f_0000) // br
+    });
+    let jumps: Vec<u64> = jumps.map(|e| *e.0).collect();
+    let tables = jumps
+        .par_iter()
+        .flat_map_iter(|&a| crate::sem::lift(&env, a, false, None).tables);
+    env.tables = tables.collect();
 
     let profile_dir = profile;
     let roots: Vec<u64> = if !trace && runtime.contains("guest_registers") {
@@ -493,32 +632,83 @@ pub fn translate(
     if !trace {
         env.counted = profile.frequent_targets(&env, &starts);
     }
-    let loops = crate::sem::loops::Loops::find(&env);
+    let edited = optimizations.edited(&env);
     let mut lifted: BTreeMap<u64, Lifted> = BTreeMap::new();
-    let mut todo: Vec<u64> = env.entries.keys().copied().collect();
-    while !todo.is_empty() {
-        let results: Vec<Lifted> = todo
-            .par_iter()
-            .map(|&a| {
-                let in_loop = loops.hot.contains(&a);
-                let hot = profile.hot(a) || in_loop;
-                crate::sem::lift(&env, a, hot, in_loop)
-            })
-            .collect();
-        let mut found = BTreeSet::new();
-        for (a, l) in todo.iter().zip(results) {
-            found.extend(l.callees.iter().filter(|t| !env.entries.contains_key(t)));
-            lifted.insert(*a, l);
+    // functions the executable or the runtime has a pointer to
+    let mut addressed = p.addressed();
+    addressed.extend(syms.iter().map(|s| s.0));
+    let mut todo: BTreeSet<u64> = env.entries.keys().copied().collect();
+    let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let needs = loop {
+        while !todo.is_empty() {
+            let results: Vec<(u64, Lifted)> = todo
+                .par_iter()
+                .map(|&a| {
+                    let edited = edited.get(&a).copied();
+                    let hot = profile.hot(a) || edited.is_some();
+                    (a, crate::sem::lift(&env, a, hot, edited))
+                })
+                .collect();
+            todo.clear();
+            let shared = env.shared;
+            for (a, l) in &results {
+                for &t in &l.callees {
+                    callers.entry(t).or_default().insert(*a);
+                    if !env.entries.contains_key(&t) {
+                        todo.insert(t);
+                    }
+                }
+            }
+            for t in todo.clone() {
+                let end = env.next_entry(t);
+                env.entries.insert(t, end);
+                env.parts.insert(t);
+            }
+            // Callers are lifted again when a contract turns out larger than they knew. It only grows, so this ends.
+            for (a, mut l) in results {
+                let old = env.bank.get(&a).copied().unwrap_or_default();
+                l.stores.contract = l.stores.contract.join(old);
+                if l.stores.contract != old {
+                    env.bank.insert(a, l.stores.contract);
+                    todo.extend(callers.get(&a).into_iter().flatten());
+                }
+                lifted.insert(a, l);
+            }
+            for a in addressed.difference(&env.parts) {
+                // what one of them changes the others give back as they got it
+                let c = env.bank.get(a).copied().unwrap_or_default();
+                env.shared.reads |= c.reads | c.changes;
+                env.shared.changes |= c.changes;
+            }
+            // what a function returns changed and has no unwind rule for, an exception leaves changed too
+            let throws = env.bank.iter().filter(|(a, _)| !env.is_quiet(**a));
+            let left = throws.filter_map(|(a, c)| Some(c.changes & !p.unwound.get(a)?));
+            let left = left.fold(0, |m, left| m | left);
+            env.shared.reads |= left;
+            env.shared.changes |= left;
+            if env.shared != shared {
+                todo.extend(env.entries.keys());
+            }
         }
-        for &t in &found {
-            let end = env.next_entry(t);
-            env.entries.insert(t, end);
+        let needs = crate::sem::needs(&lifted, &env);
+        for (to, regs) in crate::sem::bank::owed(&lifted, &needs, &env) {
+            let known = match to {
+                Some(a) => env.bank.entry(a).or_default(),
+                None => &mut env.shared,
+            };
+            known.reads |= regs;
+            known.changes |= regs;
+            match to {
+                Some(a) => todo.extend(callers.get(&a).into_iter().flatten().chain([&a])),
+                None => todo.extend(env.entries.keys()),
+            }
         }
-        todo = found.into_iter().collect();
-    }
+        if todo.is_empty() {
+            break needs;
+        }
+    };
 
     let order = profile.order(&lifted, &env)?;
-    let needs = crate::sem::needs(&lifted, &env.nothrow);
     let mut texts: Vec<String> = lifted
         .values_mut()
         .collect::<Vec<_>>()
@@ -530,8 +720,9 @@ pub fn translate(
             stores.emit(&c, &needs, k, &env.nothrow)
         })
         .collect();
-    let scans = loops.emit(&needs, &mut texts);
-    // Check each loop against its complete ordinary body. Only then add
+    optimizations.edit(&env, &needs, edited.into_keys(), &mut texts, &mut report)?;
+    optimizations.copy(&env, &needs, &texts, &mut replacements)?;
+    // Rules are checked against each complete ordinary body. Only now add
     // profiled alternatives at surviving calls, identified by the return PC.
     for (text, f) in texts.iter_mut().zip(lifted.values()) {
         for (call, guard) in &f.promotions {
@@ -541,11 +732,58 @@ pub fn translate(
         }
     }
 
+    // Functions with a convention of their own that nothing has a pointer to. One traps.
+    let private: BTreeSet<u64> = env
+        .entries
+        .keys()
+        .filter(|a| {
+            let own = env.shares(**a) || needs.unusual(**a) || env.reads_flags(**a);
+            own && !addressed.contains(a)
+        })
+        .copied()
+        .collect();
+
+    let texts_and_code = texts.iter().map(String::as_str);
+    texts_and_code
+        .chain(replacements.iter().map(|r| r.code.as_str()))
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .try_for_each(offsets)?;
+
+    let groups = lifted.values().flat_map(|l| &l.groups);
+    let forms: BTreeMap<String, _> = groups.map(|g| (g.form(), g)).collect();
+    let proofs: Vec<_> = (forms.values().enumerate())
+        .map(|(k, g)| g.proof(k))
+        .collect();
+    let part = |i: usize| proofs.iter().map(|p| p[i].as_str()).collect::<String>();
+    out("chains.h", part(0).as_bytes())?;
+    let head = "noncomputable section\nnamespace Lists\nopen Group Rt\n";
+    let claims: String = proofs.iter().map(|p| format!("{} ∧ ", p[2])).collect();
+    let lists = format!(
+        "prelude\nimport Group\nimport Groups\n{head}{}def groups : Prop := {claims}True\nend Lists\n",
+        part(1)
+    );
+    out("Lists.lean", lists.as_bytes())?;
+    // in parts, which Lean checks side by side
+    let mut whole = String::from("prelude\n");
+    for (k, some) in proofs.chunks(32).enumerate() {
+        let some: String = some.iter().map(|p| p[3].as_str()).collect();
+        let text = format!("prelude\nimport Agree\nimport Lists\n{head}{some}end Lists\n");
+        out(&format!("Ties{k}.lean"), text.as_bytes())?;
+        writeln!(whole, "import Ties{k}")?;
+    }
+    let names: String = (0..proofs.len()).map(|k| format!("t{k}, ")).collect();
+    write!(
+        whole,
+        "import Lists\n{head}theorem hold : groups := ⟨{names}trivial⟩\nend Lists\n"
+    )?;
+    out("Ties.lean", whole.as_bytes())?;
+
     crate::placement::emit(&env, out, profile_dir)?;
     out("branches.txt", &recorded(profile_dir, "branches")?)?;
     let mut stats = Stats {
         samples: profile.samples,
-        scans,
+        optimizations: report,
         hot: order.len(),
         hooks: hooks.iter().filter(|(_, a)| a.is_some()).count(),
         unhooked: hooks
@@ -563,13 +801,19 @@ pub fn translate(
             .iter()
             .map(|d| format!("void {d}(Ctx *);\n"))
             .collect();
-        out(
-            &format!("f{n:04}.c"),
-            format!(
-                "#include \"rt.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n{head}{file}#ifdef __cplusplus\n}}\n#endif\n"
-            )
-            .as_bytes(),
-        )?;
+        let text = format!(
+            "#include \"rt.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n{head}{file}#ifdef __cplusplus\n}}\n#endif\n"
+        );
+        // what the proofs of the edits compare the file with
+        let [open, close] = INSERTED;
+        let mut parts = text.split(open);
+        let start = parts.next().unwrap_or_default();
+        let rest: String = parts.filter_map(|p| Some(p.split_once(close)?.1)).collect();
+        if !rest.is_empty() {
+            let old = [start, &rest].concat();
+            out(&format!("f{n:04}.c.old"), old.as_bytes())?;
+        }
+        out(&format!("f{n:04}.c"), text.replace(INSERTED, "").as_bytes())?;
         *n += 1;
         file.clear();
         decls.clear();
@@ -615,6 +859,8 @@ pub fn translate(
             };
             if included.insert(b) {
                 declare(b, &lifted[&b]);
+                crate::sem::division::check(&env, &lifted[&b].divisions, callee.body)
+                    .with_context(|| format!("in the copy of f_{b:x}"))?;
                 file.push_str(&callee.body.replacen(
                     &format!("{ty} {prefix}_"),
                     &format!("static inline __attribute__((always_inline)) {ty} {alias}_"),
@@ -643,6 +889,9 @@ pub fn translate(
                 c = Cow::Owned(c.replacen(&sig, &entry, 1));
             }
         }
+        crate::sem::division::check(&env, &l.divisions, &c)
+            .with_context(|| format!("in f_{a:x}"))?;
+        stats.divisions += l.divisions.len();
         stats.c_bytes += file.len() - start + c.len();
         extra += file.len() - start + c.len() - source.len();
         if order.contains_key(a) {
@@ -659,12 +908,15 @@ pub fn translate(
         flush(out, &mut file, &mut decls, &mut n)?;
     }
     stats.files = n;
+    for r in &replacements {
+        out(&format!("f_{}.c", r.rule), r.code.as_bytes())?;
+    }
     out("rt.h", RT_H.as_bytes())?;
     out(
         "dispatch.c",
         format!(
             "#include \"rt.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n{}{}\n#ifdef __cplusplus\n}}\n#endif\n",
-            dispatch(&env, &pieces, &wraps, &syms, &order)?,
+            dispatch(&env, &pieces, &private, &wraps, &syms, &order)?,
             image.describe(p)
         )
         .as_bytes(),
@@ -681,7 +933,24 @@ pub fn translate(
         )
         .as_bytes(),
     )?;
+    stats.text = digest(format!("{written:?}").as_bytes());
     Ok(stats)
+}
+
+// Every offset the Wasm instruction adds to a guest address is one that cannot wrap where the guest's sum does not.
+fn offsets(c: &str) -> Result<()> {
+    for (at, _) in c.match_indices("MEM(") {
+        let mut depth = 0;
+        let access = c[at..].split_inclusive(|x| {
+            depth += i32::from(x == '(') - i32::from(x == ')');
+            x == ')' && depth == 0
+        });
+        let access = access.into_iter().next().unwrap_or_default();
+        let offset = access.trim_end_matches(')').rsplit_once(", ");
+        let offset = offset.and_then(|(_, k)| k.parse().ok());
+        ensure!(offset.is_some_and(offset::folds), "the offset of {access}");
+    }
+    Ok(())
 }
 
 // All profiles of a kind in a directory, one after another
@@ -700,26 +969,33 @@ fn recorded(dir: Option<&Path>, kind: &str) -> Result<Vec<u8>> {
 
 pub type Out<'a> = dyn FnMut(&str, &[u8]) -> Result<()> + 'a;
 
-/// Translates into a directory, dropping the numbered files, and what was compiled from them, of an earlier, larger
-/// translation.
+/// Translates into a directory, dropping the files, and what was compiled from them, that only an earlier translation
+/// had.
 pub fn translate_into(
     p: &Program,
     dir: &Path,
     trace: bool,
     runtime: &BTreeSet<String>,
     profile: Option<&Path>,
+    optimizations: &Optimizations,
 ) -> Result<Stats> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let mut out = |name: &str, bytes: &[u8]| write_if_changed(&dir.join(name), bytes);
-    let stats = translate(p, &mut out, trace, runtime, profile)?;
+    let mut written = BTreeSet::new();
+    let mut out = |name: &str, bytes: &[u8]| {
+        written.insert(name.to_owned());
+        write_if_changed(&dir.join(name), bytes)
+    };
+    let stats = translate(p, &mut out, trace, runtime, profile, optimizations)?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path
             .file_name()
             .and_then(|f| f.to_str())
             .unwrap_or_default();
-        if let Some((k, _)) = name.strip_prefix('f').and_then(|f| f.split_once(".c"))
-            && k.parse::<usize>().is_ok_and(|k| k >= stats.files)
+        let source = name.strip_suffix(".o").unwrap_or(name);
+        if name.starts_with('f')
+            && (source.ends_with(".c") || source.ends_with(".c.old"))
+            && !written.contains(source)
         {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
@@ -739,21 +1015,26 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 fn dispatch(
     env: &Env,
     pieces: &BTreeSet<u64>,
-    wraps: &BTreeMap<u64, &String>,
+    private: &BTreeSet<u64>,
+    wraps: &BTreeMap<u64, String>,
     syms: &[(u64, &String)],
     order: &BTreeMap<u64, usize>,
 ) -> Result<String> {
     // A guard can replace lookup only for the public function itself.
     // Check sampled and counted targets against the actual dispatch domain.
     for t in env.guards.values().chain(env.counted.values().flatten()) {
-        if !env.entries.contains_key(t) || env.imports.contains_key(t) || pieces.contains(t) {
+        if !env.entries.contains_key(t)
+            || env.imports.contains_key(t)
+            || pieces.contains(t)
+            || private.contains(t)
+        {
             bail!("indirect call guard would bypass dispatch at {t:#x}");
         }
     }
     let mut targets: Vec<(u64, String)> = env
         .entries
         .keys()
-        .filter(|a| !pieces.contains(a) && !wraps.contains_key(a))
+        .filter(|a| !pieces.contains(a) && !private.contains(a) && !wraps.contains_key(a))
         .map(|&a| (a, format!("f_{a:x}")))
         .chain(env.imports.iter().map(|(&a, n)| (a, n.clone())))
         .collect();
@@ -844,7 +1125,7 @@ fn dispatch(
         "}};
 u64 guest_find(u64 a) {{
   if (a >> 32) return a >> 32 == 0xffffffffu && (u32)a ? a : 0;
-  const u32 shift = {shift}, mask = {mask}, address = (u32)a;
+  const u32 address = (u32)a;
   u32 mixed = {};
   for (u32 h = {};;) {{
     u32 value = guest_targets[h].address;
@@ -877,11 +1158,64 @@ int guest_try_call(Ctx *c, u64 a) {{
 u32 pair_lock;
 ",
         table::hash!(),
-        table::tag!(),
-        table::slot!()
+        table::tag!().replace("shift", &shift.to_string()),
+        table::slot!().replace("mask", &mask.to_string())
     )
     .unwrap();
+    tested(&c, shift, mask, &targets)?;
     Ok(c)
+}
+
+// Reads the emitted table back. It lists the targets and has a free row, and the search for each address it lists stops
+// at that address's row. So the search for any other address stops at a free one (proof/table).
+fn tested(c: &str, shift: u32, mask: u32, targets: &[(u64, String)]) -> Result<()> {
+    let mut rows = vec![0; mask as usize + 1];
+    let mut list = BTreeMap::new();
+    let mut groups: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut group = "";
+    for line in c.lines() {
+        let words = line.split(|x: char| !x.is_ascii_alphanumeric() && !"_$".contains(x));
+        match words.filter(|w| !w.is_empty()).collect::<Vec<_>>()[..] {
+            ["static", "void", name, "Ticket", "t"] => group = name,
+            ["case", slot, "TAIL", name] => {
+                let cases = groups.entry(group).or_default();
+                ensure!(slot.parse() == Ok(cases.len()), "{group}: {line}");
+                cases.push(name);
+            }
+            [row, address, slot, name] if line.starts_with('[') => {
+                let address = u32::from_str_radix(address.trim_start_matches("0x"), 16)?;
+                let slot: usize = slot.parse()?;
+                rows[row.parse::<usize>()?] = address;
+                let name = groups
+                    .get(name)
+                    .map_or(Some(&name), |cases| cases.get(slot));
+                list.insert(address, *name.with_context(|| line.to_owned())?);
+            }
+            _ => {}
+        }
+    }
+    let find = |address| {
+        let mut h = table::tag(table::hash(address), shift);
+        while ![0, address].contains(&rows[h as usize]) {
+            h = table::slot(h + 1, mask);
+        }
+        h as usize
+    };
+    ensure!(rows.contains(&0), "no free row in the dispatch table");
+    for (row, &address) in rows.iter().enumerate() {
+        ensure!(
+            address == 0 || find(address) == row,
+            "dispatch of {address:#x}"
+        );
+    }
+    let wanted = targets
+        .iter()
+        .map(|(a, name)| ((a + LOAD_BASE) as u32, name.as_str()));
+    ensure!(
+        wanted.collect::<BTreeMap<_, _>>() == list,
+        "dispatch of another function"
+    );
+    Ok(())
 }
 
 // Weak stand-ins for every import, so a link succeeds whatever the runtime defines and a call to a missing one
@@ -1069,12 +1403,15 @@ pub(crate) type Tables = BTreeMap<u64, Option<Vec<u64>>>;
 // clang/gcc switch lowering: target = anchor (adr) + (table[index] << shift), table at adrp+add, index < bound
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Table {
+    // the load of an entry and the register that indexes it
+    pub at: u64,
+    pub index: u16,
     anchor: u64,
     pub base: u64,
     size: u8,
     signed: bool,
     shift: u8,
-    bound: Option<u64>,
+    pub bound: Option<u64>,
 }
 
 // the table load: its base is a constant of the dispatch sequence or the value x<n> holds at the load
@@ -1192,18 +1529,24 @@ pub(crate) fn jump_table(
         _ => return None,
     };
     let base = load.base.or_else(|| cfg.value(load.at, load.reg));
-    Some(base.map(|base| Table {
-        anchor,
-        base,
-        size: load.size,
-        signed: load.signed,
-        shift,
-        bound: cfg.bound(load.at, load.index),
+    Some(base.map(|base| {
+        Table {
+            at: load.at,
+            index: load.index,
+            anchor,
+            base,
+            size: load.size,
+            signed: load.signed,
+            shift,
+            bound: cfg
+                .bound(load.at, load.index)
+                .or_else(|| cfg.bits(load.at, load.index, 16)?.checked_add(1)),
+        }
     }))
 }
 
 // Without a bound the table runs to the first entry that is no code of the function. Tables never overlap, so
-// one also ends where another of the function starts.
+// one also ends where another starts, in this function or any other.
 pub(crate) fn targets(
     env: &Env,
     table: &Table,
@@ -1212,10 +1555,9 @@ pub(crate) fn targets(
     hi: u64,
 ) -> Option<Vec<u64>> {
     let size = table.size as u64;
-    let room = starts
-        .range(table.base + 1..)
-        .next()
-        .map_or(65536, |&next| (next - table.base) / size);
+    let next = [starts, &env.tables].map(|s| s.range(table.base + 1..).next());
+    let next = next.into_iter().flatten().min();
+    let room = next.map_or(65536, |&next| (next - table.base) / size);
     let mut targets = Vec::new();
     for k in 0..table.bound.unwrap_or(4096).min(room) {
         let Some(b) = env.p.bytes(table.base + k * size, size) else {
@@ -1288,27 +1630,6 @@ impl<'e> Reach<'e> {
             open,
             labels,
         }
-    }
-
-    // Visits every path backward from `at` until `stop` ends it (Some(true): done, Some(false): go on, None:
-    // give up), failing at a function entry or landing pad, whose callers are unknown.
-    fn walk(
-        &self,
-        at: u64,
-        mut stop: impl FnMut(u64, &Instruction, u64) -> Option<bool>,
-    ) -> Option<()> {
-        let (mut seen, mut work) = (BTreeSet::new(), vec![at]);
-        while let Some(b) = work.pop() {
-            if self.env.entries.contains_key(&b) || self.env.p.landing_pads.contains(&b) {
-                return None;
-            }
-            for &p in self.preds.get(&b).unwrap_or(&self.open) {
-                if seen.insert((p, b)) && !stop(p, self.insts.get(&p)?.as_ref()?, b)? {
-                    work.push(p);
-                }
-            }
-        }
-        Some(())
     }
 
     // The value of x<r> just before `at` when every definition reaching it is the same constant: a table base
@@ -1461,34 +1782,211 @@ impl<'e> Reach<'e> {
         found
     }
 
+    // The bits x<r> may have set before `at`, followed back `depth` steps through straight-line code.
+    fn bits(&self, at: u64, r: u16, depth: usize) -> Option<u64> {
+        use Opcode::*;
+        use Operand::*;
+        if r == 31 {
+            return Some(0);
+        }
+        let mut a = at;
+        let i = loop {
+            match self.preds.get(&a).map(Vec::as_slice) {
+                Some(&[p]) if p == a - 4 && !self.labels.contains(&a) => a = p,
+                _ => return None,
+            }
+            let i = self.insts.get(&a)?.as_ref()?;
+            if crate::sem::defs(self.env, a, i) >> r & 1 != 0 {
+                break i;
+            }
+        };
+        let of = |o: &Operand| match *o {
+            Register(_, n) | RegShift(ShiftStyle::LSL, 0, _, n) => {
+                self.bits(a, n, depth.checked_sub(1)?)
+            }
+            _ => None,
+        };
+        let [_, x, y, _] = &i.operands;
+        match (i.opcode, x) {
+            (MOVZ, _) => crate::sem::imm(x),
+            (ORR, _) => Some(of(x)? | of(y)?),
+            (CSEL, _) => Some(of(x)? | of(y)?),
+            // adding 1 to a number without bit 0 sets that bit alone
+            (CSINC, _) => Some(of(x)? | of(y).filter(|m| m & 1 == 0)? | 1),
+            _ => None,
+        }
+    }
+
+    // Where the low half of a value was before the instruction at a, if it is in `held` afterwards
+    fn before(&self, a: u64, i: &Instruction, held: Held) -> Option<Held> {
+        use Opcode::*;
+        use Operand::*;
+        let defs = crate::sem::defs(self.env, a, i);
+        match (held, i.opcode, &i.operands) {
+            (Held::Reg(n, _), ..) if defs >> n & 1 == 0 => Some(held),
+            (
+                Held::Reg(_, mask),
+                ORR,
+                [
+                    _,
+                    Register(_, 31),
+                    RegShift(ShiftStyle::LSL, 0, _, n @ 0..31),
+                    _,
+                ],
+            ) => Some(Held::Reg(*n, mask)),
+            (Held::Reg(_, u64::MAX), AND, [_, Register(_, n @ 0..31), m, _]) => {
+                Some(Held::Reg(*n, crate::sem::imm(m)?))
+            }
+            (
+                Held::Reg(_, u64::MAX),
+                LDR | LDUR,
+                [_, RegPreIndex(n @ (29 | 31), off, false), ..],
+            ) => Some(Held::Slot(*n, *off)),
+            (Held::Reg(..), ..) => None,
+            (Held::Slot(n, _), ..) if defs >> n & 1 != 0 => None,
+            (
+                Held::Slot(n, off),
+                STR | STUR,
+                [Register(_, r @ 0..31), RegPreIndex(m, to, false), ..],
+            ) if (n, off) == (*m, *to) => Some(Held::Reg(*r, u64::MAX)),
+            (Held::Slot(..), op, _) => {
+                let other = format!("{op:?}").starts_with("ST") || matches!(flow(a, i), Flow::Call);
+                (!other).then_some(held)
+            }
+        }
+    }
+
+    // the instruction before a, if a is reached from there alone
+    fn above(&self, a: u64) -> Option<(u64, &Instruction)> {
+        let p = a
+            .checked_sub(4)
+            .filter(|p| self.preds.get(&a) == Some(&vec![*p]))?;
+        Some((p, self.insts.get(&p)?.as_ref()?))
+    }
+
+    // the number that the flags at the branch a compare the value in `held` with
+    fn compared(&self, mut a: u64, mut held: Held) -> Option<u64> {
+        let (mut other, k) = loop {
+            let (p, i) = self.above(a)?;
+            (a, held) = (p, self.before(p, i, held)?);
+            match (i.opcode, &i.operands) {
+                (
+                    Opcode::SUBS,
+                    [
+                        _,
+                        Operand::Register(_, n) | Operand::RegisterOrSP(_, n),
+                        Operand::Immediate(k),
+                        _,
+                    ],
+                ) => break (Held::Reg(*n, u64::MAX), u64::from(*k)),
+                _ if crate::sem::keeps_flags(self.env, p, i) => {}
+                _ => return None,
+            }
+        };
+        for _ in 0..16 {
+            if held == other {
+                return Some(k);
+            }
+            let (p, i) = self.above(a)?;
+            (held, other) = (self.before(p, i, held)?, self.before(p, i, other)?);
+            a = p;
+        }
+        None
+    }
+
     // the largest bound on x<index> at `at` that every path checks with `cmp` and an unsigned branch around it
     fn bound(&self, at: u64, index: u16) -> Option<u64> {
-        let mut max = 0;
-        self.walk(at, |p, i, b| {
-            // the compare sets the flags only when the branch is entered from it alone
-            let cmp = match (self.preds.get(&p), self.insts.get(&(p - 4))) {
-                (Some(q), Some(Some(c))) if *q == [p - 4] && c.opcode == Opcode::SUBS => {
-                    match (c.operands[0], c.operands[1], c.operands[2]) {
-                        (
-                            Operand::Register(_, 31),
-                            Operand::Register(_, n) | Operand::RegisterOrSP(_, n),
-                            Operand::Immediate(k),
-                        ) if n == index => Some(k as u64),
-                        _ => None,
-                    }
+        let (mut max, mut seen) = (0, BTreeSet::new());
+        let mut work = vec![(at, Held::Reg(index, u64::MAX))];
+        while let Some((b, held)) = work.pop() {
+            if self.env.entries.contains_key(&b) || self.env.p.landing_pads.contains(&b) {
+                return None;
+            }
+            for &p in self.preds.get(&b).unwrap_or(&self.open) {
+                if !seen.insert((p, b, held)) {
+                    continue;
                 }
-                _ => None,
-            };
-            let taken = matches!(flow(p, i), Flow::Branch(t) if t == b);
-            let bound = match (i.opcode, taken, cmp) {
-                (Opcode::Bcc(8), false, Some(k)) | (Opcode::Bcc(9), true, Some(k)) => k + 1,
-                (Opcode::Bcc(2), false, Some(k)) | (Opcode::Bcc(3), true, Some(k)) => k,
-                _ if crate::sem::defs(self.env, p, i) >> index & 1 != 0 => return None,
-                _ => return Some(false),
-            };
-            max = max.max(bound);
-            Some(true)
-        })?;
+                let i = self.insts.get(&p)?.as_ref()?;
+                let taken = matches!(flow(p, i), Flow::Branch(t) if t == b);
+                let k = match i.opcode {
+                    Opcode::Bcc(2 | 3 | 8 | 9) => self.compared(p, held),
+                    _ => None,
+                };
+                match (i.opcode, taken, k) {
+                    (Opcode::Bcc(8), false, Some(k)) | (Opcode::Bcc(9), true, Some(k)) => {
+                        max = max.max(k + 1);
+                    }
+                    (Opcode::Bcc(2), false, Some(k)) | (Opcode::Bcc(3), true, Some(k)) => {
+                        max = max.max(k);
+                    }
+                    _ => work.push((p, self.before(p, i, held)?)),
+                }
+            }
+        }
         (max > 0).then_some(max)
+    }
+}
+
+// Where the low half of a value is: in a register, or a mask of what is there, or in a frame slot at x29 or sp plus offset
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Held {
+    Reg(u16, u64),
+    Slot(u16, i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_offsets() {
+        assert!(
+            offsets(
+                "{u64 a_ = x1 + 8; x0 = MEM(U64, a_, 0); x2 = MEM(U32, x3 + (x4 << 2), 32760);}"
+            )
+            .is_ok()
+        );
+        assert!(offsets("MEM(U64, x0, 0x1000001);").is_err());
+        assert!(offsets("MEM(U64, x0, 16777217);").is_err());
+        assert!(offsets("MEM(U64, x0, x1);").is_err());
+    }
+
+    #[test]
+    fn dispatch_table() {
+        let targets: Vec<_> = (0..6).map(|k| (k * 4, format!("f_{:x}", k * 4))).collect();
+        let (shift, mask) = (28, 15);
+        let mut rows = [None; 16];
+        let mut c = String::from("static void group_0(Ticket *t) {\n");
+        for (k, (a, name)) in targets.iter().enumerate() {
+            let address = (a + LOAD_BASE) as u32;
+            let mut h = table::tag(table::hash(address), shift);
+            while rows[h as usize].is_some() {
+                h = table::slot(h + 1, mask);
+            }
+            rows[h as usize] = Some((address, k));
+            writeln!(c, "  case {k}: TAIL({name});").unwrap();
+        }
+        for (row, r) in rows.iter().enumerate() {
+            if let Some((address, k)) = r {
+                writeln!(c, "[{row}] = {{{address:#x}, {k}, group_0}},").unwrap();
+            }
+        }
+        let test = |c: &str| tested(c, shift, mask, &targets).is_ok();
+        assert!(test(&c));
+        assert!(!test(&c.replacen("TAIL(f_4)", "TAIL(f_8)", 1)));
+        assert!(!test(&c.replacen("{0x1000004", "{0x1000044", 1)));
+        // each row in a place its search does not come to first
+        let free = rows.iter().position(Option::is_none).unwrap();
+        for row in rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, r)| r.map(|_| row))
+        {
+            assert!(!test(&c.replacen(
+                &format!("[{row}] ="),
+                &format!("[{free}] ="),
+                1
+            )));
+        }
     }
 }

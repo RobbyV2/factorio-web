@@ -1,8 +1,7 @@
 use crate::{ENOENT, fs};
 use alloc::{collections::BTreeSet, string::String, vec::Vec};
 
-// The native cache build and the browser share the same sprite settings. GPU compression reads
-// every sprite back from the GPU, which WebGL2 cannot do for compressed levels.
+// GPU compression reads every sprite back, which WebGL2 cannot do.
 const DEFAULT: &str = include_str!("config.ini");
 const REQUIRED: [&str; 3] = [
     "cache-sprite-atlas",
@@ -28,8 +27,7 @@ pub(crate) fn install(file: &[u8]) -> Result<(), i32> {
     }
 }
 
-// The game resets the entire file on a missing version, duplicate section or duplicate key.
-// Defaults appear as comments. Preserve explicit player choices outside the required graphics keys.
+// The game resets the whole file on a missing version or a duplicate.
 fn update(old: &[u8]) -> Option<String> {
     let text = core::str::from_utf8(old).ok()?;
     let mut lines: Vec<_> = text.lines().collect();
@@ -115,7 +113,7 @@ mod tests {
         assert!(text.contains("; cache-sprite-atlas=false\r\n"));
         assert!(text.ends_with("[input]\r\nvolume=+\r\n"));
         assert!(text.contains("gpu-accelerated-compression=false\r\n"));
-        assert!(text.contains("gpu-accelerated-mipmap-compression=false\r\n"));
+        assert!(text.contains("gpu-accelerated-mipmap-compression=true\r\n"));
         assert!(text.contains("cache-sprite-atlas=true\r\n"));
         assert_eq!(update(text.as_bytes()), Some(text));
         assert_eq!(update(DEFAULT.as_bytes()).as_deref(), Some(DEFAULT));

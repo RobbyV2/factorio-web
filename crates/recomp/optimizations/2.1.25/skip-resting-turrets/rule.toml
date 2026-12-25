@@ -1,0 +1,21 @@
+# resting-turret-marks takes marks back that no longer hold.
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
+needs = "resting-turret-marks"
+
+[functions]
+_ZN19TurretTargetManager6updateEj = "1162f8ec522b5490a0beb9d9a786d257affbfa36a5feb33fb9dd53f16a40bc48"
+_ZN19TurretTargetManager6finishEv = "4e237c7ae6f1878379b65b7e22f5090542f5ef04f7b3d8ec15121d6892d8c6ec"
+_ZN6Turret12finishUpdateEbb = "39b729a3890abdfb9fb3a97b9d52e2bea53910ab70516d2aecba029aead83cbd"
+_ZNK6Turret17getAnimationSpeedERK20TurretAnimationSpeed = "f6de4e4a47fae5b32f5f1b1aef11fd1ce0332b9c33eae84b9c31306d564b8a4a"
+_ZN6Turret17updateActiveStateEv = "ee7a1cb63f0625e4b077b55666f30c1d378273e66ef1601bf9745609b248a808"
+_ZNK6Turret13hasToBeActiveEv = "44e2095b436b650fbbd6c923cb617bb351aef4c7667e73edcebeeee0ef566709"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x68
+insert = "idle.h"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6finishEv"
+at = 0x70
+insert = "skip.h"

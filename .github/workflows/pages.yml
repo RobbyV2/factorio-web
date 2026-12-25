@@ -1,5 +1,4 @@
-# Publishes the page that builds the game in a visitor's browser. Nothing here has a game file: `just page` links the
-# runtime for a stand-in program.
+# No step has a game file: `just page` links the runtime for a stand-in program.
 name: Pages
 on:
   workflow_dispatch:
@@ -7,7 +6,6 @@ on:
     branches: [main]
 permissions:
   contents: read
-# A push waits for the running build, and only the newest one waits.
 concurrency:
   group: pages
 jobs:
@@ -17,7 +15,7 @@ jobs:
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
-      # The image has Ninja and CMake 3.31. LLVM rejects Ubuntu's 3.28.
+      # LLVM rejects the CMake 3.28 of Ubuntu's packages. The image has 3.31.
       - name: Install host tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison flex python3-venv
       - name: Install just
@@ -30,7 +28,7 @@ jobs:
           sdk=$(just --evaluate emsdk_version)
           echo "llvm=llvm-$sdk-$(just --show llvm | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "wink=wink-$sdk-${{ hashFiles('third_party/mesa-wink/wink/**') }}" >> "$GITHUB_OUTPUT"
-      # LLVM takes 10,000 CPU seconds and changes only with the SDK. It is saved before anything else can fail.
+      # 10,000 CPU seconds, saved before a later step can fail
       - name: Restore LLVM
         id: llvm
         uses: actions/cache/restore@v6

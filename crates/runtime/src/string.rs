@@ -155,7 +155,6 @@ EUCLEAN\0ENOTNAM\0ENAVAIL\0EISNAM\0EREMOTEIO\0EDQUOT\0ENOMEDIUM\0EMEDIUMTYPE\0EC
 EKEYREVOKED\0EKEYREJECTED\0EOWNERDEAD\0ENOTRECOVERABLE\0ERFKILL\0EHWPOISON\0";
 static NAME_AT: [u16; 134] = offsets(NAMES);
 
-// strerrorname_np, which printf's %#m prints; None where Linux has no such error
 pub fn errname(e: i32) -> Option<u64> {
     let a = addr(&NAMES[*NAME_AT.get(e as usize)? as usize]);
     (rd::<u8>(a) != 0).then_some(a)

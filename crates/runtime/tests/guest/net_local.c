@@ -43,7 +43,7 @@ static void gai(const char *node, const char *serv, int family, int socktype, in
 
 static void result(const char *what, long r) { printf("%s %ld %d\n", what, r, r < 0 ? errno : 0); }
 
-// SRV answer with compressed owner and target names. Parse it without a DNS server.
+// an SRV answer with compressed names
 static void srv(void) {
   const unsigned char msg[] = {
       0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0,
@@ -79,7 +79,6 @@ static void *closer(void *arg) {
   return arg;
 }
 
-// socketpair ends shut down or closed on one side, and the fd calls that reach a socket
 static void pairs(void) {
   int sv[2];
   socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
@@ -116,7 +115,7 @@ static void pairs(void) {
   struct timeval tv = {0, 0};
   result("select", select(closing[1] + 1, &r, &w, NULL, &tv));
   printf("r %d w %d\n", FD_ISSET(closing[1], &r), FD_ISSET(closing[1], &w));
-  // glibc folds whole seconds of tv_usec into tv_sec; Linux reads no further than its fd table
+  // glibc folds whole seconds of tv_usec, and Linux stops at its fd table.
   FD_SET(closing[1], &r);
   struct timeval over = {0, 1500000};
   result("select over a second", select(closing[1] + 1, &r, NULL, NULL, &over));
@@ -268,7 +267,7 @@ int main(void) {
   result("send", send(t, "x", 1, MSG_NOSIGNAL));
   printf("nonblocking %d\n", (fcntl(t, F_GETFL) & O_NONBLOCK) != 0);
 
-  // shutting down reading ends a UDP receive with 0, connected or not
+  // connected or not
   int c = socket(AF_INET, SOCK_DGRAM, 0);
   a.sin_port = htons(39873);
   result("connect", connect(c, (struct sockaddr *)&a, sizeof a));

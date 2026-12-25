@@ -7,11 +7,10 @@ const TRIANGLES: u32 = 4;
 const FLOAT: u32 = 0x1406;
 const STRIDE: usize = 24;
 
-// The submission thread owns the run. Other GL calls only need the lock
-// when there is work to submit before their state changes.
+// lets GL calls without pending work skip the lock
 static PENDING: AtomicBool = AtomicBool::new(false);
 
-// Only the texture and active unit can change without ending a run.
+// Only these can change without ending a run.
 #[derive(Clone, Copy)]
 struct Inputs {
     unit: usize,
@@ -77,7 +76,8 @@ impl Vao {
 impl State {
     fn sprite_inputs(&self) -> Option<Inputs> {
         let (_, _, unit) = self.programs.active()?;
-        if !self.sprites.queries.is_empty() || self.units.get(unit)?.sampler == 0 {
+        let u = self.units.get(unit)?;
+        if !self.sprites.queries.is_empty() || u.sampler == 0 || u.buffer {
             return None;
         }
         let vao = self.vaos.get(&self.vao)?;
@@ -150,7 +150,6 @@ impl State {
         let (original, paired, unit) = self.programs.active().unwrap();
         let count = (run.slots.len() * 6) as i32;
         let at = (vertices.start * STRIDE / 4) as P;
-        let m = mesa().unwrap();
         let current = self.units[unit];
 
         if first != second {
@@ -162,26 +161,30 @@ impl State {
             upload.extend_from_slice(&b.shadow[bytes.clone()]);
             run.tag(upload);
             let p = upload.as_mut_ptr().cast();
-            // Leave the original shadow dirty: any other use or readback
-            // restores untagged bytes before observing the buffer.
+            // The shadow stays dirty, so any other use restores the untagged bytes.
             b.pending.mark(bytes.clone());
             if !self.pending.contains(&vbo) {
                 self.pending.push(vbo);
             }
             self.bind_array(vbo);
             unsafe {
-                (m.BufferSubData)(ARRAY_BUFFER, bytes.start as isize, bytes.len() as isize, p);
-                (m.UseProgram)(paired);
-                (m.ActiveTexture)(TEXTURE0 + program::EXTRA as u32);
-                (m.BindTexture)(TEXTURE_2D, second);
-                (m.BindSampler)(program::EXTRA as u32, current.sampler);
+                raw!(BufferSubData(
+                    ARRAY_BUFFER,
+                    bytes.start as isize,
+                    bytes.len() as isize,
+                    p
+                ));
+                raw!(UseProgram(paired));
+                raw!(ActiveTexture(TEXTURE0 + program::EXTRA as u32));
+                raw!(BindTexture(TEXTURE_2D, second));
+                raw!(BindSampler(program::EXTRA as u32, current.sampler));
             }
         } else {
             self.upload_for_draw(Some(vertices.clone()), 0..1);
         }
         unsafe {
-            (m.ActiveTexture)(TEXTURE0 + unit as u32);
-            (m.BindTexture)(TEXTURE_2D, first);
+            raw!(ActiveTexture(TEXTURE0 + unit as u32));
+            raw!(BindTexture(TEXTURE_2D, first));
             (self.draw_range.unwrap())(
                 TRIANGLES,
                 vertices.start as u32,
@@ -191,16 +194,17 @@ impl State {
                 at,
             );
             if current.textures[0] != first {
-                (m.BindTexture)(TEXTURE_2D, current.textures[0]);
+                raw!(BindTexture(TEXTURE_2D, current.textures[0]));
             }
             if first != second {
                 let saved = self.units.get(program::EXTRA).copied().unwrap_or_default();
-                (m.ActiveTexture)(TEXTURE0 + program::EXTRA as u32);
-                (m.BindTexture)(TEXTURE_2D, saved.textures[0]);
-                (m.BindSampler)(program::EXTRA as u32, saved.sampler);
-                (m.UseProgram)(original);
+                raw!(ActiveTexture(TEXTURE0 + program::EXTRA as u32));
+                raw!(BindTexture(TEXTURE_2D, saved.textures[0]));
+                let sampler = if saved.buffer { 0 } else { saved.sampler };
+                raw!(BindSampler(program::EXTRA as u32, sampler));
+                raw!(UseProgram(original));
             }
-            (m.ActiveTexture)(TEXTURE0 + self.unit as u32);
+            raw!(ActiveTexture(TEXTURE0 + self.unit as u32));
         }
         self.sprites.run.clear();
         self.sprites.inputs = None;
@@ -217,39 +221,50 @@ pub(super) extern "C" fn active_texture(texture: u32) {
                 return;
             }
         }
-        unsafe { (mesa().unwrap().ActiveTexture)(texture) }
+        unsafe { raw!(ActiveTexture(texture)) }
     });
 }
 
 pub(super) extern "C" fn bind_texture(target: u32, texture: u32) {
-    STATE.with(|s| {
+    let queued = STATE.with(|s| {
         if target == TEXTURE_2D
             && texture != 0
             && s.sprites.inputs.is_some_and(|inputs| inputs.unit == s.unit)
         {
             s.unit_at(s.unit).textures[0] = texture;
-            return;
+            return true;
         }
         s.flush_sprites();
-        if target == TEXTURE_2D {
+        if target == TEXTURE_2D && mesa().is_some() {
             s.unit_at(s.unit).textures[0] = texture;
         }
-        unsafe { (mesa().unwrap().BindTexture)(target, texture) }
-    })
+        false
+    });
+    match mesa() {
+        _ if queued => {}
+        Some(m) => unsafe { (m.BindTexture)(target, texture) },
+        None => textures::bind_texture(target, texture),
+    }
 }
 
 pub(super) extern "C" fn bind_sampler(unit: u32, sampler: u32) {
-    STATE.with(|s| {
-        let u = unit as usize;
-        if u < MAX_UNITS {
+    let u = unit as usize;
+    let same = u < MAX_UNITS
+        && STATE.with(|s| {
             if s.unit_at(u).sampler == sampler {
-                return;
+                return true;
             }
             s.flush_sprites();
-            s.unit_at(u).sampler = sampler;
-        }
-        unsafe { (mesa().unwrap().BindSampler)(unit, sampler) }
-    })
+            if mesa().is_some() {
+                s.unit_at(u).sampler = sampler;
+            }
+            false
+        });
+    match mesa() {
+        _ if same => {}
+        Some(m) => unsafe { (m.BindSampler)(unit, sampler) },
+        None => textures::bind_sampler(unit, sampler),
+    }
 }
 
 pub(super) extern "C" fn delete_samplers(n: i32, samplers: P) {
@@ -260,7 +275,7 @@ pub(super) extern "C" fn delete_samplers(n: i32, samplers: P) {
             }
         }
     });
-    unsafe { (mesa().unwrap().DeleteSamplers)(n, samplers) }
+    unsafe { raw!(DeleteSamplers(n, samplers)) }
 }
 
 pub(super) extern "C" fn delete_textures(n: i32, textures: P) {
@@ -274,7 +289,10 @@ pub(super) extern "C" fn delete_textures(n: i32, textures: P) {
             }
         }
     });
-    unsafe { (mesa().unwrap().DeleteTextures)(n, textures) }
+    match mesa() {
+        Some(m) => unsafe { (m.DeleteTextures)(n, textures) },
+        None => textures::delete_textures(n, textures),
+    }
 }
 
 pub(super) extern "C" fn framebuffer_texture_2d(
@@ -285,25 +303,28 @@ pub(super) extern "C" fn framebuffer_texture_2d(
     level: i32,
 ) {
     STATE.with(|s| s.sprites.targets.insert(texture));
-    unsafe {
-        (mesa().unwrap().FramebufferTexture2D)(target, attachment, tex_target, texture, level)
+    match mesa() {
+        Some(m) => unsafe {
+            (m.FramebufferTexture2D)(target, attachment, tex_target, texture, level)
+        },
+        None => textures::framebuffer_texture_2d(target, attachment, tex_target, texture, level),
     }
 }
 
 pub(super) extern "C" fn begin_query(target: u32, id: u32) {
     STATE.with(|s| s.sprites.queries.insert(target));
-    unsafe { (mesa().unwrap().BeginQuery)(target, id) }
+    unsafe { raw!(BeginQuery(target, id)) }
 }
 pub(super) extern "C" fn end_query(target: u32) {
     STATE.with(|s| s.sprites.queries.remove(&target));
-    unsafe { (mesa().unwrap().EndQuery)(target) }
+    unsafe { raw!(EndQuery(target)) }
 }
 
 pub(super) extern "C" fn enable_vertex_attrib_array(i: u32) {
     STATE.with(|s| s.vaos.entry(s.vao).or_default().enabled |= 1u32.checked_shl(i).unwrap_or(0));
-    unsafe { (mesa().unwrap().EnableVertexAttribArray)(i) }
+    unsafe { raw!(EnableVertexAttribArray(i)) }
 }
 pub(super) extern "C" fn disable_vertex_attrib_array(i: u32) {
     STATE.with(|s| s.vaos.entry(s.vao).or_default().enabled &= !1u32.checked_shl(i).unwrap_or(0));
-    unsafe { (mesa().unwrap().DisableVertexAttribArray)(i) }
+    unsafe { raw!(DisableVertexAttribArray(i)) }
 }

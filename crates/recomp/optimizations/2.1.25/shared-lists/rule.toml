@@ -1,0 +1,174 @@
+# Boilers, generators and pumps of long lists are updated ahead by helper threads that run copies of the functions below:
+# what entities share goes to a log, which the tick thread settles in list order (lists.cpp, crates/recomp/src/ahead.h).
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-with-random-waits", "tested-in-multiplayer", "game-update", "several-threads"]
+replace = "lists.cpp"
+
+[functions]
+# wrapped
+_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE = "6f1adee8004b820500c4ddb6cc770e31d295e7d7d52265622469bdb01be6de0f"
+_ZN4Pump5alarmEv = "6bbb0bd7a6001f4fccc5ac0f38bf46e6a81e24c902d58b12a029d0c4b101eeb9"
+# copied below
+_ZN6Boiler6updateEv = "bc5f6a10c8abfc9377bdb0bf337a6d8e0030eac2b4a8232d7c516c4f9d8bc1d2"
+_ZN9Generator6updateEv = "cf223db65b7618011d6c1cd77701439751e3a7e7b99e5a14985d82d1ffc30745"
+_ZN4Pump6updateEv = "0b797ece64ea33ba3626d705a952789c14261290cf43cb64690a981340859ac1"
+_ZN9Generator12consumeFluidER5Fluid24FixedPointNumberTemplateIlLj24ELb1EE = "6a19b7aa750c9ac98d3f79a13deaff6ab53e4a4ddf61db7780868f594eff3321"
+_ZN5Fluid9takeFluidERS_24FixedPointNumberTemplateIlLj24ELb1EE = "48f29f9eea79a05ef13ad116741d1972f5367e7a6ccd5b67ac632c2a79c36310"
+_ZN24FixedPointNumberTemplateIlLj24ELb1EEC2Ed = "1f0eab28427f10dbd1c3784b86765beda9ee25e675bda88d68906740bc8149c3"
+_ZN6Boiler21updateConsumedNumbersE2IDI14FluidPrototypetE24FixedPointNumberTemplateIlLj24ELb1EES2_S4_ = "5d13a13a248de313af127e57e1879ab892e17246ce5a3e6036a1c75f14177d9d"
+_ZN16HeatEnergySource23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb = "bf68bbe77223ec690c90395829ba7b5b34e8ecd3a366b255439ed580983c3359"
+_ZN12EnergySource6updateER3MapP6Entityb22EnergySourceUpdateMode = "4ea9c0a67067c59eca6a028255a382089f08892a79b496b469986ca4925a6233"
+_ZNK18GeneratorPrototype18maximumPowerOutputE2IDI16QualityPrototypehE = "135983d6fe9f0be427be5e65867866f93b964b8ee0cc77936878004a1c359d92"
+_ZN17PumpRailConnector17updateWagonTargetEb = "4a433a6b0ad85041c499d14fc42ec84a5f80ffbd7aedcc342967d9a7082d2b93"
+_ZN17PumpRailConnector20updateAnimationStateEv = "edd78df2f9f61367398e96e602130855aef9b1d09f46fc965191ef5f6b86f3fb"
+_ZN20ElectricEnergySource23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb = "fb3f99ca84d7d06bf8de19832770c01a083dbd3835cfb5367ebd9d5ae3b7b0a5"
+_ZNK20ElectricEnergySource7isEmptyEv = "07b8fb1babf06219ce4517f2e2414acacee866c296b3fffb2690c35f394255d2"
+_ZNK27GenericOnOffControlBehavior16isEntityDisabledEv = "3afa4e82a80934fe646c660016d34231ad5e5132a3368f06321e6e27e1d4587c"
+_ZNK27GenericOnOffControlBehavior22isControlledExternallyEv = "eafc4cf2071a8d0103355109586aa612f0073c54af483b69b30dec9dc94d20a6"
+_ZN11FluidBuffer11getFlowRateERKS_S1_ = "a8fbab662e34836bc5b029b6d67e3cd7524b6a53a5fbc3b2075ccd62cd45bbaa"
+# written by hand in the copies, or called when the turn comes
+_ZNK11SmokeSource11createSmokeER7SurfaceRK11MapPositionRK15RealOrientationj20SmokeCreationOptions = "46eaccb0a942d921a3fbae636618abae1ebbe25e41e12c6f033f6e5e78913d8c"
+_ZN5Chunk7polluteEd2IDI15EntityPrototypetE = "c8216e75ca81e640d813d5b6fd1265b691fc697a2e7a1bdf0f2caeaef0651db9"
+_ZN14FlowStatisticsI2IDI14FluidPrototypetEdvE6onFlowES2_f = "854de6e4de01730ee13b9b8efddc6790132cd293679d28355261ebe48b0d97e0"
+_ZN11FluidBuffer9takeFluidER5Fluid24FixedPointNumberTemplateIlLj24ELb1EE = "0f24e1c037621cb7615c779f2eeebc850485d0e1037ac1c1ae54017ad9cf3dab"
+_ZN10FluidWagon9takeFluidER5Fluid24FixedPointNumberTemplateIlLj24ELb1EE = "24fe56ac995d1546e5cd364ab592fbdb33fe35fbe785c4b589bd75afe231a3f2"
+# What else an original update runs. None of it writes what a copy reads without a check: which segment, box, pump, wagon
+# or rail is connected to what, circuit conditions, and the tables of the statistics.
+_ZN9Generator12produceFluidER5FluidS0_ = "9b3d0c8f5857f6bfe1ea997781a8a1a4eb5c64bf8e0c42bb23ea549e024d34b4"
+_ZN17PumpRailConnector23registerSleepersInRailsEv = "4ec40e84b704bc4f529f624d499b1b08d76a8836368c54280d230d91f9b014cd"
+_ZNSt6vectorI12WakeableNodeSaIS0_EE17_M_realloc_appendIJRP6EntityEEEvDpOT_ = "bc4f358e53a08bacaf81ed3d1a7d1e332123d9ac3d4858ff40017da6329dbb27"
+_ZN17PumpRailConnector23refreshFluidWagonTargetEv = "88e35c1ef9300c6fd8063ecf44ec124715635791d98609f4a66323f1e6ac93bd"
+_ZNK17PumpRailConnector34getFluidWagonPositionVariationDataERK10FluidWagon = "bf3db44c2edc69d43d368b037bf041cc58fea3ed9c518da8d81fc03d24257833"
+_ZN4Rail30alarmOwnAndNeighborWakeUpListsEv = "40deb76a188dbebe3a36f808e5538f694af891b7beecc8c19979412fea87a0bb"
+_ZN6Burner6updateER3MapP6Entityb22EnergySourceUpdateMode = "98a7bc383cf3ad9782877a7c2c33cbe667de229974317f9aaae3fc717048e6a5"
+_ZN6Burner23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb = "e88c7da00e3b3693d9e76c3c373052e30e897a5a1c28615023eb5017dd0656da"
+_ZN6Burner11takeNewFuelEP6Entity13IDWithQualityI2IDI13ItemPrototypetEE22EnergySourceUpdateMode = "ee2f5f676b6b3f78e6b528cc8f2df536ca9ef663177368b594931d50a2a070f9"
+_ZN9ItemStack6removeEjP14FlowStatisticsI13IDWithQualityI2IDI13ItemPrototypetEEmvEjb = "f5ece3fde9a35a3fe394f7d1f8f6ef62d898b9c376cf260dba91088b6be8969d"
+_ZN7FlatMapI13IDWithQualityI2IDI13ItemPrototypetEEdSt4lessIvEE17private_subscriptERKS4_ = "cfd3d61649b9c610fa70aa486d613663852adb875b3fb336812f96864ef870ad"
+_ZN17FluidEnergySource23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb = "a9312550b10d759b87be91915b1f616782f4452891ef14667d493a9e11727a0a"
+_ZN17FluidEnergySource6updateER3MapP6Entityb22EnergySourceUpdateMode = "7360512ee599365dfa283cb3213a6911d043f88aa18e02f4dd5d31cdb4f4b56d"
+_ZN17FluidEnergySource12produceFluidER5FluidS0_ = "d0fb46232965f008251505c50028370b7026255a855b2ee608d8acae486935e3"
+_ZN17FluidEnergySource29reportFluidConsumedOrProducedE2IDI14FluidPrototypetE24FixedPointNumberTemplateIlLj24ELb1EE = "6fbc3c4a0ebf9d3a9382dac8cb4eb252a4993505229c6858f2c8805ba121eaa3"
+_ZNK12SmokeSources16tryToCreateSmokeER7SurfaceddRK11MapPositionRK15RealOrientation = "529b2379355acb7dbf011fe2418203f7cd2ad054a727d0f44fceee4190fc09ed"
+_ZN16VoidEnergySource23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb = "2ce9410120a1a1709f72d6b148142dda45d8041e1adc06b19f14b4e801c417ec"
+_ZNSt6vectorI4PairI2IDI14FluidPrototypetEdESaIS4_EE14_M_emplace_auxIJRKS3_dEEEN9__gnu_cxx17__normal_iteratorIPS4_S6_EENSB_IPKS4_S6_EEDpOT_ = "9a9700d33d6d9098f3c736b3085d0f1421fcab14c53859654e3b02eeee21b45f"
+_ZN14FlowStatisticsI2IDI14FluidPrototypetEdvEC2Ev = "ae27308ab31604f101987c3a71a93de6bb2e64e9322eac61aad8c9b6dc1f1247"
+_ZN14FlowStatisticsI2IDI14FluidPrototypetEdvED2Ev = "6501aae2254f003f63eb7bb10d4c4cc695dad65c7710d3d0c12b82c46ebfc6a0"
+_ZN14FlowStatisticsI2IDI15EntityPrototypetEdvE6onFlowES2_f = "6fa0c7a29781e2ad59dd71c01fb05363cc8949ac383b31ae598cf648459d5f49"
+_ZNSt3mapI12SurfaceIndex16EvolutionFactorsSt4lessIS0_ESaISt4pairIKS0_S1_EEEixERS5_ = "b2641283eefbb7b196a81cd5dd50801444b60b3a2afa42db2e749f90e84cd3ca"
+_ZN5Chunk25activateChunkForPollutionEv = "ed3d2909ea7f39834591a4c24127a304eb58c0cfeabc2700152504499ca8fe74"
+_ZN9Territory8activateERK7Surface = "7da7ea02c96301510e52ad5f6a41c875c5ed35d7f1b4a1ff14095c289b76aba7"
+_ZN7Surface8getChunkERK11MapPosition = "ab03bef56dbbb2e21ed9ac6675d4fd2cedf28e85e1ff3107bc06127a9cde80c9"
+_ZN12TrivialSmokeC2ERK23SmokeCreationParametersRK10TinyVectortfff7MapTick = "988d226e8533394cc2bfb632c1cb362a79a5ace2d4ace94e01f712dc10c6b87e"
+_ZNSt5dequeISt4pairI12TrivialSmoke13ChunkPositionESaIS3_EE16_M_push_back_auxIJS1_RK11MapPositionEEEvDpOT_ = "5928eb4051c897e27b7cb1d38eba888db5208aa8100c85fd386014aedbe1aaca"
+
+[[copy]]
+function = "_ZN6Boiler6updateEv"
+change = [
+  # A boiler that heats the fluid in place, or has an output segment, takes part in nothing here.
+  { old = 'if ((u32)x2) goto L+508;', new = 'return leave(c);' },
+  { old = 'x10 = MEM(U64, x19, 648);', new = 'x10 = MEM(U64, x19, 648); if (x10) return leave(c);' },
+  { old = 'x8 = (u32)(MEM(U16, x8, 0));', new = 'x8 = (u16)tank(c, x8).was.kind;' },
+  { old = 'x9 = (u32)(MEM(U16, x9, 0));', new = 'x9 = (u16)tank(c, x9).was.kind;' },
+  { old = 'x10 = (u32)(MEM(U8, x24, 28));', new = 'x10 = (u8)(tank(c, x24).was.rest >> 32);' },
+  { old = 'x20 = (u32)(MEM(U16, x24, 0));', new = 'x20 = (u16)tank(c, x24).was.kind;' },
+  { old = "v1 = (v128)(u32x4){MEM(U32, x24, 4)};\nx23", new = "v1 = (v128)(u32x4){(u32)(tank(c, x24).was.kind >> 32)};\nx23" },
+  { old = 'v2 = (v128){MEM(U64, x8, 40)};', new = 'v2 = (v128){tank(c, x8 + 24).was.room};' },
+  { old = 'x8 = MEM(U64, x8, 32);', new = 'x8 = most(c, x8 + 24);' },
+  { old = 'x8 = MEM(U64, x19, 232);', new = 'x8 = most(c, x19 + 224);' },
+  { old = 'L+334:', new = 'L+334:if ((i64)x8 < 1) return leave(c); ' },
+  # The water must not be what limits the steam.
+  { old = 'v0 = (v128)(f64x2){cfcmp64(fa_, fb_, 4) ? ((f64x2)v2)[0] : ', new = "if (cfcmp64(fa_, fb_, 4) && (i64)x9 >= (i64)x10) return leave(c);\nv0 = (v128)(f64x2){cfcmp64(fa_, fb_, 4) ? ((f64x2)v2)[0] : " },
+  { old = 'x8 = MEM(U64, x24, 8);', new = 'x8 = enough(c, x24, x23);' },
+  { old = 'MEM(U64, x24, 8) = x8;', new = 'take(c, x24, x9);' },
+]
+
+[[copy]]
+function = "_ZN9Generator6updateEv"
+change = [
+  { old = 'x8 = (u32)(MEM(U8, x21, 28));', new = 'if (MEM(U64, x0, 480)) return leave(c); x8 = (u8)(tank(c, x21).was.rest >> 32);' },
+  { old = 'x9 = (u32)(MEM(U16, x21, 0));', new = 'x9 = (u16)tank(c, x21).was.kind;' },
+  { old = 'MEM(U32, x21, 4)', new = '(u32)(tank(c, x21).was.kind >> 32)' },
+  { old = 'x10 = MEM(U64, x21, 8);', new = 'x10 = enough(c, x21, x2);' },
+  { old = 'MEM(U64, x8, 32) = v0[0];', new = 'charge(c, x8 + 32, v0[0]);' },
+]
+
+[[copy]]
+function = "_ZN4Pump6updateEv"
+change = [
+  # A pump beside a wagon, and one that moves fluid, keeps its turn.
+  { old = 'x8 = MEM(U64, x19, 560);', new = 'x8 = MEM(U64, x19, 560); if (x8) return leave(c);', times = 2 },
+  { old = 'x0 = MEM(U64, x19, 736);', new = 'x0 = MEM(U64, x19, 736); if (x0) return leave(c);' },
+  { old = 'v0 = (v128)(f64x2){(f64)(u64)x26 / 16777216.0};', new = 'return leave(c);' },
+  { old = 'x8 = (u32)(MEM(U8, x20, 28));', new = 'x8 = (u8)(see(c, x20).rest >> 32);' },
+  { old = 'x8 = (u32)(MEM(U16, x20, 0));', new = 'x8 = (u16)see(c, x20).kind;' },
+  { old = 'x9 = (u32)(MEM(U16, x20, 0));', new = 'x9 = (u16)see(c, x20).kind;' },
+  { old = 'x10 = (u32)(MEM(U16, x8, 0));', new = 'x10 = (u16)see(c, x8).kind;' },
+  { old = '{u64 a_ = x8; x1 = MEM(U64, a_, 8); x2 = MEM(U64, a_, 16); }', new = 'x1 = see(c, x8).amount; x2 = see(c, x8).room;' },
+  { old = 'x8 = MEM(U64, x20, 8);', new = 'x8 = see(c, x20).amount;' },
+]
+
+[[copy]]
+function = "_ZN9Generator12consumeFluidER5Fluid24FixedPointNumberTemplateIlLj24ELb1EE"
+change = [
+  { old = 'x19 = (u32)(MEM(U16, x1, 0));', new = 'x19 = (u16)tank(c, x1).was.kind;' },
+  { old = 'x8 = MEM(U64, x1, 8);', new = 'x8 = enough(c, x1, x2);' },
+  { old = 'x9 = MEM(U64, x1, 8);', new = 'x9 = enough(c, x1, x2);' },
+  { old = 'MEM(U64, x1, 8) = x9;', new = 'take(c, x1, x10);' },
+]
+
+[[copy]]
+function = "_ZN5Fluid9takeFluidERS_24FixedPointNumberTemplateIlLj24ELb1EE"
+
+[[copy]]
+function = "_ZN24FixedPointNumberTemplateIlLj24ELb1EEC2Ed"
+
+[[copy]]
+function = "_ZN6Boiler21updateConsumedNumbersE2IDI14FluidPrototypetE24FixedPointNumberTemplateIlLj24ELb1EES2_S4_"
+
+[[copy]]
+function = "_ZN16HeatEnergySource23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb"
+change = [
+  { old = 'MEM(U64, x8, 96) = v0[0];', new = 'charge(c, x8 + 96, v0[0]);' },
+]
+
+[[copy]]
+function = "_ZN12EnergySource6updateER3MapP6Entityb22EnergySourceUpdateMode"
+
+[[copy]]
+function = "_ZNK18GeneratorPrototype18maximumPowerOutputE2IDI16QualityPrototypehE"
+
+[[copy]]
+function = "_ZN17PumpRailConnector17updateWagonTargetEb"
+change = [
+  { old = 'x10 = MEM(U64, x19, 32);', new = 'x10 = MEM(U64, x19, 32); if (x10) return leave(c);', times = 2 },
+]
+
+[[copy]]
+function = "_ZN17PumpRailConnector20updateAnimationStateEv"
+change = [
+  { old = 'x10 = MEM(U64, x19, 32);', new = 'x10 = MEM(U64, x19, 32); if (x10) return leave(c);', times = 2 },
+]
+
+[[copy]]
+function = "_ZN20ElectricEnergySource23extractEnergyAndPolluteEdR5Chunk2IDI15EntityPrototypetEdb"
+change = [
+  { old = 'MEM(F64, x0, 32) = v3;', new = 'charge(c, x0 + 32, __builtin_bit_cast(u64, v3));' },
+]
+
+[[copy]]
+function = "_ZNK20ElectricEnergySource7isEmptyEv"
+
+[[copy]]
+function = "_ZNK27GenericOnOffControlBehavior16isEntityDisabledEv"
+
+[[copy]]
+function = "_ZNK27GenericOnOffControlBehavior22isControlledExternallyEv"
+
+[[copy]]
+function = "_ZN11FluidBuffer11getFlowRateERKS_S1_"
+change = [
+  { old = 'x8 = MEM(U64, x0, 16);', new = 'x8 = see(c, x0).room;' },
+  { old = 'v0 = (v128){MEM(U64, x0, 8)};', new = 'v0 = (v128){(u64)see(c, x0).amount};' },
+  { old = 'x9 = (u32)(MEM(U16, x0, 26));', new = 'x9 = (u16)(see(c, x0).rest >> 16);' },
+  { old = 'x11 = MEM(U64, x0, 8);', new = 'x11 = see(c, x0).amount;' },
+]

@@ -1,12 +1,15 @@
 addToLibrary({
 #if MEMORY64
-  // WebGL2 client offsets count elements in a view and fit a GLuint.
-  // Buffer uploads are frequent. Reuse a window covering the requested
-  // bytes, including requests crossing a 4 GiB boundary, until memory grows.
-  $glBufferView__deps: ['$GL'],
+  // Growing by nothing renews views that another thread's growth left stale.
+  $glHeap: (end) => {
+    if (end > HEAPU8.length) wasmMemory.grow(0n);
+    return HEAPU8;
+  },
+  // WebGL2's offsets fit a GLuint and count elements.
+  $glBufferView__deps: ['$GL', '$glHeap'],
   $glBufferView: (data, size) => {
-    const heap = HEAPU8;
-    // A length of 2^32 would wrap to zero, meaning "the entire view".
+    const heap = glHeap(data + size);
+    // A length of 2^32 would wrap to zero, "the entire view".
     if (size < 0 || size > 0xffffffff || data < 0 || data + size > heap.length) {
       GL.recordError({{{ cDefs.GL_INVALID_VALUE }}});
       return null;
@@ -39,10 +42,10 @@ addToLibrary({
     if (dst) GL.currentContext.GLctx.getBufferSubData(target, offset, dst, data - dst.byteOffset, size);
   },
 
-  // Keep byte offsets into pixel buffers numeric. For a CPU pointer let
-  // WebGL compute the transfer extent from format, dimensions and row skips.
-  $glPixelView__deps: ['$heapObjectForWebGLType'],
+  // An offset into a pixel buffer stays a number.
+  $glPixelView__deps: ['$glHeap', '$heapObjectForWebGLType'],
   $glPixelView: (type, ptr) => {
+    glHeap(ptr + 1);
     const heap = heapObjectForWebGLType(type);
     const index = Math.floor(ptr / heap.BYTES_PER_ELEMENT);
     return heap.subarray(index, index + Math.floor(0xffffffff / heap.BYTES_PER_ELEMENT));
@@ -75,42 +78,35 @@ addToLibrary({
     ctx.readPixels(x, y, w, h, format, type, ctx.currentPixelPackBufferBinding ? data : glPixelView(type, data));
   },
 
-  // WebGL2 can reject a compressed upload from a >4 GiB view even when
-  // its source offset fits a GLuint. Pass only the blocks being uploaded.
-  emscripten_glCompressedTexImage2D__deps: ['$GL'],
+  // WebGL2 can reject a compressed upload from a view over 4 GiB.
+  $glBlocks__deps: ['$glHeap'],
+  $glBlocks: (ctx, size, data) =>
+    ctx.currentPixelUnpackBufferBinding ? [size, data] : [glHeap(data + size).subarray(data, data + size)],
+  emscripten_glCompressedTexImage2D__deps: ['$GL', '$glBlocks'],
   emscripten_glCompressedTexImage2D: (target, level, format, w, h, border, size, data) => {
     const ctx = GL.currentContext.GLctx;
-    if (ctx.currentPixelUnpackBufferBinding)
-      ctx.compressedTexImage2D(target, level, format, w, h, border, size, data);
-    else ctx.compressedTexImage2D(target, level, format, w, h, border, HEAPU8.subarray(data, data + size));
+    ctx.compressedTexImage2D(target, level, format, w, h, border, ...glBlocks(ctx, size, data));
   },
-  emscripten_glCompressedTexSubImage2D__deps: ['$GL'],
+  emscripten_glCompressedTexSubImage2D__deps: ['$GL', '$glBlocks'],
   emscripten_glCompressedTexSubImage2D: (target, level, x, y, w, h, format, size, data) => {
     const ctx = GL.currentContext.GLctx;
-    if (ctx.currentPixelUnpackBufferBinding)
-      ctx.compressedTexSubImage2D(target, level, x, y, w, h, format, size, data);
-    else ctx.compressedTexSubImage2D(target, level, x, y, w, h, format, HEAPU8.subarray(data, data + size));
+    ctx.compressedTexSubImage2D(target, level, x, y, w, h, format, ...glBlocks(ctx, size, data));
   },
-  emscripten_glCompressedTexImage3D__deps: ['$GL'],
+  emscripten_glCompressedTexImage3D__deps: ['$GL', '$glBlocks'],
   emscripten_glCompressedTexImage3D: (target, level, format, w, h, d, border, size, data) => {
     const ctx = GL.currentContext.GLctx;
-    if (ctx.currentPixelUnpackBufferBinding)
-      ctx.compressedTexImage3D(target, level, format, w, h, d, border, size, data);
-    else ctx.compressedTexImage3D(target, level, format, w, h, d, border, HEAPU8.subarray(data, data + size));
+    ctx.compressedTexImage3D(target, level, format, w, h, d, border, ...glBlocks(ctx, size, data));
   },
-  emscripten_glCompressedTexSubImage3D__deps: ['$GL'],
+  emscripten_glCompressedTexSubImage3D__deps: ['$GL', '$glBlocks'],
   emscripten_glCompressedTexSubImage3D: (target, level, x, y, z, w, h, d, format, size, data) => {
     const ctx = GL.currentContext.GLctx;
-    if (ctx.currentPixelUnpackBufferBinding)
-      ctx.compressedTexSubImage3D(target, level, x, y, z, w, h, d, format, size, data);
-    else ctx.compressedTexSubImage3D(target, level, x, y, z, w, h, d, format, HEAPU8.subarray(data, data + size));
+    ctx.compressedTexSubImage3D(target, level, x, y, z, w, h, d, format, ...glBlocks(ctx, size, data));
   },
 #endif
-  // Suspends the game's thread (JSPI) until its next animation frame, when the browser shows the WebGL2 frame, or for
-  // 100 ms in a hidden page, which has none. 'auto' holds a runtime keepalive meanwhile: without one, the first call
-  // the thread's event loop runs ends the thread.
+  // 'auto' keeps the thread alive: it would end at its event loop's first call.
   gl_frame__async: 'auto',
-  gl_frame: () => new Promise((resolve) => {
+  gl_frame: (vsync) => new Promise((resolve) => {
+    if (!vsync) return setTimeout(resolve);
     const frame = requestAnimationFrame(() => {
       clearTimeout(timer);
       resolve();
@@ -120,8 +116,7 @@ addToLibrary({
       resolve();
     }, 100);
   }),
-  // Copies of the atlas levels the game uploads, 790 MB, for it to save. They stay out of wasm memory, which would
-  // keep their size for good. Without room for them the game saves nothing.
+  // 790 MB, which wasm memory would keep for good
   $glCopies: 'new Map()',
   gl_keep__deps: ['$glCopies'],
   gl_keep__sig: 'iiipppppp',

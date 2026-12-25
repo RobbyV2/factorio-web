@@ -1,0 +1,4 @@
+Clock _ZNSt6chrono3_V212system_clock3nowEv
+Draw _ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj
+Frame _ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv
+Overlay _ZN17DebugInfoRenderer7prepareERK16RenderParameters --from L1d00 --to L1fe4

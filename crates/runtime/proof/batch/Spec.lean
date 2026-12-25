@@ -8,15 +8,14 @@ abbrev Select := Nat → Nat → Nat → Bool → Nat
 abbrev Seq := Nat → Nat
 abbrev Tag := Nat → Nat → Nat
 
--- The shader reads bit 6. Preserve the low six flags and the high bit.
+-- The shader reads bit 6. The other bits stay.
 def flags (tag : Tag) : Prop :=
   ∀ f s, f < 256 → s < 2 →
     let out := tag f s
     out < 256 ∧ Nat.land out 63 = Nat.land f 63 ∧ Nat.land out 191 = Nat.land f 191 ∧
       (Nat.land out 64 ≠ 0 ↔ s = 1)
 
--- An explicit cut marks a state change or geometry gap. Every command
--- starts with one draw in slot 0. Its next slot is initially unoccupied.
+-- A cut marks a state change or gap. The first draw takes slot 0 and leaves the next free.
 def rule (select : Select) : Prop :=
   ∀ a b x cut, let r := select a b x cut;
     (r = 2 ↔ cut = true ∨ (x ≠ a ∧ a ≠ b ∧ x ≠ b)) ∧
@@ -25,8 +24,7 @@ def rule (select : Select) : Prop :=
 
 def total (count : Seq) (n : Nat) : Nat := Nat.rec 0 (fun k off => off + count k) n
 
--- At draw k the binding pair is (tex 0, second k), and start k is the
--- absolute quad index. Each noninitial draw must be accepted by select.
+-- Draw k binds (tex 0, second k), and start k is the absolute quad index.
 def command (select : Select) (tag : Tag) : Prop :=
   ∀ (tex start count state second pick : Seq) (cut : Nat → Bool) (n : Nat),
     second 0 = tex 0 → pick 0 = 0 →

@@ -17,7 +17,7 @@ static void two(void) { printf("atexit %d\n", 2); }
 
 int main(int argc, char **argv, char **envp) {
   printf("constructors %d, argc %d, argv[argc] %p\n", order, argc, (void *)argv[argc]);
-  // the auxiliary vector after the environment, as getauxval reads it
+  // The auxiliary vector follows the environment.
   while (*envp) envp++;
   int differ = 0;
   for (unsigned long *a = (unsigned long *)(envp + 1); *a; a += 2) differ += getauxval(a[0]) != a[1];

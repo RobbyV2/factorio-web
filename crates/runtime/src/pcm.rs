@@ -21,13 +21,13 @@ syms! {
     DECODE = "DecodeWholeFile",
 }
 
-// The mixer has already chosen the decoder and rewound the stream at this call.
+// where the mixer has chosen the decoder and rewound the stream
 fn return_address() -> Option<u64> {
     let site = LOAD.find()?.checked_add(0x5b8)?;
     (game::mapped(site, 4) && game::calls(site, rd(site), DECODE.find()?)).then_some(site + 4)
 }
 
-// Node runs the translated decoder before the game constructors. Check its table first.
+// Node runs the decoder before the game's constructors.
 pub(crate) fn decode_all(c: &mut Ctx, files: &[u64]) {
     let required = [
         &CONST_IO,
@@ -69,7 +69,7 @@ fn decode(c: &mut Ctx, bytes: &[u8], dest: &[u8]) {
         return;
     }
 
-    // The mixer wraps the input with a second stream for the selected byte range.
+    // SDL_mixer wraps the input in a second stream.
     let ops = [
         56,
         CLAMP_SIZE.get(),
@@ -87,7 +87,6 @@ fn decode(c: &mut Ctx, bytes: &[u8], dest: &[u8]) {
     );
     let props = call(c, PROPS.get(), &[]);
 
-    // MIX_Audio's requested device format is replaced with the native sample spec.
     const STEREO_F32: u64 = 0x2_0000_8120;
     let mut audio = [0u64; 13];
     audio[0] = props << 32;
@@ -106,7 +105,7 @@ fn decode(c: &mut Ctx, bytes: &[u8], dest: &[u8]) {
         let data = call(c, DECODE.get(), &[a, io, a + 48]);
         let n = audio[6];
         let mem = rd::<u64>(input + 56);
-        // Only cache the EOF state the live path can reproduce.
+        // only an end of file that the live path can reproduce
         if data != 0
             && sound::cacheable(len, n, n)
             && range == [input, 0, len, len]
@@ -137,8 +136,6 @@ unsafe extern "C" {
     fn web_sample(source: *const u8, length: u32, dest: *mut u8, size: u32) -> u32;
 }
 
-// SDL_mixer wraps the input in a byte range. Only consume a complete,
-// untouched memory stream with the same decoder and format as the build.
 struct Input {
     window: u64,
     memory: u64,
@@ -175,7 +172,7 @@ impl Input {
             return None;
         }
         let [inner, start, length, pos] = rd::<[u64; 4]>(window);
-        // Two functions are named mem_read. The const-memory one follows mem_seek.
+        // Two functions are named mem_read. The const one follows mem_seek.
         let seek = MEM_SEEK.find()?;
         if start != 0
             || pos != 0
@@ -236,7 +233,7 @@ extern "C" fn decode_whole_file(c: &mut Ctx, real: Real) {
         let copied =
             unsafe { web_sample(input.source, input.length, p as usize as *mut u8, n as u32) };
         if sound::cacheable(len, n, u64::from(copied)) {
-            // The read reached EOF on the range, leaving the inner stream ready.
+            // SDL_IO_STATUS_EOF
             wr(input.window + 24, len);
             wr(args[1] + 64, 2u32);
             wr(input.memory + 8, addr(input.source) + len);

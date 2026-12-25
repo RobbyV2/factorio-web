@@ -1,0 +1,37 @@
+# Only the overlays show-time-usage and show-gpu-time-usage show the time of the draws, for which drawIndexed reads the clock
+# twice. While both stand at "never" (3), the clock answers 0 to it and marks the sum of the frame, which no sum of times comes
+# near; until the settings are loaded it times as before. The history keeps marked frames for FPS and UPS until the first timed
+# one, and the overlays wait for that one.
+tags = ["proven", "tested-by-checksum", "tested-by-planted-mistakes", "drawing", "skips-work", "safe-relaxed", "differs-in-draw-times"]
+[functions]
+_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj = "d850d4b3325938394be8bdac12cdead62ed5bb875f9bafdf85cb9e9d7f57e145"
+_ZNSt6chrono3_V212system_clock3nowEv = "9c83fbba2ed8030da8889f560108f547ea9c2ad298a44f0b7b4c8845269367f8"
+_ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv = "e91cf2601e971bd3544f228a7506824765a231a2b7b6c6aad25e02610f64bfb9"
+_ZN17DebugInfoRenderer7prepareERK16RenderParameters = "4fe316a98d8a148e6220dc109680f62d138ab5e576fb50ad30fcd62e59eda686"
+
+[[edit]]
+function = "_ZNSt6chrono3_V212system_clock3nowEv"
+at = 0x14
+before = true
+insert = "clock.h"
+
+[[edit]]
+function = "_ZNSt6chrono3_V212system_clock3nowEv"
+at = 0x18
+insert = "now_end: "
+
+[[edit]]
+function = "_ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv"
+at = 0x304
+before = true
+insert = "frame.h"
+
+[[edit]]
+function = "_ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv"
+at = 0x304
+insert = "frame_counted: "
+
+[[edit]]
+function = "_ZN17DebugInfoRenderer7prepareERK16RenderParameters"
+at = 0x1d04
+insert = "overlay.h"

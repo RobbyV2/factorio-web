@@ -7,8 +7,7 @@ open Trusted.MirAst Trusted.MirSemantics
 noncomputable def word (n : BitVec 64) : Val :=
   .scalar ⟨.i64, false, bvZeroExtend 128 n⟩
 
--- The direct prefix and the buffered suffix form an exact partition of every request.
--- This also applies to the residual request after any short read or write.
+-- The direct prefix and the buffered rest partition every request.
 def partition (bytes low direct : Nat) : Prop :=
   direct ≤ bytes ∧ ∀ k, low = Nat.pow 2 k - 1 →
     direct = Nat.pow 2 k * Nat.div bytes (Nat.pow 2 k) ∧

@@ -74,7 +74,17 @@ int main(void) {
     h = mix(h, CVTS("fcvtzs", "w", f)), h = mix(h, CVTS("fcvtau", "", f));
     h = dmix(h, __builtin_floor(a)), h = dmix(h, __builtin_ceil(a)), h = dmix(h, __builtin_round(a)), h = dmix(h, __builtin_trunc(a));
     h = dmix(h, __builtin_rint(a)), h = fmix(h, __builtin_roundf(f)), h = fmix(h, __builtin_floorf(f));
+    // ties go away from zero, and the numbers next to them and past the last fraction do not move
+    for (int k = -3; k <= 3; k++) {
+      double t = dbl(bits(a) + (u64)(i64)k);
+      float u = flt(fbits(f) + (u32)k), w = flt(fbits((float)i + 0.5f) + (u32)k);
+      Q(vrndaq_f64(((float64x2_t){t, -t}))), Q(vrndaq_f32(((float32x4_t){u, -u, w, flt(0x4affffff + (u32)(k * i))})));
+      h = dmix(h, __builtin_round(t)), h = fmix(h, __builtin_roundf(w)), h = fmix(h, __builtin_roundf(-w));
+    }
     h = dmix(h, __builtin_sqrt(__builtin_fabs(a))), h = fmix(h, __builtin_sqrtf(__builtin_fabsf(f)));
+    // fraction bits: a number, scaled exactly
+    Q(vcvtq_n_f64_s64(vdupq_n_s64(OPAQUE((i64)i * -123456789123ll)), 8)), Q(vcvtq_n_f32_u32(vdupq_n_u32(OPAQUE((u32)i * 0xdeadbeefu)), 16));
+    Q(vcvtq_n_s64_f64(vdupq_n_f64(a), 8)), h = dmix(h, vcvtd_n_f64_s64(OPAQUE((i64)i * 77777777777ll), 32)), h = fmix(h, vcvts_n_f32_s32(OPAQUE(i * -77777), 8));
     h = dmix(h, (double)(i64)OPAQUE((i64)i * -123456789123ll)), h = fmix(h, (float)OPAQUE((u64)i * 0x123456789abcdefull));
     h = dmix(h, (double)OPAQUE((u32)i * 0xdeadbeefu)), h = fmix(h, (float)OPAQUE((i32)i * -77777777));
     for (u64 j = 0; j < N; j++) {
@@ -100,6 +110,23 @@ int main(void) {
     h = dmix(h, r), h = dmix(h, FOP("fsub", -a, a));
     __asm__("fsqrt %s0, %s1" : "=w"(q) : "w"(f));
     h = fmix(h, q);
+    // Rounding and conversion keep the sign and payload of a NaN, and integers have a value for it.
+    h = fmix(h, (float)a), h = dmix(h, (double)f);
+    h = dmix(h, __builtin_floor(a)), h = dmix(h, __builtin_ceil(a)), h = dmix(h, __builtin_trunc(a)), h = dmix(h, __builtin_rint(a)), h = dmix(h, __builtin_round(a));
+    h = fmix(h, __builtin_floorf(f)), h = fmix(h, __builtin_ceilf(f)), h = fmix(h, __builtin_truncf(f)), h = fmix(h, __builtin_rintf(f)), h = fmix(h, __builtin_roundf(f));
+    h = mix(h, CVT("fcvtzs", "w", a)), h = mix(h, CVTS("fcvtzs", "w", f)), h = mix(h, CVT("fcvtms", "w", a)), h = mix(h, CVTS("fcvtas", "w", f));
+    float64x2_t da = {dbl(dn[(i + 1) % NN]), a};
+    float32x4_t sa = {f, flt(fn[(i + 1) % NN]), 2.5f, flt(fn[(i + 2) % NN])};
+    Q(vrndmq_f64(da)), Q(vrndpq_f64(da)), Q(vrndq_f64(da)), Q(vrndnq_f64(da)), Q(vrndaq_f64(da)), Q(vsqrtq_f64(da));
+    Q(vrndmq_f32(sa)), Q(vrndpq_f32(sa)), Q(vrndq_f32(sa)), Q(vrndnq_f32(sa)), Q(vrndaq_f32(sa));
+    Q(vcvt_f64_f32(vget_low_f32(sa))), Q(vcvt_high_f64_f32(sa)), Q(vcvt_high_f32_f64(vget_low_f32(sa), da));
+    // A conversion whose result is only compared needs no guard, one that is also stored does.
+    u64 order;
+    float kept;
+    __asm__("fcvt s26, %d2\n fcvt d27, s26\n frintm d27, d27\n fsqrt d27, d27\n fcmp d27, #0.0\n cset %w0, vs\n"
+            "fcvt %s1, %d2\n fcmp %s1, #0.0\n cinc %w0, %w0, vs\n fmov d26, xzr\n fmov d27, xzr"
+            : "=&r"(order), "=&w"(kept) : "w"(a) : "v26", "v27", "cc");
+    h = fmix(mix(h, order), kept);
     for (u64 j = 0; j < NN; j++) {
       double b = OPAQUE(dbl(dn[j]));
       float g = OPAQUE(flt(fn[j]));
@@ -141,6 +168,8 @@ int main(void) {
       Q(vaddq_f64(va, vb)), Q(vmulq_f64(va, vb)), Q(vdivq_f32(fa, fb)), Q(vsubq_f32(fa, fb)), Q(vsqrtq_f32(fa));
       Q(vmaxq_f32(fa, fb)), Q(vminnmq_f64(va, vb)), Q(vabdq_f32(fa, fb)), Q(vpaddq_f32(fa, fb)), Q(vfmaq_f32(fa, fb, fa));
       Q(vmaxnmq_f64(va, vb)), Q(vmaxnmq_f32(fa, fb)), Q(vminnmq_f32(fa, fb));
+      // a lane is an operand as it is: -0.0 stays negative
+      Q(vmulq_laneq_f64(va, vb, 0)), Q(vmulq_laneq_f64(vb, va, 1)), Q(vmulq_laneq_f32(fa, fb, 1)), Q(vfmaq_laneq_f64(va, vb, va, 1)), Q(vfmsq_laneq_f32(fa, fb, fa, 0));
       for (u64 k = 0; k < NN; k++) {
         double c = OPAQUE(dbl(dn[k])), x = a, y = a, z = a;
         float fc = OPAQUE(flt(fn[k])), fx = f;

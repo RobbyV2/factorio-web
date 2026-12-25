@@ -1,12 +1,9 @@
-// Random snprintf formats mixing numbered (%2$d, %1$*3$.*4$f) and sequential conversions over one fixed argument
-// list, with unknown conversions, conversions glibc reads only by number (%hf), and formats that end inside a
-// conversion. Every argument up to the highest one used is used with its own type, the only case glibc defines.
+// glibc defines numbered formats only if every argument up to the highest one is used.
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include "rnd.h"
 
-// Argument types in call order; SMALL ints also serve as widths and precisions.
 enum { SMALL, BIG, LONG, DBL, LDBL, STR };
 static const int types[] = {SMALL, DBL, STR, LONG, SMALL, LDBL, DBL, BIG, STR, LONG, DBL, SMALL, LDBL};
 #define N (int)(sizeof types / sizeof *types)
@@ -18,7 +15,6 @@ static void put(const char *s) { f += sprintf(f, "%s", s); }
 
 static const char *pick(const char *const *s, int n) { return s[rnd(n)]; }
 
-// An argument index for a SMALL int: numbered or, when the next sequential one is SMALL, unnumbered.
 static void star(void) {
   put("*");
   if (next < N && types[next] == SMALL && rnd(2)) {
@@ -31,8 +27,7 @@ static void star(void) {
   f += sprintf(f, "%d$", k + 1);
 }
 
-// Argument k, -1 for the next one in order (taken after any unnumbered * of the conversion, as glibc does), or -2 for
-// an unknown conversion.
+// -1: the next argument in order, after any unnumbered *. -2: an unknown conversion.
 static void conv(int k) {
   put("%");
   if (k >= 0) f += sprintf(f, "%d$", k + 1);
@@ -97,7 +92,7 @@ int main(void) {
       if (rnd(2)) put(pick((const char *[]){"|", " x ", "", "=="}, 4));
       conv(rnd(10) == 0 ? -2 : rnd(2) ? (int)rnd(N) : -1);
     }
-    // a filler conversion's own * can use a higher argument still
+    // a filler conversion's own * can use a higher argument
     for (int k = 0; k < N; k++)
       for (int j = k + 1; !used[k] && j < N; j++)
         if (used[j]) conv(k);

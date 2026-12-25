@@ -1,11 +1,11 @@
 addToLibrary({
-  // Emscripten consults this on every heap growth, including workers and geometric over-allocation.
+  // Every worker asks this on each heap growth.
   $getHeapMax__deps: ['ui_memory_limit'],
   $getHeapMax: () => _ui_memory_limit() * 1048576 || {{{ MEMORY64 == 1 ? MAXIMUM_MEMORY : Math.min(MAXIMUM_MEMORY, FOUR_GB - WASM_PAGE_SIZE) }}},
   ui_memory_load__proxy: 'sync',
   ui_memory_load: () => {
     if (ENVIRONMENT_IS_NODE) return 0;
-    // An interrupted startup with a cap must not prevent reopening Settings.
+    // An interrupted start must not keep the player out of Settings.
     if (sessionStorage.getItem('memoryBoot')) {
       sessionStorage.removeItem('memoryBoot');
       localStorage.removeItem('memoryLimit');
@@ -30,7 +30,7 @@ addToLibrary({
       return false;
     }
   },
-  // Once per browser, where Ctrl+W closes the page: a tab, on systems whose browser shortcuts use Ctrl.
+  // where Ctrl+W closes the page
   ui_ask_controls__proxy: 'sync',
   ui_ask_controls: () => {
     if (ENVIRONMENT_IS_NODE || /Mac/.test(navigator.platform) || !matchMedia('(display-mode: browser)').matches) return false;
@@ -50,7 +50,7 @@ addToLibrary({
     if (playing) _ui_memory_ready();
     Module.onPlaying?.(!!playing);
   },
-  // Only signal the game thread. Importing a mod restarts the game, so that thread waits for the menus.
+  // Importing a mod restarts the game, so its thread waits for the menus.
   ui_watch_files__proxy: 'async',
   ui_watch_files__sig: 'vp',
   ui_watch_files: (ready) => {
@@ -58,11 +58,10 @@ addToLibrary({
     Module.onFiles = () => Atomics.store(HEAP32, {{{ getHeapOffset('ready', 'i32') }}}, 1);
     if (Module.openedFiles.length) Module.onFiles();
   },
-  // Read just the ZIP directory. Saves can contain info.json too, and mods can contain nested scenarios.
+  // Saves can contain info.json, mods nested scenarios.
   $uiArchive: async (file) => {
     if (file.size < 22 || !Number.isSafeInteger(file.size)) return;
     let start, view;
-    // A 128 KiB window fits the largest ZIP name or comment plus its header.
     const read = async (at) => {
       start = at;
       view = new DataView(await file.slice(at, at + (128 << 10)).arrayBuffer());
@@ -79,7 +78,7 @@ addToLibrary({
     let at = dword(end + 16);
     let entries = word(end + 10);
     if (at + dword(end + 12) != end) {
-      // ZIP64's locator immediately precedes the classic end record. Reject split archives.
+      // ZIP64's locator precedes the end record.
       const locator = end - 20;
       if (locator < 0 || dword(locator) != 0x07064b50 || dword(locator + 4) || dword(locator + 16) != 1) return;
       end = qword(locator + 8);
@@ -116,7 +115,6 @@ addToLibrary({
     Atomics.store(HEAP32, index, value);
     Atomics.notify(HEAP32, index);
   },
-  // A picker, drop or file launch fills Pick in ui.rs, then wakes the waiting game thread.
   ui_pick__proxy: 'async',
   ui_pick__sig: 'vpp',
   ui_pick__deps: ['malloc', '$UTF8ToString', '$stringToNewUTF8', '$uiArchive', '$uiFiles', '$uiAnswer'],
@@ -202,7 +200,6 @@ addToLibrary({
   ui_release__deps: ['$uiFiles'],
   ui_release: (name) => uiFiles.delete(name),
 
-  // Resolve the game's absolute path to the OPFS snapshot without copying the save into Wasm.
   ui_download__proxy: 'sync',
   ui_download__sig: 'vp',
   ui_download__deps: ['$UTF8ToString', '$uiExport'],
@@ -231,13 +228,11 @@ addToLibrary({
       });
     } else download();
   },
-  // Opens `url` in a new tab while the click that asked for it still counts as recent. False when the browser would
-  // not open it.
   ui_open__proxy: 'sync',
   ui_open__sig: 'ip',
   ui_open__deps: ['$UTF8ToString'],
   ui_open: (url) => navigator.userActivation.isActive && !!window.open(UTF8ToString(url), '_blank'),
-  // PasswordCredential is scoped to the page. Keep the destination with the encoded user name in its ID.
+  // Credentials belong to the page, so the ID names the destination too.
   ui_login_store__proxy: 'sync',
   ui_login_store__sig: 'vppp',
   ui_login_store__deps: ['$UTF8ToString'],
@@ -257,7 +252,7 @@ addToLibrary({
       console.warn('Could not save login:', e.name);
     }
   },
-  // The chooser may contain both kinds of login. Only fill the dialog the player opened (1 account, 2 relay).
+  // kind: 1 for the game's account, 2 for the relay
   $loginRequest: null,
   ui_login_offer__proxy: 'async',
   ui_login_offer__deps: ['$loginRequest', '$stringToNewUTF8', 'ui_login_chosen'],

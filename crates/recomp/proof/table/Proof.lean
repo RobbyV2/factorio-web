@@ -2,7 +2,9 @@ prelude
 import Expected
 import Anneal.LoopInv
 import Anneal.InitLemmas
+import Search
 
+noncomputable section
 namespace Proof
 open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Anneal.NatBitwise Anneal.LoopInv Anneal.InitLemmas Spec
 
@@ -73,59 +75,25 @@ private theorem absent {path : Binary} {target keys : Map} {a n : Nat}
     | inl eq => subst m; exact nz (found.symm.trans empty)
     | inr before => exact (halt.2 m before).1 found
 
-private theorem invariant {path : Binary} {target keys entries : Map}
-    (layout : Built path target keys entries) :
-    (∀ i, keys i < 2^32 ∧ entries i = target (keys i) ∧
-      (keys i ≠ 0 → target (keys i) ≠ 0)) ∧ reachable path target keys := by
-  induction layout with
-  | empty =>
-    exact ⟨fun _ => ⟨show 0 < 2^32 from by decide,rfl,fun ne => (ne rfl).elim⟩,
-      fun _ ne => (ne rfl).elim⟩
-  | @insert old keys entries a f n _ nz fit live halt free ih =>
-    -- A duplicate would have matched before the builder reached this hole.
-    have fresh (i : Nat) : keys i ≠ a := by
-      intro eq
-      have present := (ih.1 i).2.2 (fun h => nz (eq.symm.trans h))
-      rw [eq] at present
-      exact present (absent ih.2 halt free)
-    have keep {i : Nat} (used : keys i ≠ 0) : write keys (path a n) a i = keys i := by
-      have apart : i ≠ path a n := fun eq => used (eq.symm ▸ free)
-      exact ite_eq_right apart
-    constructor
-    · intro i
-      unfold write
-      cases Nat.decEq i (path a n) with
-      | isTrue hit =>
-        rw [ite_eq_left hit,ite_eq_left hit,ite_eq_left rfl]
-        exact ⟨fit,rfl,fun _ => live⟩
-      | isFalse miss =>
-        rw [ite_eq_right miss,ite_eq_right miss,ite_eq_right (fresh i)]
-        exact ih.1 i
-    · intro b present
-      cases Nat.decEq b a with
-      | isTrue same =>
-        subst b
-        refine ⟨nz,n,ite_eq_left rfl,?_⟩
-        intro j lt
-        have used := (halt.2 j lt).2
-        rw [keep used]
-        exact used
-      | isFalse other =>
-        unfold write at present
-        rw [ite_eq_right other] at present
-        let ⟨ne,m,found,prior⟩ := ih.2 b present
-        have used := fun h => ne (found.symm.trans h)
-        refine ⟨ne,m,(keep used).trans found,?_⟩
-        intro j lt
-        rw [keep (prior j lt)]
-        exact prior j lt
+private theorem invariant {path : Binary} {count : Nat} {target keys entries : Map}
+    (table : Tested path count target keys entries) :
+    (∀ i, i < count → (keys i ≠ 0 → keys i < 2^32) ∧
+      (keys i ≠ 0 → entries i = target (keys i) ∧ target (keys i) ≠ 0)) ∧ reachable path target keys := by
+  refine ⟨fun i lt => ⟨fun used => (table.finds i lt used).1,fun used => ?_⟩,fun a live => ?_⟩
+  · let ⟨same,live⟩ := table.lists i lt used
+    exact ⟨same,same ▸ live⟩
+  · let ⟨i,lt,key,nz⟩ := table.rest a live
+    subst a
+    let ⟨_,n,halt,here⟩ := table.finds i lt nz
+    exact ⟨nz,n,congrArg keys here,fun j before => (halt.2 j before).2⟩
 
 private theorem dispatch {path : Binary} {target keys entries : Map} {count : Nat}
-    (layout : Built path target keys entries)
+    (table : Tested path count target keys entries)
+    (bounded : ∀ a, a < 2^32 → ∀ n, path a n < count)
     (terminates : ∀ a, a < 2^32 → ∀ x, ∃ n, n < count ∧ stop (path a) keys x n)
     (a : Nat) (ha : a < 2^64) : lookup path keys entries count a
       (if 0xffffffff00000000 ≤ a then a % 2^32 else target a) := by
-  have cells := invariant layout
+  have cells := invariant table
   unfold lookup
   cases Nat.lt_or_ge a (2^32) with
   | inl fit =>
@@ -136,26 +104,27 @@ private theorem dispatch {path : Binary} {target keys entries : Map} {count : Na
     rw [Nat.mod_eq_of_lt fit]
     refine ⟨terminates a fit a,?_⟩
     intro n halt
+    have here := (cells.1 _ (bounded a fit n)).2
     constructor
     · refine ⟨absent cells.2 halt,?_⟩
       intro none
       apply Decidable.byContradiction
       intro used
       have hit := halt.1.elim (fun eq => eq) (fun h => (used h).elim)
-      have present := (cells.1 _).2.2 used
+      have present := (here used).2
       rw [hit] at present
       exact present none
-    · cases Nat.decEq (keys (path a n)) a with
-      | isTrue hit => rw [ite_eq_left hit,(cells.1 _).2.1,hit]
-      | isFalse miss =>
-        have empty := halt.1.elim (fun eq => (miss eq).elim) (fun eq => eq)
-        rw [ite_eq_right miss,absent cells.2 halt empty]
+    · cases Nat.decEq (keys (path a n)) 0 with
+      | isTrue empty => rw [ite_eq_left empty,absent cells.2 halt empty]
+      | isFalse used =>
+        have hit := halt.1.elim (fun eq => eq) (fun h => (used h).elim)
+        rw [ite_eq_right used,(here used).1,hit]
   | inr wide =>
     have absent : target a = 0 := by
       apply Decidable.byContradiction
       intro live
-      let ⟨_,m,found,_⟩ := cells.2 a live
-      exact Nat.ne_of_lt (Nat.lt_of_lt_of_le (cells.1 _).1 wide) found
+      let ⟨i,lt,found,nz⟩ := table.rest a live
+      exact Nat.ne_of_lt (Nat.lt_of_lt_of_le ((cells.1 i lt).1 (found ▸ nz)) wide) found
     have nonzero : a / 2^32 ≠ 0 :=
       Nat.ne_of_gt (show 1 ≤ a / 2^32 from (Nat.le_div_iff_mul_le (by decide)).mpr wide)
     rw [ite_eq_left nonzero,absent]
@@ -183,8 +152,8 @@ private theorem unique {path : Binary} {keys entries : Map} {count a f g : Nat}
     let ⟨n,_,halt⟩ := left.1
     exact (left.2 n halt).2.symm.trans (right.2 n halt).2
 
-private theorem guards {path : Binary} {target keys entries : Map} {a : Nat}
-    (layout : Built path target keys entries) :
+private theorem guards {path : Binary} {target keys entries : Map} {count a : Nat}
+    (table : Tested path count target keys entries) :
     preserves equal target a (if 0xffffffff00000000 ≤ a then a % 2^32 else target a) := by
   intro Action call trap fallback chain prior validChain
   induction chain with
@@ -199,9 +168,8 @@ private theorem guards {path : Binary} {target keys entries : Map} {a : Nat}
       exact ih rest
     | isTrue hit =>
       subst pc
-      have cells := invariant layout
-      let ⟨_,m,found,_⟩ := cells.2 a (fun h => live (entry.symm.trans h))
-      have guest := (cells.1 (path a m)).1
+      let ⟨i,lt,found,nz⟩ := table.rest a (fun h => live (entry.symm.trans h))
+      have guest := (table.finds i lt (found ▸ nz)).1
       rw [found] at guest
       have low := Nat.lt_trans guest (by decide : 2^32 < 0xffffffff00000000)
       rw [ite_eq_right (Nat.not_le_of_gt low),entry,ite_eq_right live] at prior
@@ -227,8 +195,8 @@ private theorem exactLookup : correct mix place high equal := by
       (Nat.le_of_lt_succ hi)) (by decide : 2^31 < 2^32)
   refine ⟨fun i lt => ⟨Nat.lt_of_le_of_lt (Nat.succ_le_of_lt lt) small,step i lt⟩,
     fun a _ => ⟨fit a,bound a,(cycle step (bound a)).1⟩,?_⟩
-  intro target keys entries layout spare
-  let ⟨i,lt,free⟩ := spare
+  intro target keys entries table
+  let ⟨i,lt,free⟩ := table.free
   have terminates (a : Nat) (_ : a < 2^32) (x : Nat) :
       ∃ n, n < count ∧ stop (path a) keys x n := by
     cases scan (path a) keys x count with
@@ -238,10 +206,120 @@ private theorem exactLookup : correct mix place high equal := by
       have used := (full j before).2
       exact (used ((congrArg keys visit).trans free)).elim
   intro a ha
-  have ordinary := dispatch layout terminates a ha
+  have ordinary := dispatch table (fun a _ => (cycle step (bound a)).1) terminates a ha
   refine ⟨ordinary,fun f looked => ?_⟩
   rw [unique looked ordinary]
-  exact guards layout
+  exact guards table
+
+private theorem once {path keys : Map} {a n j : Nat} (h : stop path keys a n) (g : stop path keys a j) : n = j := by
+  rcases Nat.lt_trichotomy n j with l | e | l
+  · have := g.2 n l; exact (h.1.elim this.1 this.2).elim
+  · exact e
+  · have := h.2 j l; exact (g.1.elim this.1 this.2).elim
+
+-- the text with 2^k rows
+private def Says (k : Nat) : Prop :=
+  4 ≤ k ∧ k < 32 ∧ (∀ i : BitVec 32, (i + 1#32 &&& BitVec.ofNat 32 (2^k-1)).toNat = Nat.land (i.toNat + 1) (2^k-1)) ∧
+  (∀ {L R : Type} (ret : Rt.U64 → Rt.Step L R) go s, Find.guest_find.entry_1 ret go s =
+    if Rt.guest_targets_address s.r.h = 0#32 then ret 0#64 else if Rt.guest_targets_address s.r.h = s.r.address then ret (s.r.h.setWidth 64 + 1#64)
+    else go .entry_1 ⟨s.c, s.m, { s.r with h := s.r.h + 1#32 &&& BitVec.ofNat 32 (2^k-1) }⟩) ∧
+  ∀ {L R : Type} (n : Nat) (c : Rt.Ctx) (m : Rt.Mem) (a : Rt.U64) (ret : Rt.U64 → Rt.Step L R), Find.guest_find n c m a ret =
+    if a >>> 32 = 0#64 then Rt.rounds (Find.guest_find.step ret) n .entry_1
+      ⟨c, m, { address := a.setWidth 32, h := BitVec.ofNat 32 (high (mix a.toNat) (32-k)) }⟩
+    else ret (if a >>> 32 = 0xffffffff#64 ∧ a.setWidth 32 ≠ 0#32 then a else 0#64)
+
+private theorem searches {k : Nat} (says : Says k) : finds mix place high := by
+  let ⟨lo, hi, goes, block, enters⟩ := says
+  refine ⟨k, lo, hi, fun target entries table a => ?_⟩
+  have facts := exactLookup k lo hi
+  have size : 2^k ≤ 2^31 := Nat.pow_le_pow_right (by decide) (by omega)
+  have quot : (a >>> 32).toNat = a.toNat / 2^32 := by rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  by_cases fit : a.toNat < 2^32
+  · have zero : a >>> 32 = 0#64 := BitVec.eq_of_toNat_eq (by rw [quot, Nat.div_eq_of_lt fit]; rfl)
+    have start := (facts.2.1 a.toNat fit).2
+    have found := (facts.2.2 target rows entries table a.toNat a.isLt).1
+    unfold lookup at found
+    rw [ite_eq_right (show ¬a.toNat / 2^32 ≠ 0 by rw [Nat.div_eq_of_lt fit]; exact fun h => h rfl)] at found
+    dsimp only at found
+    rw [Nat.mod_eq_of_lt fit] at found
+    obtain ⟨⟨j, lt, halt⟩, -⟩ := found
+    have low : (a.setWidth 32).toNat = a.toNat := by rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt fit]
+    have here : (BitVec.ofNat 32 (high (mix a.toNat) (32-k))).toNat = high (mix a.toNat) (32-k) := by
+      rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (Nat.lt_trans (Nat.lt_of_lt_of_le start.1 size) (by decide))
+    let row := probe (fun i => Nat.land (i + 1) (2^k-1)) (high (mix a.toNat) (32-k)) j
+    refine ⟨if rows row = 0 then 0#64 else .ofNat 64 (row + 1), fun n c m ret le => ?_, ?_⟩
+    · rw [enters, ite_eq_left zero]
+      have walked := Search.walk ret k hi (fun h => h + 1#32 &&& BitVec.ofNat 32 (2^k-1)) goes (block ret) j n
+        ⟨c, m, { address := a.setWidth 32, h := BitVec.ofNat 32 (high (mix a.toNat) (32-k)) }⟩ (by omega) (by simp only [low, here]; exact halt)
+      simp only [here] at walked
+      exact walked
+    · rw [ite_eq_left fit]
+      by_cases none : rows (probe (fun i => Nat.land (i + 1) (2^k-1)) (high (mix a.toNat) (32-k)) j) = 0
+      · refine .inr ⟨ite_eq_left none, fun i li at_ => ?_⟩
+        apply Decidable.byContradiction; intro nz
+        obtain ⟨-, j', halt', home⟩ := table.finds i li (at_ ▸ nz)
+        rw [at_] at halt' home
+        have e := once halt halt'
+        subst e
+        exact nz (at_.symm.trans ((congrArg rows home).symm.trans none))
+      · have hit := halt.1.resolve_right none
+        refine .inl ⟨_, start.2 j, hit, fun z => none (hit.trans z), ?_⟩
+        rw [ite_eq_right none, BitVec.toNat_ofNat]
+        exact Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (start.2 j) (Nat.lt_of_le_of_lt size (by decide)))
+  · have some : a >>> 32 ≠ 0#64 := fun h => by
+      have := congrArg BitVec.toNat h; rw [quot] at this; simp only [BitVec.toNat_ofNat] at this; omega
+    refine ⟨if a >>> 32 = 0xffffffff#64 ∧ a.setWidth 32 ≠ 0#32 then a else 0#64, fun n c m ret _ => by rw [enters, ite_eq_right some], ?_⟩
+    rw [ite_eq_right fit]
+    have h1 : (a >>> 32 = 0xffffffff#64) ↔ a.toNat / 2^32 = 0xffffffff := by
+      rw [← BitVec.toNat_inj, quot]; rfl
+    have h2 : (a.setWidth 32 ≠ 0#32) ↔ a.toNat % 2^32 ≠ 0 := by
+      rw [ne_eq, ← BitVec.toNat_inj, BitVec.toNat_setWidth]; rfl
+    simp only [h1, h2]
+
+private theorem started {a : Rt.U64} (small : a >>> 32 = 0#64) (j : Nat) :
+    ((a.setWidth 32 >>> 2) * 0x9e3779b1#32) >>> j = BitVec.ofNat 32 (high (mix a.toNat) j) := by
+  have quot : a.toNat / 2^32 = 0 := by have := congrArg BitVec.toNat small; rwa [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at this
+  have fit : a.toNat < 2^32 := by omega
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow, BitVec.toNat_mul, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow,
+    BitVec.toNat_setWidth, Nat.mod_eq_of_lt fit, show (0x9e3779b1#32).toNat = 2654435761 from rfl, show 2^2 = 4 from rfl, BitVec.toNat_ofNat]
+  unfold high mix
+  rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (Nat.mod_lt _ (Nat.two_pow_pos 32)))]
+
+macro "reads_row" : tactic => `(tactic| (
+  intro _ _ ret go s
+  unfold Find.guest_find.entry_1
+  by_cases z : Rt.guest_targets_address s.r.h = 0#32
+  · simp [z]
+  · by_cases e : Rt.guest_targets_address s.r.h = s.r.address
+    · simp [z, e]
+    · rw [ite_eq_right z, ite_eq_right e]
+      simp only [bne_iff_ne.mpr z, beq_eq_false_iff_ne.mpr e, Bool.not_true, Bool.false_eq_true, ite_false]))
+macro "reads_start" k:num : tactic => `(tactic| (
+  intro _ _ n c m a ret
+  unfold Find.guest_find
+  by_cases z : a >>> 32 = 0#64
+  · rw [ite_eq_left z, ← started z (32-$k)]
+    simp only [z, bne_self_eq_false, Bool.false_eq_true, ite_false]
+  · rw [ite_eq_right z]
+    simp only [bne_iff_ne, ne_eq, z, not_false_eq_true, ite_true, Bool.and_eq_true, beq_iff_eq]))
+
+-- the k of this build
+private theorem says : ∃ k, Says k := by
+  have mask (k : Nat) (l : k < 32) (i : BitVec 32) : (i + 1#32 &&& BitVec.ofNat 32 (2^k-1)).toNat = Nat.land (i.toNat + 1) (2^k-1) := by
+    have p : 2^k ≤ 2^31 := Nat.pow_le_pow_right (by decide) (by omega)
+    rw [BitVec.toNat_and, BitVec.toNat_add, show (1#32).toNat = 1 from rfl, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show 2^k-1 < 2^32 by omega)]
+    exact (land_two_pow_sub_one_eq_mod _ k).trans
+      ((Nat.mod_mod_of_dvd (i.toNat + 1) (Nat.pow_dvd_pow 2 (by omega))).trans (land_two_pow_sub_one_eq_mod _ k).symm)
+  have of (k : Nat) (l : 4 ≤ k ∧ k < 32)
+      (row : ∀ {L R : Type} (ret : Rt.U64 → Rt.Step L R) go s, Find.guest_find.entry_1 ret go s = _)
+      (start : ∀ {L R : Type} (n : Nat) (c : Rt.Ctx) (m : Rt.Mem) (a : Rt.U64) (ret : Rt.U64 → Rt.Step L R), Find.guest_find n c m a ret = _) :
+      ∃ k, Says k := ⟨k, l.1, l.2, mask k l.2, row, start⟩
+  first
+    | exact of 18 (by decide) (by reads_row) (by reads_start 18) | exact of 17 (by decide) (by reads_row) (by reads_start 17)
+    | exact of 16 (by decide) (by reads_row) (by reads_start 16) | exact of 19 (by decide) (by reads_row) (by reads_start 19)
+    | exact of 20 (by decide) (by reads_row) (by reads_start 20) | exact of 15 (by decide) (by reads_row) (by reads_start 15)
+    | exact of 14 (by decide) (by reads_row) (by reads_start 14) | exact of 13 (by decide) (by reads_row) (by reads_start 13)
 
 -- Connect the operations above to their captured Rust bodies.
 private theorem fits {w : IntWidth} {n : Nat} (h : n < intWidthModulus w) :
@@ -725,7 +803,7 @@ private theorem safe : ownership equal := by
 end Registers
 
 theorem verify : Expected.claim := by
-  refine ⟨rfl,rfl,rfl,rfl,rfl,rfl,?_,mix,place,high,equal,exactLookup,Registers.safe,?_,?_,?_,?_⟩
+  refine ⟨rfl,rfl,rfl,rfl,rfl,rfl,?_,mix,place,high,equal,exactLookup,says.elim fun _ h => searches h,Registers.safe,?_,?_,?_,?_⟩
   · intro id body found
     cases id with
     | zero =>

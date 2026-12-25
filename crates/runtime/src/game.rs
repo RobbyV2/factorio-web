@@ -1,16 +1,10 @@
-// What the browser build changes in the game itself: the features a browser tab cannot have
-// (updater, crash-log upload and saving through fork, mod portal downloads), removed where the game decides on them,
-// the automatic UI scale for the page's pixel ratio, and the platform the version names. Edits take the game's
-// fields from its own code where a small function shows them, else from offsets they first check against what lives
-// there; a failed check leaves the edit out with one line on stderr.
+// What the browser build changes in the game. A failed check leaves an edit out.
 
 use crate::fs::{errno, sys};
 use crate::*;
 use alloc::vec::Vec;
-use core::ffi::c_char;
 
 unsafe extern "C" {
-    fn getenv(name: *const c_char) -> *const c_char;
     fn game_language(buf: *mut u8, size: usize) -> usize;
     fn game_scenes(first: *const u8, len: usize, second: *const u8, next_len: usize);
 }
@@ -36,20 +30,18 @@ syms! {
     SYNC_SERVER = "_ZNSt17_Function_handlerIFvvEZZN10AppManager13checkSyncModsERKSt6vectorI5ModIDSaIS3_EERK13SocketAddressRK12PropertyTreeRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt8functionIS0_EENK3$_0clEvEUlvE_E9_M_invokeERKSt9_Any_data",
     FINISH_SPRITES = "_ZN12AtlasBuilder20finishLoadingSpritesEb",
     ROTATE_ATLASES = "_ZN10AtlasCache11rotateFilesEi",
+    CHECK_ERRORS = "_ZN23TextureCopyHelperOpenGL11checkErrorsEv",
     PREPARE = "_ZN8MainLoop7prepareEv",
     NEXT_SCENE = "_ZN26MainMenuSimulationSelector4nextEv",
 }
 
-// 2.1.25's offsets no small function shows, each checked before use. OtherSettings: the two
-// std::vector<SimpleConfigItem<bool>*> the Other settings GUI shows as checkboxes (general and developer).
-// MultiplayerLobby: the agui::CheckBox "Enable non-blocking saving". InUserLogin: its success callback, a
-// std::function<void()> (functor storage, manager, invoker). GlobalContext: its system locale, a std::string.
+// 2.1.25's offsets, each checked before use
 const OTHER_CHECKBOXES: [u64; 2] = [0x33b0, 0x33c8];
 const LOBBY_NON_BLOCKING: u64 = 0xb460;
 const LOGIN_SUCCESS: u64 = 0x10;
 const SYSTEM_LOCALE: u64 = 0x388;
 
-// The Linux build initializes the system language to "en". Only Auto uses this field.
+// Linux's "en" would win over the browser's language. Only Auto uses this field.
 #[unsafe(export_name = "wrap__ZN13GlobalContextC2ERKN10Filesystem4PathES3_")]
 extern "C" fn global_context(c: &mut Ctx, real: Real) {
     let locale = c.x[0] + SYSTEM_LOCALE;
@@ -68,7 +60,6 @@ extern "C" fn global_context(c: &mut Ctx, real: Real) {
     }
 }
 
-// An edit's check: false after one line on stderr naming the edit and what it found missing.
 pub(crate) fn holds(edit: &str, expected: &str, ok: bool) -> bool {
     if !ok {
         let line = alloc::format!("{edit}: left unedited, expected {expected}\n");
@@ -77,7 +68,6 @@ pub(crate) fn holds(edit: &str, expected: &str, ok: bool) -> bool {
     ok
 }
 
-// Whether the game has all of an edit's functions and classes: false after one line on stderr naming one it lacks.
 pub(crate) fn has(edit: &str, syms: &[&Sym]) -> bool {
     match syms.iter().find(|s| s.find().is_none()) {
         Some(s) => holds(edit, s.name(), false),
@@ -85,18 +75,16 @@ pub(crate) fn has(edit: &str, syms: &[&Sym]) -> bool {
     }
 }
 
-// Whether `n` bytes at `at` lie in guest memory, so reading them cannot trap.
 pub(crate) fn mapped(at: u64, n: u64) -> bool {
     at.checked_add(n)
         .is_some_and(|end| end <= (memory_pages() as u64) << 16)
 }
 
-// Whether `at` holds an object of the class with vtable symbol `class` (its address point is 16 bytes in).
+// A vtable's address point is 16 bytes in.
 pub(crate) fn is(at: u64, class: &Sym) -> bool {
     at.is_multiple_of(8) && mapped(at, 8) && class.find().is_some_and(|v| rd::<u64>(at) == v + 16)
 }
 
-// A function's instructions up to its first ret or tail call through a register, with their addresses.
 fn code(f: &Sym) -> impl Iterator<Item = (u64, u32)> {
     let start = f.find();
     (0..4096)
@@ -104,7 +92,6 @@ fn code(f: &Sym) -> impl Iterator<Item = (u64, u32)> {
         .take_while(|&(_, i)| i != 0xd65f_03c0 && i & 0xffff_fc1f != 0xd61f_0000)
 }
 
-// The byte offset an add of an immediate or an unsigned-offset load or store carries.
 fn offset(i: u32) -> u64 {
     let imm = u64::from(i >> 10 & 0xfff);
     match i >> 24 & 0x1f {
@@ -113,7 +100,7 @@ fn offset(i: u32) -> u64 {
     }
 }
 
-// The offsets of a function's loads or stores of one form: the instructions equal to `form` in the bits of `mask`.
+// instructions equal to `form` in the bits of `mask`
 pub(crate) fn accesses(f: &Sym, mask: u32, form: u32) -> Vec<u64> {
     code(f)
         .filter(|&(_, i)| i & mask == form)
@@ -121,14 +108,12 @@ pub(crate) fn accesses(f: &Sym, mask: u32, form: u32) -> Vec<u64> {
         .collect()
 }
 
-// Whether the instruction `i` at `at` is a bl to `callee`.
+// bl callee
 pub(crate) fn calls(at: u64, i: u32, callee: u64) -> bool {
     i & 0xfc00_0000 == 0x9400_0000
         && at.wrapping_add_signed(i64::from((i << 6) as i32 >> 4)) == callee
 }
 
-// The offset the last instruction of one form (equal to `form` in the bits of `mask`) carries before a function's
-// first call to `callee`.
 fn before(f: &Sym, callee: &Sym, mask: u32, form: u32) -> Option<u64> {
     let callee = callee.find()?;
     let mut last = None;
@@ -142,20 +127,17 @@ fn before(f: &Sym, callee: &Sym, mask: u32, form: u32) -> Option<u64> {
     None
 }
 
-// Where the object a function's first call to `callee` works on sits in the function's own: the last add of an
-// immediate into register x`r` before that call.
+// where the object of the first call to `callee` lies in f's own
 pub(crate) fn member(f: &Sym, callee: &Sym, r: u32) -> Option<u64> {
     before(f, callee, 0xffc0_001f, 0x9100_0000 | r)
 }
 
-// The field holding the object a function's first call to `callee` works on: the last load of a pointer into
-// register x`r` before that call.
+// the field that holds the object of the first call to `callee`
 pub(crate) fn pointer(f: &Sym, callee: &Sym, r: u32) -> Option<u64> {
     before(f, callee, 0xffc0_001f, 0xf940_0000 | r)
 }
 
-// The size of the object a function allocates and then builds with its first call to `ctor`: the last mov of an
-// immediate into w0 or x0 (operator new's argument) before that call.
+// operator new's size
 pub(crate) fn allocation(f: &Sym, ctor: &Sym) -> Option<u64> {
     let ctor = ctor.find()?;
     let mut last = None;
@@ -169,19 +151,18 @@ pub(crate) fn allocation(f: &Sym, ctor: &Sym) -> Option<u64> {
     None
 }
 
-// The size of the objects a deleting destructor frees: its first mov of an immediate into w1, for operator delete.
+// operator delete's size
 pub(crate) fn deleted(f: &Sym) -> Option<u64> {
     code(f)
         .find(|&(_, i)| i & 0xffe0_001f == 0x5280_0001)
         .map(|(_, i)| u64::from(i >> 5 & 0xffff))
 }
 
-// A std::string's bytes: its pointer, then its length.
 pub(crate) fn string<'a>(s: u64) -> &'a [u8] {
     slice(rd(s), rd::<u64>(s + 8) as usize)
 }
 
-// Runs `f` on the game's translation of a locale key, a std::string in place that `f` may move out.
+// `f` may move the string out.
 pub(crate) fn localised<R>(
     c: &mut Ctx,
     key: &str,
@@ -191,7 +172,7 @@ pub(crate) fn localised<R>(
     let mut s = [0u64; 4];
     let at = addr(s.as_mut_ptr());
     let global = rd::<u64>(GLOBAL_CONTEXT.get());
-    // result, GlobalContext, the key as std::string_view (length, pointer), and no parameters
+    // result, GlobalContext, std::string_view (length, pointer), no parameters
     try_call(
         c,
         LOCALISE.get(),
@@ -204,13 +185,8 @@ pub(crate) fn localised<R>(
     r
 }
 
-// <HOME>/.factorio/<dir>/, made when missing: the browser's system-install layout keeps the game's data there. The
-// guest's environment starts with the guest; HOME is Emscripten's.
 pub(crate) fn data_dir(dir: &[u8]) -> Result<Vec<u8>, i32> {
-    let home = match unsafe { getenv(c"HOME".as_ptr()) } {
-        h if h.is_null() => return Err(ENOENT),
-        h => cstr(addr(h)),
-    };
+    let home = variable(c"HOME").ok_or(ENOENT)?;
     let path = [home, b"/.factorio/", dir, b"/"].concat();
     for end in [home.len() + 10, path.len() - 1] {
         let made = [&path[..end], b"\0"].concat();
@@ -221,9 +197,7 @@ pub(crate) fn data_dir(dir: &[u8]) -> Result<Vec<u8>, i32> {
     Ok(path)
 }
 
-// Other settings a browser tab cannot honour, off and gone from the settings GUI: the updater's (it fetches native
-// builds; with it off the game starts without the updater and its login prompt), the crash-log upload and
-// non-blocking saving, which fork the game, and the lighting of desktop keyboards and mice.
+// the updater, what forks the game, and device lighting
 const OFF: [&[u8]; 7] = [
     b"check-updates",
     b"enable-experimental-updates",
@@ -242,7 +216,6 @@ extern "C" fn other_settings(c: &mut Ctx, real: Real) {
 
 fn settings_off(c: &mut Ctx, settings: u64) -> Option<()> {
     const EDIT: &str = "OtherSettings::OtherSettings";
-    // ConfigItemBase's name, which SimpleConfigItem<bool>::loadValue hands to parseValue
     let name_at = member(&LOAD_BOOL, &PARSE_BOOL, 0);
     let name = |item: u64| string(item + name_at.unwrap_or(0));
     let lists = OTHER_CHECKBOXES.map(|at| settings + at);
@@ -262,7 +235,6 @@ fn settings_off(c: &mut Ctx, settings: u64) -> Option<()> {
     if !holds(EDIT, "check-updates among its settings", found) {
         return Some(());
     }
-    // a const std::string& loadValue only reads
     let no = [addr(b"false".as_ptr()), 5, 0, 0];
     for (list, items) in lists.into_iter().zip([general, developer]) {
         let (off, kept): (Vec<u64>, Vec<u64>) =
@@ -277,8 +249,6 @@ fn settings_off(c: &mut Ctx, settings: u64) -> Option<()> {
     Some(())
 }
 
-// The host dialog has its own non-blocking saving for the server it starts: the box is unchecked and hidden, and the
-// dialog stores that when confirmed.
 #[unsafe(export_name = "wrap__ZN22AppManagerStateWithGuiI16MultiplayerLobbyE9enableGuiEv")]
 extern "C" fn multiplayer_lobby(c: &mut Ctx, real: Real) {
     let state = c.x[0];
@@ -294,13 +264,12 @@ fn lobby_saving_off(c: &mut Ctx, state: u64) -> Option<()> {
     let checkbox = try_call(c, LOBBY.get(), &[state])? + LOBBY_NON_BLOCKING;
     let captioned = match is(checkbox, &CHECK_BOX) {
         false => false,
-        // the caption, which the lobby follows with an icon for its tooltip
         true => localised(c, CAPTION, |c, caption| {
             try_call(c, TEXT.get(), &[checkbox])
                 .map(|text| string(text).starts_with(string(caption)))
         })?,
     };
-    // agui::ToggleButton's check state, the one value nextCheckState stores: 0 unchecked
+    // agui::ToggleButton's check state
     let checked = accesses(&NEXT_CHECK, 0xffc0_0000, 0xb900_0000);
     match (captioned, &checked[..]) {
         (true, &[at]) => {
@@ -314,10 +283,9 @@ fn lobby_saving_off(c: &mut Ctx, state: u64) -> Option<()> {
     }
 }
 
-// The only other way into the updater is About's "Check for updates", which is left out.
+// the only other way into the updater
 #[unsafe(export_name = "wrap__ZN6DialogI14AboutGuiResultE15addResultButtonERK15LocalisedStringS0_PKN4agui11ButtonStyleE")]
 extern "C" fn about_button(c: &mut Ctx, real: Real) {
-    // a LocalisedString starts with its key
     if string(c.x[1]) != b"gui-update.check-updates-now" {
         real(c)
     }
@@ -328,13 +296,11 @@ imports! {
     fn mod_update_check() {}
 }
 
-// The game's own version names its build's platform wherever it shows (main menu, About, --version, the log header,
-// the User-Agent factorio.com sees); the page's platform is wasm. Saves and multiplayer messages carry the version and
-// build only, so a native server or game sees no difference.
+// Saves and multiplayer messages do not carry the platform.
 #[unsafe(export_name = "wrap__ZN18ApplicationVersionC2EPKcjNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")]
 extern "C" fn application_version(c: &mut Ctx, real: Real) {
     const EDIT: &str = "ApplicationVersion::ApplicationVersion";
-    // a std::string by value comes as a pointer to it, which the constructor copies from
+    // a std::string by value
     let wasm = [addr(b"wasm".as_ptr()), 4, 0, 0];
     if has(EDIT, &[&CURRENT_VERSION]) && CURRENT_VERSION.get() == c.x[0] {
         c.x[3] = addr(&wasm);
@@ -348,8 +314,7 @@ pub(crate) fn known_sound_layout() -> bool {
         .is_some_and(|v| rd::<[u16; 3]>(v) == [2, 1, 25] && rd::<u32>(v + 8) == 88022)
 }
 
-// In 2.1.25 SDL_IOFromConstMem retains only the data, not its adapter.
-// Move the adapter before the sample escapes, never a disk stream or worker.
+// SDL_IOFromConstMem keeps the data, not its adapter, which has to move first.
 #[unsafe(export_name = "wrap__ZN17SoundInterfaceSDL12createSampleERK11PackagePath")]
 extern "C" fn create_sample(c: &mut Ctx, real: Real) {
     let out = c.x[8];
@@ -389,9 +354,7 @@ extern "C" fn create_sample(c: &mut Ctx, real: Real) {
     }
 }
 
-// Saving the sprite atlas cache reads each atlas back from the GPU, which WebGL2 cannot do for compressed textures.
-// There gl.rs keeps what the game uploads, from here, where it starts filling atlases it found no cache of (its bool
-// argument asks only to crop the sprites), until it has saved them.
+// WebGL2 cannot read compressed atlases back, so gl.rs keeps the uploads until they are saved.
 #[unsafe(export_name = "wrap__ZN12AtlasBuilder39tryLoadSpritesWithFallbackToMinimalModeEb")]
 extern "C" fn load_sprites(c: &mut Ctx, real: Real) {
     if !crate::start::webgpu() && c.x[1] & 1 == 0 {
@@ -400,9 +363,28 @@ extern "C" fn load_sprites(c: &mut Ctx, real: Real) {
     real(c)
 }
 
-// Without those copies the game finishes loading sprites as it does after loading them from the cache: its bool
-// argument, kept in a register, is tested once, by a tbnz that jumps past the save (which begins by rotating the cache
-// files).
+// GL keeps an error until asked, so one check after the last copy is enough.
+static CHECKS: AtomicBool = AtomicBool::new(true);
+
+#[unsafe(export_name = "wrap__ZN23TextureCopyHelperOpenGL11checkErrorsEv")]
+extern "C" fn check_errors(c: &mut Ctx, real: Real) {
+    if CHECKS.load(Ordering::Relaxed) {
+        real(c)
+    }
+}
+
+#[unsafe(export_name = "wrap__ZN12AtlasBuilder11loadSpritesEv")]
+extern "C" fn load_unchecked(c: &mut Ctx, real: Real) {
+    CHECKS.store(false, Ordering::Relaxed);
+    let done = catch_call(c, guest_fn(real), &[]);
+    CHECKS.store(true, Ordering::Relaxed);
+    match done {
+        Some(_) => _ = call(c, CHECK_ERRORS.get(), &[]),
+        None => rethrow(),
+    }
+}
+
+// Its bool argument, tested once by a tbnz, skips the save.
 #[unsafe(export_name = "wrap__ZN12AtlasBuilder20finishLoadingSpritesEb")]
 extern "C" fn finish_loading_sprites(c: &mut Ctx, real: Real) {
     const EDIT: &str = "AtlasBuilder::finishLoadingSprites";
@@ -415,7 +397,14 @@ extern "C" fn finish_loading_sprites(c: &mut Ctx, real: Real) {
     if edit {
         c.x[1] = 1;
     }
-    real(c);
+    // Sprites the GPU had no memory for must not reach the cache.
+    if c.x[1] & 1 == 0 {
+        CHECKS.store(true, Ordering::Relaxed);
+    }
+    crate::bitmaps::release();
+    if try_call(c, guest_fn(real), &[]).is_some() {
+        crate::bitmaps::finish();
+    }
     if saving {
         crate::gl::save_atlases(false);
     }
@@ -423,7 +412,7 @@ extern "C" fn finish_loading_sprites(c: &mut Ctx, real: Real) {
 
 fn skips_save() -> bool {
     let f = || code(&FINISH_SPRITES);
-    // mov wN, w1, then the first tbz or tbnz on bit 0 of wN
+    // mov wN, w1, then the first tbz or tbnz on its bit 0
     let kept = f().find_map(|(_, i)| (i & !31 == 0x2a01_03e0).then_some(i & 31));
     let test = kept.and_then(|r| f().find(|&(_, i)| i & 0xfef8_001f == 0x3600_0000 | r));
     let save = f().find(|&(at, i)| calls(at, i, ROTATE_ATLASES.get()));
@@ -434,8 +423,7 @@ fn skips_save() -> bool {
     i >> 24 & 1 == 1 && at < save && save < target
 }
 
-// PlayerData has shuffled the menu simulations before the atlas starts loading. Read the
-// queue after construction and after each real selection, without advancing the game's RNG.
+// The scenes are shuffled by now, and reading the queue leaves the game's RNG alone.
 #[unsafe(export_name = "wrap__ZN10PlayerDataC2Ev")]
 extern "C" fn player_data(c: &mut Ctx, real: Real) {
     let data = c.x[0];
@@ -455,8 +443,7 @@ extern "C" fn next_scene(c: &mut Ctx, real: Real) {
 }
 
 fn menu_scenes(selector: u64, advanced: bool) {
-    // next() has two vectors of std::string, played then pending. Its first two pre-indexed
-    // ldp instructions step to pending, then back one string from pending.end().
+    // next()'s first two pre-indexed ldp step to pending, then to its last string.
     let mut steps = code(&NEXT_SCENE)
         .filter(|&(_, i)| i & 0xffc0_0000 == 0xa9c0_0000)
         .map(|(_, i)| ((i << 10) as i32 >> 25) * 8);
@@ -497,16 +484,14 @@ fn menu_scenes(selector: u64, advanced: bool) {
     }
 }
 
-// A row of the dialog that syncs mods with a save or a server: a mod the player lacks that the portal has comes as
-// status 5, ready to download, the one status that row offers a Download box for. It becomes status 8, not on the
-// mod portal, and the player installs the mod (the dialog's Install, ui.rs).
+// Status 5 offers a download, 8 is "not on the mod portal".
 #[unsafe(export_name = "wrap__ZN14SyncModGuiDataC2ERK5ModID13SyncModStatusbb")]
 extern "C" fn sync_row(c: &mut Ctx, real: Real) {
     const EDIT: &str = "SyncModGuiData::SyncModGuiData";
     const READY: u32 = 5;
     const ABSENT: u64 = 8;
     if c.x[2] as u32 == READY {
-        // the constructor copies the status (w2) aside, then compares it with 5 to offer the download
+        // The constructor copies the status from w2 and compares it with 5.
         let status = code(&SYNC_ROW).find_map(|(_, i)| (i & !31 == 0x2a02_03e0).then_some(i & 31));
         let offers = status
             .is_some_and(|s| code(&SYNC_ROW).any(|(_, i)| i == 0x7100_001f | READY << 10 | s << 5));
@@ -517,8 +502,7 @@ extern "C" fn sync_row(c: &mut Ctx, real: Real) {
     real(c)
 }
 
-// Password login returns normally only after the server issued a token. Failed attempts (including requests for
-// a second factor) throw. The authentication code is a separate argument and stays out of the password manager.
+// Failed logins throw.
 #[unsafe(export_name = "wrap__ZN19AuthServerConnector5loginERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_S7_mS7_")]
 extern "C" fn account_login(c: &mut Ctx, real: Real) {
     let [name, password, steam] = [c.x[1], c.x[2], c.x[4]];
@@ -527,8 +511,7 @@ extern "C" fn account_login(c: &mut Ctx, real: Real) {
     }
 }
 
-// Without portal credentials the game asks the player to log in before that dialog opens, to download the missing
-// mods; the dialog opens at once instead. The login's success callback is the step that opens it.
+// Without credentials the game would ask for a login first.
 #[unsafe(export_name = "wrap__ZN10AppManager9pushStateEP15AppManagerState")]
 extern "C" fn push_state(c: &mut Ctx, real: Real) {
     let state = c.x[1];
@@ -551,19 +534,13 @@ extern "C" fn push_state(c: &mut Ctx, real: Real) {
     }
 }
 
-// The game fits its automatic UI scale to the window's pixels: 1.0 per 1856 x 1016, in quarter steps from 0.75 to 2
-// (1 to 2 on a Steam Deck, which a page never is). A page's window is its CSS size times the device pixel ratio, so
-// the higher the ratio the smaller the UI on the page (half the size at 2 in a small window). The same fit to the CSS
-// size, times the ratio, keeps that size.
+// The game fits its scale to device pixels, the page to CSS pixels.
 #[unsafe(export_name = "wrap__ZN17InterfaceSettings26refreshAutomaticScaleValueEv")]
 extern "C" fn ui_scale(c: &mut Ctx, real: Real) {
     const EDIT: &str = "InterfaceSettings::refreshAutomaticScaleValue";
-    // Scale modes as the function tests them: a new automatic scale counts in mode 0, a new display scale in mode 2.
     const AUTOMATIC: u8 = 0;
     const DISPLAY: u8 = 2;
-    // The function reads GlobalContext's window size (an i32 pair it loads as two i16) and InterfaceSettings' scale
-    // mode (its one byte load), stores the display scale and then the automatic scale (f64), and sets GlobalContext's
-    // flag that has the main loop apply a new scale (its one byte store).
+    // window size (two i16), mode, display scale, automatic scale, changed
     let fields = [
         (0xffc0_0000, 0x79c0_0000),
         (0xffc0_0000, 0x3940_0000),
@@ -582,13 +559,12 @@ extern "C" fn ui_scale(c: &mut Ctx, real: Real) {
     };
     let settings = c.x[0];
     let global = rd::<u64>(GLOBAL_CONTEXT.get());
-    // the game compares its own scale with the one stored, which is ours: the flag is decided again below
+    // The game has compared with our scale, so its flag is decided again.
     let before: (f64, f64) = (rd(settings + auto), rd(settings + display));
     let was = rd::<u8>(global + changed) != 0;
     if try_call(c, guest_fn(real), &[]).is_none() {
         return;
     }
-    // SDL's display scale of the window, the device pixel ratio
     let ratio: f64 = rd(settings + display);
     let [w, h]: [i32; 2] = rd(global + size);
     let fit = f64::min(f64::from(w) / 1856.0, f64::from(h) / 1016.0) / ratio;

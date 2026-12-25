@@ -23,7 +23,7 @@ static void init(void) {
   __atomic_fetch_add(&runs, 1, __ATOMIC_RELAXED);
 }
 
-// Stores its value again until it reaches 3, so glibc's destructor rounds call it three times per thread.
+// Stores until 3, so glibc's destructor rounds call it three times.
 static void destroy(void *v) {
   __atomic_fetch_add(&destructed, 1, __ATOMIC_RELAXED);
   __atomic_fetch_add(&destroyed_sum, (long)v, __ATOMIC_RELAXED);

@@ -15,7 +15,7 @@ static void *sort(void *arg) {
 }
 
 int main(void) {
-  // The two ends have identical low address bits. Leave the intervening pages untouched.
+  // Both ends have the same low address bits.
   const size_t gap = (size_t)1 << 32;
   unsigned char *p = malloc(gap + 2);
   assert(p);

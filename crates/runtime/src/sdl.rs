@@ -1,7 +1,4 @@
-// The game's SDL 3 on the SDL web build. The game links SDL statically with SDL's dynamic API, and LTO inlined the
-// public functions into their callers, so every call goes through SDL's jump table to SDL_X_REAL: hook_SDL_X_REAL
-// replaces it for the game, SDL_mixer and what translated SDL still runs. That is SDL's stateless part: its C
-// library, atomics, mutexes and IO streams, whose properties and errors reach the hooks below.
+// The game's SDL calls go through SDL's jump table to SDL_X_REAL, which these replace.
 #![allow(non_snake_case, clippy::too_many_arguments)]
 
 use alloc::boxed::Box;
@@ -25,7 +22,6 @@ fn name(s: &CStr) -> P {
     s.as_ptr().cast_mut().cast()
 }
 
-// A forwarded function's host declaration; converted ones declare theirs below, with host types.
 macro_rules! host_fn {
     ($name:ident($($a:ident: $t:ty),*) $(-> $r:ty)?;) => {
         #[link_name = concat!("SDL_", stringify!($name))]
@@ -34,7 +30,6 @@ macro_rules! host_fn {
     ($($_:tt)*) => {};
 }
 
-// Each hooked function once: SDL_X of the web build with the same arguments, or the conversion after `=>`.
 macro_rules! sdl {
     ($($name:ident($($a:ident: $t:ty),*) $(-> $r:ty)? $(=> $f:path)?;)*) => {
         mod host {
@@ -72,7 +67,7 @@ sdl! {
     GetPowerInfo(seconds: P, percent: P) -> i32;
     OpenURL(url: P) -> bool => open_url;
 
-    // every property call, so property IDs are host ones wherever they come from
+    // All of them, so that property IDs are host ones everywhere.
     GetGlobalProperties() -> u32;
     CreateProperties() -> u32;
     CopyProperties(src: u32, dst: u32) -> bool;
@@ -208,7 +203,7 @@ sdl! {
     GetJoystickNameForID(id: u32) -> P;
 }
 
-// SDL formats with its own printf, which cannot read AArch64 variable arguments.
+// SDL's printf cannot read AArch64 variable arguments.
 imports! {
     #[export_name = "hook_SDL_SetError_REAL"]
     fn set_error[c](fmt: u64) -> bool {
@@ -222,15 +217,16 @@ imports! {
 }
 
 fn error(c: &Ctx, fmt: u64, mut ap: VaList) -> bool {
-    let mut s = crate::fmt::format(c, fmt, &mut ap).unwrap_or_else(|_| cstr(fmt).to_vec());
-    s.push(0);
-    unsafe { SDL_SetError(c"%s".as_ptr(), s.as_ptr()) }
+    set_last_error(crate::fmt::format(c, fmt, &mut ap).unwrap_or_else(|_| cstr(fmt).to_vec()))
 }
 
 fn fail(message: core::fmt::Arguments) -> bool {
-    let mut s = alloc::fmt::format(message).into_bytes();
-    s.push(0);
-    unsafe { SDL_SetError(c"%s".as_ptr(), s.as_ptr()) }
+    set_last_error(alloc::fmt::format(message).into_bytes())
+}
+
+fn set_last_error(mut message: Vec<u8>) -> bool {
+    message.push(0);
+    unsafe { SDL_SetError(c"%s".as_ptr(), message.as_ptr()) }
 }
 
 #[repr(C, align(8))]
@@ -330,7 +326,6 @@ unsafe extern "C" {
     fn emscripten_get_element_css_size(target: *const c_char, w: *mut f64, h: *mut f64) -> i32;
 }
 
-// A guest function and the user data it was registered with.
 #[derive(Clone, Copy, PartialEq)]
 struct Callback {
     f: u64,
@@ -338,7 +333,6 @@ struct Callback {
 }
 
 impl Callback {
-    // Runs on the calling thread's guest context, which is the browser thread's own for audio and pointer events.
     fn run(self, args: &[u64]) -> u64 {
         let mut a = [self.data; 4];
         a[1..=args.len()].copy_from_slice(args);
@@ -354,7 +348,6 @@ impl Callback {
     }
 }
 
-// One-shot callbacks, whose host user data is the boxed guest callback.
 extern "C" fn cleanup_property(r: P, value: P) {
     Callback::unbox(r).run(&[addr(value)]);
 }
@@ -387,10 +380,7 @@ fn enumerate_properties(props: u32, f: u64, data: u64) -> bool {
     unsafe { SDL_EnumerateProperties(props, each, (&raw mut c).cast()) }
 }
 
-// The window is the page's canvas: sized by the page's CSS and resized with it, at the device's pixel ratio, and
-// windowed at first (set_window_fullscreen). SDL returns a window to its size at creation, as when its minimum size
-// is set, so that is the canvas's. GL contexts come from gl.rs, so SDL is built without GL and the window must not
-// ask for it.
+// SDL returns a window to its size at creation, so that is the canvas's.
 fn create_window(props: u32) -> P {
     const FULLSCREEN: i64 = 0x1;
     const OPENGL: i64 = 0x2;
@@ -430,9 +420,7 @@ fn create_window(props: u32) -> P {
     }
 }
 
-// Browsers enter fullscreen only during a user gesture, such as the click on the game's fullscreen setting, and SDL
-// holds a request made outside one until the next click. The game's saved setting would make that the page's first
-// click, so such a request is refused.
+// SDL would hold the request until the next click.
 fn set_window_fullscreen(window: P, fullscreen: bool) -> bool {
     match fullscreen && !unsafe { sdl_user_gesture() } {
         true => fail(format_args!("Entering fullscreen takes a user gesture")),
@@ -440,7 +428,7 @@ fn set_window_fullscreen(window: P, fullscreen: bool) -> bool {
     }
 }
 
-// Queued on the window thread alongside SDL's key events. Negative start commits the text.
+// A negative start commits the text.
 extern "C" fn input_text(start: i32, text: P, length: P) -> bool {
     unsafe {
         match start {
@@ -503,10 +491,8 @@ fn set_clipboard_text(text: P) -> bool {
     }
 }
 
-// A page call's answer word before the browser's main thread stores the answer.
 pub(crate) const PENDING: u32 = 1 << 31;
 
-// The answer a page call proxied to the browser's main thread stores in `word`, once it does.
 pub(crate) fn answer(word: &AtomicU32) -> u32 {
     while word.load(Ordering::Acquire) == PENDING {
         let _ = crate::sync::futex::wait(word, PENDING, None);
@@ -514,9 +500,7 @@ pub(crate) fn answer(word: &AtomicU32) -> u32 {
     word.load(Ordering::Relaxed)
 }
 
-// The page shows message boxes, and the calling thread waits for the answer. The browser's main thread, where SDL
-// runs audio and pointer callbacks, would wait for a click only it can deliver: there the box shows and the answer
-// is no button (-1).
+// On the browser's main thread a wait would block the click it waits for.
 fn message_box(title: P, message: P, buttons: &[MessageBoxButton], button: P) -> bool {
     let answer_word = AtomicU32::new(PENDING);
     let main = unsafe { emscripten_is_main_browser_thread() };
@@ -549,8 +533,7 @@ fn show_message_box(data: u64, button: P) -> bool {
     message_box(ptr(rd(data + 16)), ptr(rd(data + 24)), buttons, button)
 }
 
-// The guest and wasm64 share SDL_Event's layout. On wasm32 widen inline pointers and hide
-// arrays of host pointers (IME candidates and clipboard MIME types).
+// wasm64 shares the guest's layout.
 fn to_guest(e: &Event, g: u64) {
     wr(g, e.0);
     if size_of::<P>() == 8 {
@@ -593,8 +576,7 @@ fn to_guest(e: &Event, g: u64) {
     }
 }
 
-// DOM events reach the thread that made the window through its proxying queue, which a thread that never returns to
-// the browser runs only when asked.
+// DOM events reach this thread only through its proxying queue.
 fn poll_event(e: u64) -> bool {
     unsafe { gl::emscripten_current_thread_process_queued_calls() };
     if e == 0 {
@@ -608,7 +590,6 @@ fn poll_event(e: u64) -> bool {
     polled
 }
 
-// guest event watchers with the host user data each was registered under
 static WATCHERS: Lock<Vec<(Callback, usize)>> = Lock::new(Vec::new());
 
 extern "C" fn watch(r: P, e: *mut Event) -> bool {
@@ -638,7 +619,6 @@ fn remove_event_watch(f: u64, data: u64) {
     }
 }
 
-// the guest get callback of each audio stream that has one, keyed by the stream
 static STREAMS: Lock<BTreeMap<usize, Callback>> = Lock::new(BTreeMap::new());
 
 extern "C" fn stream_get(_: P, stream: P, more: i32, total: i32) {
@@ -668,15 +648,12 @@ struct AudioSpec {
     freq: i32,
 }
 
-// SDL's web build pulls a device's audio on the browser's main thread, where a guest callback would decode, mix and
-// resample between wink's GL. So each device stream is two: the guest's, unbound and converting to the device's
-// format, and one bound to the device that a feeder thread keeps `queue` bytes ahead from the guest's.
+// SDL pulls audio on the browser's main thread, so a feeder runs guest callbacks ahead of it.
 struct Feed {
     bound: usize,
     queue: i32,
 }
 
-// The fed streams by guest stream, and the one the feeder is reading, which its destroyer waits for.
 struct Feeds {
     streams: BTreeMap<usize, Feed>,
     reading: usize,
@@ -687,7 +664,6 @@ static FEEDS: Lock<Feeds> = Lock::new(Feeds {
     reading: 0,
 });
 
-// Takes streams out of the feed, then waits while the feeder still reads one of them.
 fn unfeed<R>(take: impl FnOnce(&mut BTreeMap<usize, Feed>) -> R) -> R {
     let taken = FEEDS.with(|f| take(&mut f.streams));
     while FEEDS.with(|f| f.reading != 0 && !f.streams.contains_key(&f.reading)) {
@@ -772,7 +748,6 @@ fn open_audio_device_stream(device: u32, spec: P, f: u64, data: u64) -> P {
     guest
 }
 
-// The device-bound stream behind a guest's stream.
 fn bound(stream: P) -> P {
     FEEDS.with(|f| {
         f.streams
@@ -781,7 +756,7 @@ fn bound(stream: P) -> P {
     })
 }
 
-// The device's side stays its format, as SDL keeps it for a bound stream.
+// SDL keeps the device side of a bound stream.
 fn set_audio_stream_format(stream: P, src: P, dst: P) -> bool {
     let dst = match bound(stream) == stream {
         true => dst,
@@ -795,7 +770,7 @@ fn clear_audio_stream(stream: P) -> bool {
     unsafe { SDL_ClearAudioStream(stream) && (bound == stream || SDL_ClearAudioStream(bound)) }
 }
 
-// Quitting audio destroys every stream, so the feeder lets go of them first.
+// Quitting audio destroys every stream.
 fn quit_sub_system(flags: u32) {
     const AUDIO: u32 = 0x10;
     if flags & AUDIO != 0 {
@@ -830,7 +805,7 @@ fn destroy_audio_stream(stream: P) {
     }
 }
 
-// SDL runs the callback once it consumed the data, and never when it refuses the data.
+// SDL never calls back when it refuses the data.
 fn put_audio_stream_data_no_copy(stream: P, buf: P, len: i32, f: u64, data: u64) -> bool {
     if f == 0 {
         return unsafe { SDL_PutAudioStreamDataNoCopy(stream, buf, len, None, null_mut()) };
@@ -856,7 +831,6 @@ fn put_audio_stream_planar_data(stream: P, channels: u64, count: i32, samples: i
     unsafe { SDL_PutAudioStreamPlanarData(stream, buffers.as_ptr(), count, samples) }
 }
 
-// What the game sets before creating its context; the context gl.rs makes is GL 3.3 core whatever they say.
 static GL_ATTRIBUTES: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 
 fn gl_set_attribute(attr: u32, value: i32) -> bool {
@@ -879,7 +853,6 @@ fn gl_get_attribute(attr: u32, value: P) -> bool {
     }
 }
 
-// The one GL context, on the window's canvas; its handle is the window.
 fn gl_create_context(window: P) -> P {
     let (mut w, mut h) = (0i32, 0i32);
     let created = unsafe {
@@ -914,12 +887,12 @@ fn gl_get_proc_address(name: u64) -> u64 {
     gl::proc_address(cstr(name))
 }
 
-// Browsers present at their own rate.
-fn gl_set_swap_interval(_interval: i32) -> bool {
+fn gl_set_swap_interval(interval: i32) -> bool {
+    gl::gl_swap_interval(interval);
     true
 }
 
-// The next frame draws at the window's size; this one was drawn for the size it is presented at.
+// This frame was drawn for the old size.
 fn gl_swap_window(window: P) -> bool {
     static FIRST: AtomicBool = AtomicBool::new(true);
     let presented = gl::gl_swap();

@@ -2,7 +2,7 @@ use super::*;
 
 // Recover division by a constant before Wasm expands UMULH into four products.
 // Require a single use so the division replaces all four products.
-pub(super) fn quotients(f: &F, addrs: &[u64], code: &mut [Site]) -> Vec<usize> {
+pub(super) fn quotients(f: &F, addrs: &[u64], code: &mut [Site]) -> Vec<Division> {
     use SizeCode::X;
     let mut nums = Vec::new();
     let mut values = [None; 32];
@@ -41,7 +41,8 @@ pub(super) fn quotients(f: &F, addrs: &[u64], code: &mut [Site]) -> Vec<usize> {
                     && crate::quotient::exact(m, divisor, shift as u32)
                     && !code[p + 1..k].iter().any(|s| s.used & (1 << d) != 0)
                 {
-                    nums.push(p);
+                    let at = addrs[p];
+                    nums.push(Division { number: p, at });
                     code[p].main.insert_str(0, &format!("num_{p} = x{x}; "));
                     code[k].main = format!("x{d} = num_{p} / {divisor}ull;");
                 }
@@ -97,17 +98,53 @@ fn numeric(f: &F, addrs: &[u64], code: &[Site], succs: &[Vec<usize>], dirty: &[u
     }
 }
 
-// Retain exact arithmetic wherever a NaN's bits can escape the block.
-pub(super) fn fuse(f: &F, addrs: &[u64], code: &mut [Site], succs: &[Vec<usize>], dirty: &[u64]) {
-    let raw = numeric(f, addrs, code, succs, dirty);
-    let mut start = 0;
-    while start < addrs.len() {
-        let len = chain(f, &addrs[start..], &mut code[start..], &raw[start..]);
-        start += len.max(1);
-    }
+// A run of operations with one test: the instructions it stands for, and the C. proof/rt/Group.lean says what it computes.
+#[derive(Default)]
+pub(crate) struct Group {
+    width: u32,
+    // the registers held as f64
+    scalar: u32,
+    // operation, destination, operands, whether the test names the result, and whether nothing sees the bits of its NaN
+    items: Vec<(&'static str, u16, u16, u16, bool, bool)>,
+    text: String,
 }
 
-fn chain(f: &F, addrs: &[u64], code: &mut [Site], raw: &[bool]) -> usize {
+// Retain exact arithmetic wherever a NaN's bits can escape the block.
+pub(super) fn fuse(
+    f: &F,
+    addrs: &[u64],
+    code: &mut [Site],
+    succs: &[Vec<usize>],
+    dirty: &[u64],
+) -> Vec<Group> {
+    let raw = numeric(f, addrs, code, succs, dirty);
+    for (site, _) in code.iter_mut().zip(&raw).filter(|(_, raw)| **raw) {
+        for op in ["fadd", "fsub", "fmul", "fdiv"] {
+            site.main = site.main.replace(op, &format!("raw_{op}"));
+        }
+    }
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < addrs.len() {
+        let mut group = Group::default();
+        let len = chain(
+            f,
+            &addrs[start..],
+            &mut code[start..],
+            &raw[start..],
+            &mut group,
+        );
+        if group.width != 0 {
+            let text = code[start..start + len].iter().map(|s| s.main.as_str());
+            group.text = text.collect::<Vec<_>>().join("\n");
+            groups.push(group);
+        }
+        start += len.max(1);
+    }
+    groups
+}
+
+fn chain(f: &F, addrs: &[u64], code: &mut [Site], raw: &[bool], group: &mut Group) -> usize {
     let Some(width) = f.insts[&addrs[0]].and_then(|i| F::fbits(&i.operands[0])) else {
         return 0;
     };
@@ -117,6 +154,7 @@ fn chain(f: &F, addrs: &[u64], code: &mut [Site], raw: &[bool]) -> usize {
     let mut pending = 0;
     let mut len = 0;
     let mut fast = String::new();
+    let mut items = Vec::new();
     for (k, &a) in addrs.iter().take(64).enumerate() {
         if a != addrs[0] + 4 * k as u64 || f.labels.contains(&a) {
             break;
@@ -153,14 +191,21 @@ fn chain(f: &F, addrs: &[u64], code: &mut [Site], raw: &[bool]) -> usize {
             pending = crate::nan_guard::sinks(pending, inputs, 1 << k);
         }
         last[d as usize] = 1 << k;
+        let name = [("+", "add"), ("-", "sub"), ("*", "mul"), ("/", "div")];
+        let name = name.iter().find(|n| n.0.starts_with(op)).unwrap().1;
+        items.push((name, d, x, y, false, raw[k]));
         len += 1;
     }
     if pending.count_ones() as usize == len {
         return len;
     }
+    for k in bits(pending) {
+        items[k as usize].4 = true;
+    }
+    (group.width, group.scalar, group.items) = (width, f.scalar_d, items);
     if pending != 0 {
         let guard = bits(pending)
-            .map(|k| format!("fp_{k} == fp_{k}"))
+            .map(|k| format!("fused{width}(fp_{k})"))
             .collect::<Vec<_>>()
             .join(" && ");
         writeln!(fast, "if (__builtin_expect({guard}, 1)) {{").unwrap();
@@ -187,4 +232,82 @@ fn chain(f: &F, addrs: &[u64], code: &mut [Site], raw: &[bool]) -> usize {
         code[len - 1].main.push_str("\n} }");
     }
     len
+}
+
+impl Group {
+    // the same but for the names of registers
+    pub(crate) fn form(&self) -> String {
+        let mut names = Vec::new();
+        let mut name = |r: u16| {
+            let known = names.iter().position(|&n| n == r);
+            let n = known.unwrap_or_else(|| {
+                names.push(r);
+                names.len() - 1
+            });
+            format!("{n}{}", if self.held(r) { "s" } else { "" })
+        };
+        let mut form = self.width.to_string();
+        for &(op, d, x, y, tested, raw) in &self.items {
+            let (x, y) = (name(x), name(y));
+            write!(form, " {op} {} {x} {y} {tested} {raw}", name(d)).unwrap();
+        }
+        form
+    }
+
+    fn held(&self, r: u16) -> bool {
+        self.width == 64 && self.scalar >> r & 1 != 0
+    }
+
+    /// The text as a function group_<k> of the registers it uses; in Lean what it stands for, what that claims, and the proof
+    pub(crate) fn proof(&self, k: usize) -> [String; 4] {
+        let w = self.width;
+        let lanes = if w == 64 { "f64x2" } else { "f32x4" };
+        let used: BTreeSet<u16> = self.items.iter().flat_map(|i| [i.1, i.2, i.3]).collect();
+        let ds: BTreeSet<u16> = self.items.iter().map(|i| i.1).collect();
+        let list = |all: &BTreeSet<u16>, f: &dyn Fn(u16) -> String, by: &str| {
+            all.iter().map(|&r| f(r)).collect::<Vec<_>>().join(by)
+        };
+        let place = |r| format!("v128 {}r{r}", if ds.contains(&r) { "&" } else { "" });
+        let mut c = format!("void group_{k}({}) {{\n", list(&used, &place, ", "));
+        for &r in &used {
+            match self.held(r) {
+                true => writeln!(c, "f64 v{r} = ((f64x2)r{r})[0];"),
+                false => writeln!(c, "v128 v{r} = r{r};"),
+            }
+            .unwrap();
+        }
+        writeln!(c, "{}", self.text).unwrap();
+        for &d in &ds {
+            match self.held(d) {
+                true => writeln!(c, "r{d} = (v128)({lanes}){{v{d}}};"),
+                false => writeln!(c, "r{d} = v{d};"),
+            }
+            .unwrap();
+        }
+        c.push_str("}\n");
+        let items: Vec<_> = self
+            .items
+            .iter()
+            .map(|(o, d, x, y, t, r)| format!("⟨.{o}, {d}, {x}, {y}, {t}, {r}⟩"))
+            .collect();
+        let mut bank = "r".to_owned();
+        for (i, d) in ds.iter().enumerate() {
+            let last = if i + 1 < ds.len() { ".1" } else { "" };
+            bank = format!("(set {bank} {d} new{}{last})", ".2".repeat(i));
+        }
+        let listed = format!(
+            "def l{k} : List Item := [{}]\n\
+             def f{k} (r : Bank) (new : {}) : Bank := {bank}\n\
+             def g{k} (r : Bank) : Bank := f{k} r (Groups.group_{k} {})\n",
+            items.join(", "),
+            vec!["V128"; ds.len()].join(" × "),
+            list(&used, &|r| format!("(r {r})"), " ")
+        );
+        let claim = format!("Agrees{w} g{k} l{k}");
+        let proof = format!(
+            "theorem t{k} : {claim} := agree{w} (ds := [{}]) (by tie Groups.group_{k} f{k} g{k} l{k}) (by decide) (by decide)\n",
+            list(&ds, &|d| d.to_string(), ", ")
+        );
+        [c, listed, claim, proof]
+    }
 }

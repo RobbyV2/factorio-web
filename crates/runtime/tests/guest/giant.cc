@@ -1,6 +1,4 @@
-// A function above the translator's piece size, so it is cut into pieces: calls whose cleanup pads sit in other
-// pieces, an early return that branches across them, a recursive call whose pad directly follows another pad's
-// call to _Unwind_Resume, and a loop that catches an exception on every iteration.
+// larger than the translator's piece size, with cleanup pads in other pieces
 #include <cstdio>
 #include <initializer_list>
 
@@ -27,7 +25,6 @@ __attribute__((noinline)) void recurse(unsigned long k, unsigned long depth) {
 #define S100 S10 S10 S10 S10 S10 S10 S10 S10 S10 S10
 #define S1000 S100 S100 S100 S100 S100 S100 S100 S100 S100 S100
 
-// Only the innermost copy throws, at step k.
 __attribute__((noinline)) unsigned long giant(unsigned long k, unsigned long depth, unsigned long catches) {
   if (k == 0) return 7;
   unsigned long at = depth ? 0 : k;

@@ -1,0 +1,15 @@
+tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "skips-work"]
+[functions]
+_ZN8Steering14calcSeparationER7SurfacePK11CommandabledddR15RandomGenerator = "7275000021b5a71af9b3e3f9a309c46742bc8b75b9f74854e27533a8df01c443"
+
+[[edit]]
+at = 0x424
+insert = "steer_position: "
+
+[[edit]]
+at = 0x434
+insert = "steer_norm: "
+
+[[edit]]
+at = 0x44c
+insert = "scan.h"

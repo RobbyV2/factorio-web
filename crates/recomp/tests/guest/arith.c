@@ -158,6 +158,9 @@ int main(void) {
     hex("movk", a);
     __asm__("mov %0, #-2\n mov %w1, #-3" : "=r"(x), "=r"(a));
     hex("movn", x ^ a);
+    // a word index zero-extended to 64 bits before the shift
+    __asm__("add %0, %1, %w1, uxtw #3\n subs %0, %0, %w1, uxtw #4\n cinc %0, %0, hi" : "=&r"(x) : "r"(a) : "cc");
+    hex("uxtw", x);
   }
   u64 crc;
   __asm__(".arch_extension crc\n crc32x %w0, %w1, %2\n crc32cb %w0, %w0, %w2" : "=r"(crc) : "r"(0xffffffffu), "r"(0x1234567890abcdefull));

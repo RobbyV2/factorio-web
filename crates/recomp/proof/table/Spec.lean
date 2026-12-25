@@ -1,5 +1,7 @@
 prelude
 import Trusted.MirSemantics
+import Rt
+import Find
 
 namespace Spec
 open Trusted.MirAst Trusted.MirSemantics
@@ -7,24 +9,22 @@ open Trusted.MirAst Trusted.MirSemantics
 abbrev Map := Nat → Nat
 abbrev Binary := Nat → Nat → Nat
 
-def write (m : Map) (key value : Nat) : Map :=
-  fun x => if x = key then value else m x
-
 def probe (advance : Map) (start n : Nat) : Nat :=
   Nat.rec start (fun _ i => advance i) n
 
 -- n counts advances. The loop stops on the first equal or empty cell.
--- The builder rejects duplicate keys and inserts only at an empty stop.
 def stop (path keys : Map) (a n : Nat) : Prop :=
   (keys (path n) = a ∨ keys (path n) = 0) ∧
   ∀ j, j < n → keys (path j) ≠ a ∧ keys (path j) ≠ 0
 
-inductive Built (path : Binary) : Map → Map → Map → Prop where
-  | empty : Built path (fun _ => 0) (fun _ => 0) (fun _ => 0)
-  | insert {target keys entries : Map} (a f n : Nat) :
-      Built path target keys entries → a ≠ 0 → a < 2^32 → f ≠ 0 →
-      stop (path a) keys a n → keys (path a n) = 0 →
-      Built path (write target a f) (write keys (path a n) a) (write entries (path a n) f)
+-- What the translator tests in the table it has emitted (`tested` in lift.rs), and nothing about how it was filled: a cell is
+-- empty, the search for the address of any other cell stops at that cell, and `target` is what these cells list.
+structure Tested (path : Binary) (count : Nat) (target keys entries : Map) : Prop where
+  free : ∃ i, i < count ∧ keys i = 0
+  finds : ∀ i, i < count → keys i ≠ 0 →
+    keys i < 2^32 ∧ ∃ n, stop (path (keys i)) keys (keys i) n ∧ path (keys i) n = i
+  lists : ∀ i, i < count → keys i ≠ 0 → entries i = target (keys i) ∧ entries i ≠ 0
+  rest : ∀ a, target a ≠ 0 → ∃ i, i < count ∧ keys i = a ∧ a ≠ 0
 
 def lookup (path : Binary) (keys entries : Map) (count a result : Nat) : Prop :=
   if a / 2^32 ≠ 0 then result = (if a / 2^32 = 0xffffffff then a % 2^32 else 0)
@@ -33,7 +33,23 @@ def lookup (path : Binary) (keys entries : Map) (count a result : Nat) : Prop :=
     (∃ n, n < count ∧ stop (path x) keys x n) ∧
     ∀ n, stop (path x) keys x n →
       (keys (path x n) = 0 ↔ result = 0) ∧
-      (if keys (path x n) = x then entries (path x n) else 0) = result
+      (if keys (path x n) = 0 then 0 else entries (path x n)) = result
+
+-- The address in row i of the emitted table. It is an arbitrary function: `tested` finds out what a build has there.
+noncomputable def rows (i : Nat) : Nat := (Rt.guest_targets_address (.ofNat 32 i)).toNat
+
+/- guest_find in dispatch.c, over any table that passed the test. For every 64-bit address the search ends, below 2^32 at the row of that
+address, or at 0 with no row having it. Above, only callbacks, whose upper half is all ones, are passed on. -/
+def finds (hash : Map) (slot tag : Binary) : Prop :=
+  ∃ k : Nat, 4 ≤ k ∧ k < 32 ∧
+    let path := fun a => probe (fun i => slot (i+1) (2^k-1)) (tag (hash a) (32-k))
+    ∀ target entries, Tested path (2^k) target rows entries → ∀ a : Rt.U64, ∃ v : Rt.U64,
+      (∀ {L R : Type} (n : Nat) (c : Rt.Ctx) (m : Rt.Mem) (ret : Rt.U64 → Rt.Step L R), 2^k ≤ n →
+        Find.guest_find n c m a ret = ret v) ∧
+      if a.toNat < 2^32 then
+        (∃ i, i < 2^k ∧ rows i = a.toNat ∧ a.toNat ≠ 0 ∧ v.toNat = i+1) ∨
+        (v = 0#64 ∧ ∀ i, i < 2^k → rows i = a.toNat → a.toNat = 0)
+      else v = if a.toNat / 2^32 = 0xffffffff ∧ a.toNat % 2^32 ≠ 0 then a else 0#64
 
 abbrev Select := Nat → Nat → Bool
 abbrev Guards := List (Nat × Nat) -- full guest address, callable entry
@@ -64,8 +80,7 @@ def correct (hash : Map) (slot tag : Binary) (selects : Select) : Prop :=
     let path := fun a => probe advance (start a)
     (∀ i, i < count → i+1 < 2^32 ∧ advance i = (i+1) % count) ∧
     (∀ a, a < 2^32 → hash a < 2^32 ∧ start a < count ∧ ∀ n, path a n < count) ∧
-    ∀ target keys entries, Built path target keys entries →
-      (∃ i, i < count ∧ keys i = 0) →
+    ∀ target keys entries, Tested path count target keys entries →
       ∀ a, a < 2^64 →
         lookup path keys entries count a (if 0xffffffff00000000 ≤ a then a % 2^32 else target a) ∧
         ∀ f, lookup path keys entries count a f → preserves selects target a f
@@ -171,7 +186,7 @@ end Registers
 noncomputable def specs : Specs :=
   { safety := fun _ _ => True
     property := fun program =>
-      ∃ hash slot tag selects, correct hash slot tag selects ∧ Registers.ownership selects ∧
+      ∃ hash slot tag selects, correct hash slot tag selects ∧ finds hash slot tag ∧ Registers.ownership selects ∧
         (∀ a, a < 2^32 →
           Behavior (entryProgForBody program 0) { args := [u32Val a] }
             (.returned ⟨u32Val (hash a), ⟨[]⟩⟩)) ∧

@@ -22,11 +22,11 @@ const SEEK_END: i32 = 2;
 const PATH_MAX: usize = 4096;
 const WEOF: u32 = u32::MAX;
 const DIRENT_NAME: u64 = 19;
-// glibc sizes a stream buffer by st_blksize: 4096 on Linux file systems and pipes and on Emscripten's file systems.
+// st_blksize on Linux and in Emscripten, glibc's buffer size
 const BLOCK: usize = 4096;
 const BUFSIZ: usize = 8192;
 
-// glibc bypasses buffers smaller than 128 bytes. Most larger buffers have a power-of-two size.
+// glibc bypasses buffers under 128 bytes.
 fn direct_bytes(n: usize, cap: usize) -> usize {
     match cap {
         ..128 => n,
@@ -96,7 +96,11 @@ pub(crate) mod sys {
     }
 }
 
-// The host's errno as a Linux error number.
+#[cfg(target_family = "wasm")]
+use crate::fork::pipe;
+#[cfg(not(target_family = "wasm"))]
+use sys::pipe;
+
 pub fn errno() -> i32 {
     host_errno(unsafe { *sys::__errno_location() })
 }
@@ -111,8 +115,7 @@ fn host_errno(e: i32) -> i32 {
     e
 }
 
-// AArch64 puts O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (the kernel's) on other bits than
-// Emscripten and x86 do; every other open flag agrees.
+// O_DIRECTORY, O_NOFOLLOW, O_DIRECT, O_LARGEFILE: AArch64 has them on other bits.
 const OFLAGS: [(i32, i32); 4] = [
     (0o40000, 0o200000),
     (0o100000, 0o400000),
@@ -183,7 +186,7 @@ pub(crate) fn save(file: &[u8], data: &[u8], fresh: bool) -> Result<(), i32> {
     save_with(file, fresh, |fd| write(fd, data))
 }
 
-// The file appears, or replaces the previous one, once complete. files.js removes one a closed tab cut short.
+// files.js removes what a closed tab cut short.
 #[cfg(any(test, target_family = "wasm"))]
 pub(crate) fn save_with(
     file: &[u8],
@@ -253,8 +256,18 @@ fn dup(s: &[u8], min: usize) -> Result<u64, i32> {
     }
 }
 
-// Runs another import on this context, for functions glibc builds from its own.
-fn via(c: &mut Ctx, f: extern "C" fn(*mut Ctx), args: &[u64]) -> u64 {
+fn host_path(
+    call: impl FnOnce(*mut c_char) -> *mut c_char,
+    then: impl FnOnce(&[u8]) -> Result<u64, i32>,
+) -> Result<u64, i32> {
+    let mut b = [0u8; PATH_MAX];
+    match call(b.as_mut_ptr().cast()) {
+        p if p.is_null() => Err(errno()),
+        _ => then(cstr(addr(b.as_ptr()))),
+    }
+}
+
+fn call_import(c: &mut Ctx, f: extern "C" fn(*mut Ctx), args: &[u64]) -> u64 {
     c.x[..args.len()].copy_from_slice(args);
     f(c);
     c.x[0]
@@ -275,8 +288,7 @@ enum Dir {
     Write,
 }
 
-// glibc's FILE behavior where a program can see it: buffer modes and sizes, flush points, positions, sticky EOF.
-// Reading: buf[pos..] is unread input ahead of the fd. Writing: buf is output not yet written.
+// glibc's FILE: buf[pos..] is unread input or output not yet written.
 struct Stream {
     fd: i32,
     flags: i32,
@@ -284,8 +296,7 @@ struct Stream {
     dir: Dir,
     buf: Vec<u8>,
     pos: usize,
-    // glibc's write_end: how far writing fills the buffer before overflow. Set when writing starts and whenever
-    // the buffer is written out (the buffer's end when fully buffered, else 0); setvbuf can leave it stale.
+    // glibc's write_end, which setvbuf can leave stale
     end: usize,
     eof: bool,
     err: bool,
@@ -337,7 +348,7 @@ impl Stream {
         self.restart(r)
     }
 
-    // After any write, glibc's new_do_write starts the buffer over.
+    // glibc's new_do_write
     fn restart(&mut self, r: Result<(), i32>) -> Result<(), i32> {
         self.end = self.reach();
         self.failed(r)
@@ -351,8 +362,7 @@ impl Stream {
         }
     }
 
-    // fflush: pending output written, unread input handed back so the fd sits at the stream's position.
-    // A writing stream stays in write mode, as in glibc.
+    // glibc's fflush hands unread input back and stays in write mode.
     fn sync(&mut self) -> Result<(), i32> {
         match (self.dir, self.buf.len() - self.pos) {
             (Dir::Write, _) => return self.drain(),
@@ -364,10 +374,14 @@ impl Stream {
                 Err(e) => return Err(e),
             },
         }
-        self.buf.clear();
-        self.pos = 0;
+        self.empty();
         self.dir = Dir::Idle;
         Ok(())
+    }
+
+    fn empty(&mut self) {
+        self.buf.clear();
+        self.pos = 0;
     }
 
     fn turn(&mut self, to: Dir) -> Result<(), i32> {
@@ -381,15 +395,13 @@ impl Stream {
         }
         if self.dir != to {
             self.sync()?;
-            self.buf.clear();
-            self.pos = 0;
+            self.empty();
             self.end = self.reach();
             self.dir = to;
         }
         Ok(())
     }
 
-    // What the buffer takes before overflow, up to write_end
     fn room(&self) -> usize {
         match self.dir {
             Dir::Write => self.end.saturating_sub(self.buf.len()),
@@ -397,7 +409,6 @@ impl Stream {
         }
     }
 
-    // glibc's putc
     fn putc(&mut self, ch: u8) -> Result<(), i32> {
         match self.room() {
             0 => self.overflow(Some(ch)),
@@ -408,9 +419,7 @@ impl Stream {
         }
     }
 
-    // glibc's overflow, which putc calls when the buffer has no room: switches to writing and, given no byte, writes
-    // out the buffer. A byte is stored once a full buffer is written, and written at once when unbuffered or a
-    // newline in line mode.
+    // glibc's overflow, which without a byte writes the buffer out
     fn overflow(&mut self, ch: Option<u8>) -> Result<(), i32> {
         self.turn(Dir::Write)?;
         if ch.is_none() || self.buf.len() >= self.cap() {
@@ -428,9 +437,7 @@ impl Stream {
         }
     }
 
-    // glibc's xsputn, returning the bytes taken: copies what the buffer has room for (a line-buffered stream, when
-    // all of b fits, through its last newline, then writes the buffer out); after overflow the rest goes out as
-    // whole blocks, or entirely when the buffer is under 128 bytes, and what remains through the buffer.
+    // glibc's xsputn: whole blocks bypass the buffer
     fn put(&mut self, b: &[u8]) -> (usize, Result<(), i32>) {
         let (count, flush) = match (self.dir, self.mode) {
             (Dir::Write, Buffering::Line(n)) => {
@@ -447,7 +454,7 @@ impl Stream {
         if rest.is_empty() && !flush {
             return (b.len(), Ok(()));
         }
-        // glibc 2.44's fwrite counts none of a request that fit the buffer when writing the buffer then fails
+        // glibc 2.44's fwrite counts nothing of a request that fit when the write fails.
         if let Err(e) = self.overflow(None) {
             return (if rest.is_empty() { 0 } else { count }, Err(e));
         }
@@ -462,7 +469,7 @@ impl Stream {
         (count + direct + k, r)
     }
 
-    // glibc's default xsputn: copies while the buffer has room and hands each byte beyond it to overflow.
+    // glibc's default xsputn
     fn spill(&mut self, b: &[u8]) -> (usize, Result<(), i32>) {
         let mut n = 0;
         while n < b.len() {
@@ -480,8 +487,7 @@ impl Stream {
         (n, Ok(()))
     }
 
-    // glibc's printf output: straight into a fully buffered writing stream's free space, then, once printf has filled
-    // the buffer, each next byte through overflow; otherwise through xsputn in 128-byte pieces.
+    // glibc's printf fills a buffer and goes on byte by byte, or in 128-byte pieces.
     fn print(&mut self, mut b: &[u8]) -> Result<(), i32> {
         let mut filled = false;
         while !b.is_empty() {
@@ -508,8 +514,7 @@ impl Stream {
         Ok(())
     }
 
-    // glibc's setvbuf: a mode alone keeps the buffer size in use (BLOCK before the first allocation, 1 once
-    // unbuffered); a buffer of the caller's, or none, first writes out pending output and drops unread input.
+    // In glibc a mode alone keeps the buffer's size.
     fn setvbuf(&mut self, user: bool, mode: i32, size: usize) -> Result<(), i32> {
         let have = match self.mode {
             Buffering::Auto => BLOCK,
@@ -526,23 +531,20 @@ impl Stream {
         self.mode = mode;
         if reset {
             self.sync()?;
-            self.buf.clear();
-            self.pos = 0;
+            self.empty();
             self.end = 0;
         }
         Ok(())
     }
 
-    // One read into `out` or, without it, appended to the buffer. Ok(0) is end of file, which glibc since 2.28
-    // keeps sticky for buffered reads; a direct read tries the fd again.
+    // End of file sticks for buffered reads since glibc 2.28.
     fn input(&mut self, out: Option<&mut [u8]>) -> Result<usize, i32> {
         let r = match out {
             Some(out) => read(self.fd, out, None),
             None if self.eof => return Ok(0),
             None => {
                 let (have, cap) = (self.buf.len(), self.cap());
-                // glibc's underflow on a line-buffered or unbuffered stream first writes out a line-buffered
-                // stdout; a failure there marks stdout's error flag.
+                // glibc first writes out a line-buffered stdout.
                 if let Buffering::Line(_) | Buffering::Unbuffered = self.mode {
                     with(stdout(), |s| {
                         if let Buffering::Line(_) = s.mode {
@@ -560,12 +562,11 @@ impl Stream {
         self.failed(r)
     }
 
-    // glibc's getc: through the buffer, which underflow refills, so end of file sticks even when unbuffered
+    // End of file sticks even when unbuffered.
     fn getc(&mut self) -> Result<Option<u8>, i32> {
         self.turn(Dir::Read)?;
         if self.pos == self.buf.len() {
-            self.buf.clear();
-            self.pos = 0;
+            self.empty();
             self.input(None)?;
         }
         match self.buf.get(self.pos) {
@@ -577,7 +578,7 @@ impl Stream {
         }
     }
 
-    // glibc's xsgetn: requests of a block or more read whole blocks directly, the rest through the buffer.
+    // glibc's xsgetn reads whole blocks directly.
     fn get(&mut self, out: &mut [u8]) -> (usize, Result<(), i32>) {
         let mut n = 0;
         let r = self.turn(Dir::Read).and_then(|()| {
@@ -589,8 +590,7 @@ impl Stream {
                     n += k;
                     continue;
                 }
-                self.buf.clear();
-                self.pos = 0;
+                self.empty();
                 let (want, cap) = (out.len() - n, self.cap());
                 let k = match want >= cap {
                     false => self.input(None)?,
@@ -612,8 +612,7 @@ impl Stream {
         self.turn(Dir::Read)?;
         while out.len() < max && out.last() != Some(&b'\n') {
             if self.pos == self.buf.len() {
-                self.buf.clear();
-                self.pos = 0;
+                self.empty();
                 if self.input(None)? == 0 {
                     break;
                 }
@@ -664,7 +663,6 @@ impl Stream {
         loop {
             let avail = &self.buf[self.pos..];
             let (n, used) = scan(avail, fmt, &mut { ap }, true);
-            // A conversion that reached the end of the buffered input may go on in data not read yet.
             if used < avail.len() || self.input(None)? == 0 {
                 self.pos += used;
                 return Ok(n);
@@ -672,7 +670,7 @@ impl Stream {
         }
     }
 
-    // glibc's ftell: unflushed appends count from the end of the file.
+    // glibc counts unflushed appends from the end of the file.
     fn tell(&mut self) -> Result<i64, i32> {
         let pending = match self.dir {
             Dir::Write => self.buf.len() as i64,
@@ -692,8 +690,7 @@ impl Stream {
     fn seek(&mut self, off: i64, whence: i32) -> Result<(), i32> {
         self.sync()?;
         lseek(self.fd, off, whence)?;
-        self.buf.clear();
-        self.pos = 0;
+        self.empty();
         self.dir = Dir::Idle;
         self.eof = false;
         Ok(())
@@ -711,7 +708,7 @@ impl Stream {
 static STDIN: File = File::new(0, 0, Buffering::Auto);
 static STDOUT: File = File::new(1, O_WRONLY, Buffering::Auto);
 static STDERR: File = File::new(2, O_WRONLY, Buffering::Unbuffered);
-static OPEN: Lock<Vec<u64>> = Lock::new(Vec::new());
+pub(crate) static OPEN: Lock<Vec<u64>> = Lock::new(Vec::new());
 
 #[unsafe(export_name = "imp_stdin")]
 pub static STDIN_SLOT: GPtr<File> = GPtr::new(&STDIN);
@@ -736,7 +733,6 @@ pub fn print(f: u64, b: &[u8]) -> Result<(), i32> {
     with(f, |s| s.print(b))
 }
 
-// What exit does before the process ends: write out the pending output of every stream.
 pub fn flush_all() -> Result<(), i32> {
     OPEN.with(|open| {
         std_streams()
@@ -766,7 +762,7 @@ fn mode_flags(mode: u64) -> Result<i32, i32> {
         }))
 }
 
-// A write-only append stream starts at the end of the file, so ftell reports its size as in glibc.
+// As in glibc, ftell of an append stream reports the file's size.
 fn adopt(fd: i32, flags: i32, to_end: bool) -> Result<u64, i32> {
     if to_end {
         match lseek(fd, 0, SEEK_END) {
@@ -783,9 +779,7 @@ fn adopt(fd: i32, flags: i32, to_end: bool) -> Result<u64, i32> {
     Ok(f)
 }
 
-// A tip can unlock more tips in the same tick. Keep one extra descriptor
-// until the update returns so OPFS flushes the log once. Individual
-// streams still issue every write in order, including on guest close.
+// A tick can unlock many tips: with a spare descriptor OPFS flushes the log once.
 #[cfg(target_family = "wasm")]
 #[unsafe(export_name = "wrap__ZN3Map14updateEntitiesEb")]
 extern "C" fn update_entities(c: &mut Ctx, real: Real) {
@@ -849,7 +843,7 @@ fn fopen(c: &Ctx, path: u64, mode: u64) -> Result<u64, i32> {
 }
 
 fn fdopen(fd: i32, mode: u64) -> Result<u64, i32> {
-    // a stream would read and write the /dev/null fd beneath a socket
+    // It would use the /dev/null beneath the socket.
     #[cfg(target_family = "wasm")]
     if crate::net::is_socket(fd) {
         return Err(EOPNOTSUPP);
@@ -859,7 +853,6 @@ fn fdopen(fd: i32, mode: u64) -> Result<u64, i32> {
         -1 => return Err(errno()),
         f => f,
     };
-    // The stream may not read or write where the fd cannot.
     if (have & 3 == 0 && flags & 3 != 0) || (have & 3 == O_WRONLY && flags & 3 != O_WRONLY) {
         return Err(EINVAL);
     }
@@ -879,7 +872,6 @@ fn fclose(f: u64) -> Result<(), i32> {
     r
 }
 
-// fread and fwrite: the whole items op moved of size * n bytes
 fn items(
     c: &Ctx,
     size: usize,
@@ -905,15 +897,7 @@ fn putc(c: &Ctx, ch: i32, f: u64) -> i32 {
     )
 }
 
-fn fseek(c: &Ctx, f: u64, off: i64, whence: i32) -> i32 {
-    or(c, with(f, |s| s.seek(off, whence)).map(|()| 0), -1)
-}
-
-fn ftell(c: &Ctx, f: u64) -> i64 {
-    or(c, with(f, Stream::tell), -1)
-}
-
-// Ok(0) at the end of the directory, which leaves errno alone.
+// The end of the directory leaves errno alone.
 fn readdir(d: *mut c_void) -> Result<u64, i32> {
     unsafe { *sys::__errno_location() = 0 };
     match addr(unsafe { sys::readdir(d) }) {
@@ -922,8 +906,7 @@ fn readdir(d: *mut c_void) -> Result<u64, i32> {
     }
 }
 
-// A transfer leaving the filter or the comparison ends the call at once, the directory closed and the entries freed
-// as glibc's cleanup handler does; the result then goes nowhere. Success restores the caller's errno, as in glibc.
+// As in glibc, an exception or longjmp closes the directory, and success restores errno.
 fn scandir(
     c: &mut Ctx,
     path: *mut c_char,
@@ -1011,7 +994,7 @@ imports! {
     }
 
     fn imp_fclose[c](f: u64) -> i32 {
-        or(c, fclose(f).map(|()| 0), -1)
+        status(c, fclose(f))
     }
 
     fn imp_fflush[c](f: u64) -> i32 {
@@ -1019,7 +1002,7 @@ imports! {
             0 => flush_all(),
             f => with(f, Stream::sync),
         };
-        or(c, r.map(|()| 0), -1)
+        status(c, r)
     }
 
     fn imp_fread[c](p: u64, size: usize, n: usize, f: u64) -> usize {
@@ -1036,10 +1019,7 @@ imports! {
         }
         let mut line = Vec::new();
         match with(f, |st| st.line(n as usize - 1, &mut line)) {
-            Err(e) => {
-                set_errno(c, e);
-                0
-            }
+            Err(e) => or(c, Err(e), 0),
             Ok(()) if line.is_empty() && n > 1 => 0,
             Ok(()) => {
                 put_str(s, &line);
@@ -1081,14 +1061,7 @@ imports! {
     }
 
     fn imp_getwc[c](f: u64) -> u32 {
-        match with(f, Stream::get_wide) {
-            Ok(Some(w)) => w,
-            Ok(None) => WEOF,
-            Err(e) => {
-                set_errno(c, e);
-                WEOF
-            }
-        }
+        or(c, with(f, Stream::get_wide).map(|w| w.unwrap_or(WEOF)), WEOF)
     }
 
     fn imp_putwc[c](w: u32, f: u64) -> u32 {
@@ -1109,11 +1082,11 @@ imports! {
     }
 
     fn imp_fseek | imp_fseeko | imp_fseeko64[c](f: u64, off: i64, whence: i32) -> i32 {
-        fseek(c, f, off, whence)
+        status(c, with(f, |s| s.seek(off, whence)))
     }
 
     fn imp_ftell | imp_ftello | imp_ftello64[c](f: u64) -> i64 {
-        ftell(c, f)
+        or(c, with(f, Stream::tell), -1)
     }
 
     fn imp_feof(f: u64) -> i32 {
@@ -1162,7 +1135,7 @@ imports! {
     }
 
     fn imp_pipe[c](fds: *mut i32) -> i32 {
-        ok(c, unsafe { sys::pipe(fds) })
+        ok(c, unsafe { pipe(fds) })
     }
 
     fn imp_pipe2[c](fds: *mut i32, flags: i32) -> i32 {
@@ -1181,7 +1154,7 @@ imports! {
         ok(c, unsafe { sys::tcsetattr(fd, act, t) })
     }
 
-    // Locks only exclude other processes, and nothing else runs in this one's file system: a valid request is granted.
+    // Locks only exclude other processes.
     fn imp_flock[c](fd: i32, op: i32) -> i32 {
         match (unsafe { sys::fcntl(fd, F_GETFD) }, op & !4) {
             (-1, _) => ok(c, -1),
@@ -1218,13 +1191,7 @@ imports! {
     }
 
     fn imp_getcwd[c](buf: u64, size: usize) -> u64 {
-        let mut b = [0u8; PATH_MAX];
-        if unsafe { sys::getcwd(b.as_mut_ptr().cast(), PATH_MAX) }.is_null() {
-            set_errno(c, errno());
-            return 0;
-        }
-        let s = cstr(addr(b.as_ptr()));
-        let r = match (buf, size) {
+        let r = host_path(|b| unsafe { sys::getcwd(b, PATH_MAX) }, |s| match (buf, size) {
             (0, _) => dup(s, size),
             (_, 0) => Err(EINVAL),
             (_, n) if n <= s.len() => Err(ERANGE),
@@ -1232,24 +1199,18 @@ imports! {
                 put_str(buf, s);
                 Ok(buf)
             }
-        };
+        });
         or(c, r, 0)
     }
 
     fn imp_realpath[c](path: *mut c_char, out: u64) -> u64 {
-        let mut b = [0u8; PATH_MAX];
-        if unsafe { sys::realpath(path, b.as_mut_ptr().cast()) }.is_null() {
-            set_errno(c, errno());
-            return 0;
-        }
-        let s = cstr(addr(b.as_ptr()));
-        let r = match out {
+        let r = host_path(|b| unsafe { sys::realpath(path, b) }, |s| match out {
             0 => dup(s, 0),
             o => {
                 put_str(o, s);
                 Ok(o)
             }
-        };
+        });
         or(c, r, 0)
     }
 
@@ -1301,18 +1262,16 @@ imports! {
         ok(c, unsafe { sys::unlinkat(dir, path, flags) })
     }
 
-    // Emscripten's timespec has tv_nsec at the same offset on both pointer widths.
     fn imp_utimensat[c](dir: i32, path: *mut c_char, times: *mut c_void, flags: i32) -> i32 {
         ok(c, unsafe { sys::utimensat(dir, path, times, flags) })
     }
 
-    // Emscripten has no anonymous memory files or change notification. Without them SDL's Wayland
-    // buffers fall back to mkostemp and the game's DirectoryChangeWatcher thread ends.
+    // SDL falls back to mkostemp, and the game stops watching directories.
     fn imp_memfd_create | imp_inotify_init | imp_inotify_init1 | imp_inotify_add_watch[c]() -> i32 {
         status(c, Err(ENOSYS))
     }
 
-    // Emscripten's DIR serves the guest as it is: its struct dirent has AArch64 glibc's layout.
+    // Emscripten's struct dirent has AArch64 glibc's layout.
     fn imp_opendir[c](path: *mut c_char) -> u64 {
         nonnull(c, unsafe { sys::opendir(path) })
     }
@@ -1340,328 +1299,12 @@ imports! {
 
     fn imp_alphasort[c](a: u64, b: u64) -> i32 {
         let name = |e: u64| rd::<u64>(e) + DIRENT_NAME;
-        via(c, crate::string::imp_strcoll, &[name(a), name(b)]) as i32
+        call_import(c, crate::string::imp_strcoll, &[name(a), name(b)]) as i32
     }
 }
 
 #[cfg(target_family = "wasm")]
 pub use emscripten::locate_exe;
 
-// Imports tied to the browser build: Emscripten's structures and command numbers, which glibc under host tests
-// does not share, sockets, which net.rs keeps in Emscripten's fd numbering, and the executable's path.
 #[cfg(target_family = "wasm")]
-mod emscripten {
-    use super::*;
-    use crate::libc::Timespec;
-    use crate::net::is_socket;
-    use alloc::vec;
-    use core::sync::atomic::{AtomicU64, Ordering};
-
-    const S_IFSOCK: u32 = 0o140000;
-
-    #[repr(C)]
-    struct IoVec {
-        base: *const u8,
-        len: usize,
-    }
-
-    #[repr(C)]
-    struct HostStat {
-        dev: u32,
-        mode: u32,
-        nlink: usize,
-        uid: u32,
-        gid: u32,
-        rdev: u32,
-        size: i64,
-        blksize: i32,
-        blocks: i32,
-        times: [Timespec; 3],
-        ino: u64,
-    }
-
-    #[repr(C)]
-    struct Stat {
-        dev: u64,
-        ino: u64,
-        mode: u32,
-        nlink: u32,
-        uid: u32,
-        gid: u32,
-        rdev: u64,
-        pad: u64,
-        size: i64,
-        blksize: i32,
-        pad2: i32,
-        blocks: i64,
-        times: [[i64; 2]; 3],
-        unused: [i32; 2],
-    }
-
-    #[repr(C)]
-    struct HostStatvfs {
-        bsize: usize,
-        frsize: usize,
-        blocks: u64,
-        bfree: u64,
-        bavail: u64,
-        files: u64,
-        ffree: u64,
-        favail: u64,
-        fsid: usize,
-        #[cfg(target_pointer_width = "32")]
-        unused: u32,
-        flag: usize,
-        namemax: usize,
-        spare: [i32; 6],
-    }
-
-    #[repr(C)]
-    struct Statvfs {
-        bsize: u64,
-        frsize: u64,
-        blocks: u64,
-        bfree: u64,
-        bavail: u64,
-        files: u64,
-        ffree: u64,
-        favail: u64,
-        fsid: u64,
-        flag: u64,
-        namemax: u64,
-        spare: [i32; 6],
-    }
-
-    const _: () = assert!(
-        size_of::<HostStat>() == if usize::BITS == 32 { 96 } else { 104 }
-            && size_of::<Stat>() == 128
-            && size_of::<HostStatvfs>() == if usize::BITS == 32 { 96 } else { 112 }
-            && size_of::<Statvfs>() == 112
-    );
-
-    unsafe extern "C" {
-        fn stat(path: *const c_char, st: *mut HostStat) -> i32;
-        fn lstat(path: *const c_char, st: *mut HostStat) -> i32;
-        fn fstat(fd: i32, st: *mut HostStat) -> i32;
-        fn statvfs(path: *const c_char, st: *mut HostStatvfs) -> i32;
-        fn writev(fd: i32, iov: *const IoVec, n: i32) -> isize;
-        fn dup2(fd: i32, to: i32) -> i32;
-        fn readlink(path: *const c_char, buf: *mut c_char, n: usize) -> isize;
-    }
-
-    // /proc/self/exe: the executable's absolute path, fixed at startup as Linux fixes it at exec. The browser's
-    // executable has no file behind it and is named by an absolute path already.
-    static EXE_PATH: AtomicU64 = AtomicU64::new(0);
-
-    pub fn locate_exe(argv0: u64) {
-        let resolved =
-            unsafe { sys::realpath(argv0 as usize as *const c_char, core::ptr::null_mut()) };
-        let path = match addr(resolved) {
-            0 => argv0,
-            p => p,
-        };
-        EXE_PATH.store(path, Ordering::Relaxed);
-    }
-
-    // Copies through a buffer, Emscripten having no sendfile. As on Linux, an error after progress reports the
-    // progress, and the input moves on only by what the output took.
-    fn sendfile(out: i32, inp: i32, off: u64, n: usize) -> Result<usize, i32> {
-        if is_socket(inp) {
-            return Err(EINVAL);
-        }
-        let mut buf = vec![0u8; n.min(1 << 16)];
-        let mut done = 0;
-        while done < n {
-            let want = (n - done).min(buf.len());
-            let at = (off != 0).then(|| rd::<i64>(off));
-            let k = match read(inp, &mut buf[..want], at) {
-                Ok(0) => break,
-                Ok(k) => k,
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
-            };
-            let sent = match crate::net::write(out, addr(buf.as_ptr()), k) {
-                Some(r) => r.map(|s| s as usize),
-                None => write(out, &buf[..k]).map(|()| k),
-            };
-            let took = sent.unwrap_or(0);
-            match at {
-                Some(at) => wr(off, at + took as i64),
-                // an unseekable input loses what the output refused
-                None if took < k => {
-                    let _ = lseek(inp, took as i64 - k as i64, SEEK_CUR);
-                }
-                None => {}
-            }
-            done += took;
-            match sent {
-                Ok(s) if s == k => {}
-                Err(e) if done == 0 => return Err(e),
-                _ => break,
-            }
-        }
-        Ok(done)
-    }
-
-    fn put_stat(c: &Ctx, out: u64, f: impl FnOnce(&mut HostStat) -> i32) -> i32 {
-        let mut h: HostStat = unsafe { core::mem::zeroed() };
-        let r = ok(c, f(&mut h));
-        if r == 0 {
-            let time = |t: &Timespec| [t.sec, t.nsec as i64];
-            wr(
-                out,
-                Stat {
-                    dev: h.dev.into(),
-                    ino: h.ino,
-                    mode: h.mode,
-                    nlink: h.nlink as u32,
-                    uid: h.uid,
-                    gid: h.gid,
-                    rdev: h.rdev.into(),
-                    pad: 0,
-                    size: h.size,
-                    blksize: h.blksize,
-                    pad2: 0,
-                    blocks: h.blocks.into(),
-                    times: h.times.each_ref().map(time),
-                    unused: [0; 2],
-                },
-            );
-        }
-        r
-    }
-
-    imports! {
-        fn imp_stat[c](path: *mut c_char, out: u64) -> i32 {
-            put_stat(c, out, |h| unsafe { stat(path, h) })
-        }
-
-        fn imp_lstat[c](path: *mut c_char, out: u64) -> i32 {
-            put_stat(c, out, |h| unsafe { lstat(path, h) })
-        }
-
-        // A socket is a /dev/null fd underneath, reported as Linux reports a socket.
-        fn imp_fstat[c](fd: i32, out: u64) -> i32 {
-            put_stat(c, out, |h| {
-                let r = unsafe { fstat(fd, h) };
-                if is_socket(fd) {
-                    (h.mode, h.rdev) = (S_IFSOCK | 0o777, 0);
-                }
-                r
-            })
-        }
-
-        fn imp_statvfs[c](path: *mut c_char, out: u64) -> i32 {
-            let mut h: HostStatvfs = unsafe { core::mem::zeroed() };
-            let r = ok(c, unsafe { statvfs(path, &mut h) });
-            if r == 0 {
-                wr(
-                    out,
-                    Statvfs {
-                        bsize: h.bsize as u64,
-                        frsize: h.frsize as u64,
-                        blocks: h.blocks,
-                        bfree: h.bfree,
-                        bavail: h.bavail,
-                        files: h.files,
-                        ffree: h.ffree,
-                        favail: h.favail,
-                        fsid: h.fsid as u64,
-                        flag: h.flag as u64,
-                        namemax: h.namemax as u64,
-                        spare: [0; 6],
-                    },
-                );
-            }
-            r
-        }
-
-        fn imp_close[c](fd: i32) -> i32 {
-            crate::net::release(fd);
-            ok(c, unsafe { sys::close(fd) })
-        }
-
-        fn imp_read[c](fd: i32, buf: u64, n: usize) -> i64 {
-            match crate::net::read(fd, buf, n) {
-                Some(r) => or(c, r, -1),
-                None => ok(c, unsafe { sys::read(fd, buf as usize as *mut c_void, n) }) as i64,
-            }
-        }
-
-        fn imp_write[c](fd: i32, buf: u64, n: usize) -> i64 {
-            match crate::net::write(fd, buf, n) {
-                Some(r) => or(c, r, -1),
-                None => ok(c, unsafe { crate::libc::write(fd, buf as usize as *const c_void, n) }) as i64,
-            }
-        }
-
-        // A socket takes the vectors as one message, as Linux's sendmsg does.
-        fn imp_writev[c](fd: i32, iov: u64, n: i32) -> i64 {
-            let field = |a: u64| usize::try_from(rd::<u64>(a)).unwrap_or(usize::MAX);
-            let v: Vec<IoVec> = (0..n.max(0) as u64)
-                .map(|i| IoVec { base: field(iov + 16 * i) as *const u8, len: field(iov + 16 * i + 8) })
-                .collect();
-            match is_socket(fd) {
-                true => {
-                    let data: Vec<u8> = v.iter().flat_map(|v| slice::<u8>(addr(v.base), v.len)).copied().collect();
-                    let r = crate::net::write(fd, addr(data.as_ptr()), data.len());
-                    or(c, r.unwrap_or(Err(EBADF)), -1)
-                }
-                false => ok(c, unsafe { writev(fd, v.as_ptr(), n) }) as i64,
-            }
-        }
-
-        fn imp_lseek[c](fd: i32, off: i64, whence: i32) -> i64 {
-            match is_socket(fd) {
-                true => or(c, Err(ESPIPE), -1),
-                false => ok(c, unsafe { sys::lseek(fd, off, whence) }),
-            }
-        }
-
-        fn imp_sendfile[c](out: i32, inp: i32, off: u64, n: usize) -> i64 {
-            or(c, sendfile(out, inp, off, n).map(|k| k as i64), -1)
-        }
-
-        // A socket lives in net.rs's table under one fd: dup2 may replace a socket but not copy one.
-        fn imp_dup2[c](fd: i32, to: i32) -> i32 {
-            if fd != to && is_socket(fd) {
-                return or(c, Err(EOPNOTSUPP), -1);
-            }
-            let r = ok(c, unsafe { dup2(fd, to) });
-            if r >= 0 && fd != to {
-                crate::net::release(to);
-            }
-            r
-        }
-
-        fn imp_readlink[c](path: *mut c_char, buf: *mut c_char, n: usize) -> i64 {
-            match cstr(addr(path)) {
-                b"/proc/self/exe" if n == 0 => or(c, Err(EINVAL), -1),
-                b"/proc/self/exe" => {
-                    let exe = cstr(EXE_PATH.load(Ordering::Relaxed));
-                    let n = exe.len().min(n);
-                    slice_mut(addr(buf), n).copy_from_slice(&exe[..n]);
-                    n as i64
-                }
-                _ => ok(c, unsafe { readlink(path, buf, n) }) as i64,
-            }
-        }
-
-        fn imp_fcntl[c](fd: i32, cmd: i32, arg: u64) -> i32 {
-            let r = match cmd {
-                F_GETFL => match unsafe { sys::fcntl(fd, F_GETFL) } {
-                    -1 => -1,
-                    f => oflags(f, false),
-                },
-                F_SETFL => unsafe { sys::fcntl(fd, F_SETFL, oflags(arg as i32, true)) },
-                // F_DUPFD and F_DUPFD_CLOEXEC: see dup2
-                0 | 1030 if is_socket(fd) => return or(c, Err(EOPNOTSUPP), -1),
-                // On wasm32 only, Emscripten uses the 64-bit variants for F_GETLK, F_SETLK and F_SETLKW.
-                #[cfg(target_pointer_width = "32")]
-                5..=7 => unsafe { sys::fcntl(fd, cmd + 7, arg as usize) },
-                _ => unsafe { sys::fcntl(fd, cmd, arg as usize) },
-            };
-            ok(c, r)
-        }
-    }
-}
+pub(crate) mod emscripten;

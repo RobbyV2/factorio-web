@@ -9,7 +9,6 @@ use std::{
     },
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +18,7 @@ use flate2::{Compression, write::GzEncoder};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 
-use crate::{digest, proof::packing, unpack::PACK};
+use crate::{digest, node, proof::packing, read, unpack::PACK};
 
 pub struct Stats {
     dirs: usize,
@@ -60,6 +59,19 @@ struct Entry {
     mtime: u64,
 }
 
+// crates/runtime/src/bitmaps.rs writes this index.
+fn recorded(index: &[u8]) -> Option<Vec<&str>> {
+    let (mut rest, mut paths) = (index.get(8..)?, Vec::new());
+    while !rest.is_empty() {
+        let (head, tail) = rest.split_at_checked(64)?;
+        let len = u32::from_le_bytes(head[..4].try_into().ok()?) as usize;
+        let (path, tail) = tail.split_at_checked(len)?;
+        paths.push(std::str::from_utf8(path).ok()?);
+        rest = tail;
+    }
+    Some(paths)
+}
+
 const START_PACK: u64 = 8 << 20;
 const SCENE_PACK: u64 = 2 << 20;
 const MAX_PCM: u64 = 16 << 20;
@@ -82,8 +94,7 @@ enum Group {
     Other,
 }
 
-// Keep the measured order through the menu. A different browser language or
-// menu simulation should not need a pack of unrelated textures or music.
+// Another language or menu scene should not need packs of unrelated textures.
 fn priority<'a>(path: &'a str, rank: &HashMap<&str, usize>) -> (Group, usize, &'a str) {
     if let Some(&i) = rank.get(path) {
         (Group::Startup, i, "")
@@ -104,16 +115,62 @@ fn priority<'a>(path: &'a str, rank: &HashMap<&str, usize>) -> (Group, usize, &'
     }
 }
 
-// Files have a 32-bit pack number and a 32-bit offset. No installed file spans packs.
+fn startup_order<'a>(
+    reads: &'a str,
+    entries: &'a [Entry],
+    volumes: &'a HashSet<String>,
+    index: &'a [u8],
+) -> Result<HashMap<&'a str, usize>> {
+    // The recorded menu scene is random, so its map goes with the other scenes.
+    let mut rank: HashMap<&str, usize> = reads
+        .lines()
+        .enumerate()
+        .filter(|(_, p)| !(p.ends_with(".zip") && p.contains("/menu-simulations/")))
+        .map(|(i, p)| (p, i))
+        .collect();
+    let images = if index.is_empty() {
+        Vec::new()
+    } else {
+        recorded(index).context("the record of sprites is damaged")?
+    };
+    if let Some(first) = images.iter().filter_map(|p| rank.remove(p)).min() {
+        // The game compiles its shaders before it reads anything else.
+        let at = |p: &str| if p.starts_with("sprites") { first } else { 0 };
+        rank.extend(volumes.iter().map(|p| (&p[..], at(p))));
+    }
+    // The prototype cache's check reads all scripts.
+    let scripts = reads.lines().position(|p| p.ends_with(".lua")).unwrap_or(0);
+    for e in entries {
+        // A fresh profile also opens the changelog and package thumbnails.
+        if !e.path.contains('/') || e.path.ends_with("/thumbnail.png") {
+            rank.entry(&e.path).or_insert(usize::MAX);
+        } else if e.path.ends_with(".lua") {
+            rank.insert(&e.path, scripts);
+        }
+    }
+    Ok(rank)
+}
+
 struct Part {
     path: PathBuf,
     offset: u64,
     bytes: usize,
 }
 
+fn load(parts: &[Part]) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(parts.iter().map(|p| p.bytes).sum());
+    for part in parts {
+        let mut input = File::open(&part.path)?;
+        input.seek(io::SeekFrom::Start(part.offset))?;
+        if input.take(part.bytes as u64).read_to_end(&mut buf)? != part.bytes {
+            bail!("short read of {}", part.path.display());
+        }
+    }
+    Ok(buf)
+}
+
 type Blob = (String, usize, String, u64);
 
-// What the service worker installs: URL, size, digest, content type and the file it downloads.
 pub(crate) type Installed = (String, u64, String, &'static str, String);
 
 struct Sounds {
@@ -140,7 +197,7 @@ fn decode(
         dir,
         rows: Vec::new(),
     };
-    let mut command = Command::new(std::env::var_os("EMSDK_NODE").unwrap_or_else(|| "node".into()));
+    let mut command = node();
     command.arg(module.canonicalize()?).arg("--decode-sounds");
     let mut outputs = Vec::new();
     for (size, input) in inputs {
@@ -158,7 +215,7 @@ fn decode(
         }
     }
 
-    // PCM occupies separate immutable packs, outside the game's directory listing.
+    // outside the game's directory listing
     let mut offset = PACK;
     for (size, position, path) in outputs {
         if !path.try_exists()? {
@@ -212,26 +269,17 @@ pub fn site(
     walk(data, "", &mut dirs, &mut entries)?;
     u32::try_from(entries.len()).context("too many game files for 32-bit pack numbers")?;
     walk(&home, "", &mut Vec::new(), &mut installs)?;
+    let record = cache.join("start");
+    let (mut files, mut index) = (Vec::new(), Vec::new());
+    if record.is_dir() {
+        walk(&record, "", &mut Vec::new(), &mut files)?;
+        index = fs::read(record.join("sprites"))?;
+    }
+    let volumes: HashSet<String> = files.iter().map(|e| e.path.clone()).collect();
+    entries.extend(files);
     let reads = fs::read_to_string(cache.join("reads.txt"))
         .context("reading the game's data access order")?;
-    // The scene picked during cache generation is random. Keep its map with
-    // the other scenes, independent of the textures loaded around it.
-    let mut rank: HashMap<&str, usize> = reads
-        .lines()
-        .enumerate()
-        .filter(|(_, p)| !(p.ends_with(".zip") && p.contains("/menu-simulations/")))
-        .map(|(i, p)| (p, i))
-        .collect();
-    // Prototype cache validation reads even scripts that did not run at startup.
-    let scripts = reads.lines().position(|p| p.ends_with(".lua")).unwrap_or(0);
-    for e in &entries {
-        // A fresh profile also opens the changelog and package thumbnails.
-        if !e.path.contains('/') || e.path.ends_with("/thumbnail.png") {
-            rank.entry(&e.path).or_insert(usize::MAX);
-        } else if e.path.ends_with(".lua") {
-            rank.insert(&e.path, scripts);
-        }
-    }
+    let rank = startup_order(&reads, &entries, &volumes, &index)?;
     let mut ordered: Vec<_> = entries
         .iter()
         .map(|e| (priority(&e.path, &rank), e))
@@ -251,13 +299,17 @@ pub fn site(
     let mut startup = 0;
     let mut list: String = dirs.iter().map(|d| format!("{d}/\n")).collect();
     for ((group, _, _), e) in ordered {
-        let path = data.join(&e.path);
+        let root = if volumes.contains(&e.path) {
+            record.as_path()
+        } else {
+            data
+        };
+        let path = root.join(&e.path);
         if e.size > PACK {
             bail!("{} is larger than a game data pack", path.display());
         }
         let position = positions.entry(hash(&path)?).or_insert_with_key(|key| {
-            // Small startup packs bound demand stalls. A larger file stays whole.
-            // Content-defined boundaries limit repacking of the background data.
+            // Small startup packs bound the wait for a missing one.
             let limit = match group {
                 Group::Other => PACK,
                 Group::Simulations => SCENE_PACK,
@@ -291,7 +343,6 @@ pub fn site(
             && !name.contains('/')
             && name.ends_with(".ogg")
         {
-            // The browser looks up a candidate by length, then compares all source bytes.
             sounds
                 .entry(e.size)
                 .and_modify(|v| *v = None)
@@ -317,19 +368,7 @@ pub fn site(
     let blobs = packs
         .into_par_iter()
         .enumerate()
-        .map(|(index, parts)| {
-            let mut buf = Vec::with_capacity(parts.iter().map(|p| p.bytes).sum());
-            for part in parts {
-                let mut input = File::open(&part.path)?;
-                if part.offset != 0 {
-                    input.seek(io::SeekFrom::Start(part.offset))?;
-                }
-                if input.take(part.bytes as u64).read_to_end(&mut buf)? != part.bytes {
-                    bail!("short read of {}", part.path.display());
-                }
-            }
-            put(&store, &buf, index)
-        })
+        .map(|(index, parts)| put(&store, &load(&parts)?, index))
         .collect::<Result<Vec<_>>>()?;
     let manifest = match sounds {
         Some(samples) if !samples.rows.is_empty() => {
@@ -354,7 +393,7 @@ pub fn site(
     let mut wanted: HashSet<_> = blobs.into_iter().map(|(_, _, name, _)| name).collect();
     let mut index = count;
     let mut asset = |path: &Path, name: &str, target: &str| -> Result<_> {
-        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let bytes = read(path)?;
         let (digest, size, stored, _) = put(&store, &bytes, index)?;
         index += 1;
         let target = out.join(target);
@@ -393,9 +432,6 @@ pub fn site(
             return Err(e.into());
         }
     }
-    if out.join("home.txt").is_file() {
-        fs::remove_file(out.join("home.txt"))?;
-    }
     Ok(Stats {
         dirs: dirs.len(),
         files: entries.len(),
@@ -417,7 +453,6 @@ pub(crate) fn entry(name: &str, size: u64, hash: String, file: String) -> Instal
     (url.to_owned(), size, hash, ty, file)
 }
 
-// Writes the service worker, which begins with its build and what it installs: the shell and a module per memory width.
 pub(crate) fn shell(
     web: &Path,
     out: &Path,
@@ -440,7 +475,7 @@ fn hash(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-// Hash the uncompressed bytes so a browser can verify them before publishing a complete install.
+// The browser verifies the uncompressed bytes.
 pub(crate) fn put(store: &Path, bytes: &[u8], index: usize) -> Result<Blob> {
     let hash = digest(bytes);
     let packed = format!("{hash}.gz");
@@ -472,7 +507,7 @@ pub(crate) fn put(store: &Path, bytes: &[u8], index: usize) -> Result<Blob> {
     Ok((hash, size, name, stored))
 }
 
-// Directories in pre-order and files, as paths relative to the root.
+// Directories in pre-order
 fn walk(root: &Path, rel: &str, dirs: &mut Vec<String>, files: &mut Vec<Entry>) -> Result<()> {
     let dir = root.join(rel);
     let mut list = fs::read_dir(&dir)
@@ -523,7 +558,6 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// Serves a directory on localhost over HTTP/1.1 without extra headers, as a static host would.
 pub fn serve(root: &Path, port: u16) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("listening on port {port}"))?;
@@ -621,7 +655,6 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap())?;
             fs::write(path, bytes)?;
         }
-        // A large directory listing should transfer compressed, even with tiny packs.
         for n in 0..400 {
             fs::write(data.join(format!("duplicate-{n}")), "info")?;
         }
@@ -741,7 +774,6 @@ for (let i = 0; i < args.length; i += 2) {
         );
         assert_eq!(packs[count + 1], blobs[count]);
 
-        // No stale PCM if a new decoder omits all outputs or rejects a stream.
         fs::write(&decoder, "")?;
         build(Some(&decoder))?;
         assert_eq!(read()?, original);

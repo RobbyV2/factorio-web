@@ -20,6 +20,3 @@ guard!(
     condition,
     span_ < last_ && (last_ >> 16) < pages_
 );
-
-// Wasm atomics also require natural alignment.
-guard!(aligned(base_), aligned, (base_ & 7) == 0);

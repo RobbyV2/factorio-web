@@ -1,6 +1,3 @@
-// The OPFS side of files.cpp, on each backend's proxy thread.
-//
-// Game file positions come from the build. Each immutable OPFS pack opens once.
 addToLibrary({
   $opfsErrno: (e) => {
     const errno = {
@@ -50,47 +47,41 @@ addToLibrary({
 
   $gamePacks: [],
   $soundCache: new Map(),
-  // A writer creates an empty file before it publishes the verified contents.
-  // Check the size without taking an exclusive lock that could block the writer.
+  // An empty pack is still being written, and a lock would block its writer.
   $openPack__deps: ['$opfsRetry'],
-  $openPack: async (pack) => {
-    let file;
-    try {
-      file = await pack.dir.getFileHandle(pack.hash);
-      if ((await file.getFile()).size != pack.size) return false;
-    } catch (e) {
-      if (e.name == 'NotFoundError') return false;
-      throw e;
-    }
-    pack.access = await opfsRetry(() => file.createSyncAccessHandle());
-    return true;
-  },
+  // Firefox commits each handle's open: all 359 at mount took 24 s.
+  $openPack: (pack) =>
+    pack.access ? true : (pack.opening ??= (async () => {
+      let file;
+      try {
+        file = await pack.dir.getFileHandle(pack.hash);
+        if ((await file.getFile()).size != pack.size) return false;
+      } catch (e) {
+        if (e.name == 'NotFoundError') return false;
+        throw e;
+      }
+      pack.access = await opfsRetry(() => file.createSyncAccessHandle());
+      return true;
+    })().finally(() => (pack.opening = null))),
 
   _data_list__sig: 'vppp',
-  _data_list__deps: ['$gamePacks', '$soundCache', '$openPack', '$opfsAnswer', '$stringToNewUTF8'],
+  _data_list__deps: ['$gamePacks', '$soundCache', '$holdPacks', '$opfsAnswer', '$stringToNewUTF8'],
   _data_list: (ctx, list, out) =>
     opfsAnswer(ctx, out, async () => {
-      const [text, [count, packs, , , sounds = []], root] = await Promise.all([
+      const [text, [count, packs, , start, sounds = []], root] = await Promise.all([
         fetch('data.txt').then((r) => r.text()),
         fetch('packs.json').then((r) => r.json()),
         navigator.storage.getDirectory(),
       ]);
       const scope = encodeURIComponent(new URL('.', location.href).pathname);
       const dir = await (await root.getDirectoryHandle('.data')).getDirectoryHandle(scope);
-      // Repeated identical packs use the same exclusive handle.
       const unique = new Map();
       for (const [hash, size] of packs.slice(0, count)) {
         if (!unique.has(hash)) unique.set(hash, { dir, hash, size });
         gamePacks.push(unique.get(hash));
       }
       for (const [length, ...entry] of sounds) soundCache.set(length, entry);
-      const results = await Promise.allSettled(Array.from(unique.values(), openPack));
-      const failed = results.find((r) => r.status == 'rejected');
-      if (failed) {
-        for (const { access } of unique.values()) access?.close();
-        gamePacks.length = 0;
-        throw failed.reason;
-      }
+      holdPacks(start).catch((e) => err(`Reading ahead failed: ${e.message}`));
       {{{ makeSetValue('list', 0, 'stringToNewUTF8(text)', '*') }}};
     }),
 
@@ -99,8 +90,7 @@ addToLibrary({
     const channel = new BroadcastChannel('packs:' + new URL('.', location.href).href);
     let timer;
     try {
-      // A finished installer may have closed its channel. Check disk immediately
-      // after asking, then again on reply. Retry once if the worker disappears.
+      // The installer may be gone: check the disk after asking and again on reply.
       for (const timeout of [30000, 120000]) {
         const reply = new Promise((resolve) => {
           channel.onmessage = ({ data }) => {
@@ -123,11 +113,11 @@ addToLibrary({
   },
 
   _data_open__sig: 'vpip',
-  _data_open__deps: ['$gamePacks', '$opfsAnswer', '$requestPack'],
+  _data_open__deps: ['$gamePacks', '$opfsAnswer', '$openPack', '$requestPack'],
   _data_open: (ctx, index, out) =>
     opfsAnswer(ctx, out, async () => {
       const pack = gamePacks[index];
-      if (!pack.access) {
+      if (!(await openPack(pack))) {
         pack.pending ??= requestPack(pack).finally(() => { pack.pending = null; });
         await pack.pending;
       }
@@ -146,20 +136,43 @@ addToLibrary({
     return done;
   },
 
+  $holdPacks__deps: ['$gamePacks', '$openPack', '$readPack', 'data_hold', 'data_reached', 'malloc', 'free'],
+  $holdPacks: async (count) => {
+    const ahead = 4, behind = 4, end = performance.now() + 30000;
+    const held = [];
+    const release = (n) => { while (held.length > n) _data_hold(held.shift(), {{{ to64('0') }}}); };
+    setTimeout(release, 30000, 0);
+    for (let i = 0; i < Math.min(count, 64); i++) {
+      while (i > _data_reached() + ahead && performance.now() < end) await new Promise((ok) => setTimeout(ok, 5));
+      const pack = gamePacks[i];
+      if (!(await openPack(pack)) || performance.now() >= end) break;
+      const bytes = _malloc(pack.size);
+      if (!bytes) break;
+      try {
+        readPack(i, 0, HEAPU8.subarray(bytes, bytes + pack.size));
+      } catch (e) {
+        _free(bytes);
+        throw e;
+      }
+      _data_hold(i, {{{ to64('bytes') }}});
+      held.push(i);
+      release(ahead + behind);
+    }
+  },
+
   _data_read__sig: 'pppii',
   _data_read__deps: ['$readPack', '$opfsSync'],
   _data_read: (buf, len, pack, offset) =>
     opfsSync(() => readPack(pack, offset, HEAPU8.subarray(buf, buf + len))),
 
-  // Length is only an index. Compare the complete input, including for mods.
-  // Never wait on a download for this optional cache.
-  _data_sample__sig: 'ipipi',
-  _data_sample__deps: ['$soundCache', '$gamePacks', '$readPack'],
-  _data_sample: (source, length, dest, size) => {
+  // Never waits for a download: this cache is optional.
+  _data_sample__sig: 'vppipip',
+  _data_sample__deps: ['$soundCache', '$gamePacks', '$openPack', '$opfsAnswer', '$readPack'],
+  _data_sample: (ctx, source, length, dest, size, out) => opfsAnswer(ctx, out, async () => {
     const entry = soundCache.get(length);
     if (!entry) return 0;
     const [pack, offset, bytes, pcm, start] = entry;
-    if (!gamePacks[pcm]?.access || !gamePacks[pack]?.access) return 0;
+    for (const p of [pack, pcm]) if (!gamePacks[p] || !(await openPack(gamePacks[p]))) return 0;
     try {
       if (!dest) {
         const input = new Uint8Array(length);
@@ -171,12 +184,62 @@ addToLibrary({
       if (size === bytes && readPack(pcm, start, HEAPU8.subarray(dest, dest + size)) === size) return size;
     } catch {}
     return 0;
+  }),
+
+  $home: {
+    next: 1, handles: new Map(), names: new Map(), access: new Map(), snapshots: new Map(),
+    caches: new Set(), ahead: new Map(), part: 1 << 20, most: 256,
   },
 
-  $home: { next: 1, handles: new Map(), names: new Map(), access: new Map(), snapshots: new Map() },
+  $homeAhead__deps: ['$home', '$homeForget'],
+  $homeAhead: async (ids) => {
+    const { port1, port2 } = new MessageChannel();
+    for (const id of ids) {
+      const handle = home.handles.get(id)?.handle;
+      const size = (await handle?.getFile())?.size ?? 0;
+      if (size < 16 << 20 || home.access.has(id) || home.snapshots.has(id)) continue;
+      const sync = await handle.createSyncAccessHandle({ mode: 'read-only' }).catch(() => null);
+      if (!sync) continue;
+      // The game may have opened it meanwhile.
+      if (home.access.has(id) || home.snapshots.has(id)) {
+        sync.close();
+        continue;
+      }
+      const file = { sync, parts: [], next: 0, at: 0 };
+      home.ahead.set(id, file);
+      setTimeout(() => { if (home.ahead.get(id) == file) homeForget(id); else file.parts = null; }, 30000);
+      while (file.parts && file.next * home.part < size) {
+        if (file.next > file.at + home.most) {
+          await new Promise((ok) => setTimeout(ok, 5));
+          continue;
+        }
+        const i = file.next++;
+        const part = new Uint8Array(Math.min(home.part, size - i * home.part));
+        sync.read(part, { at: i * home.part });
+        file.parts[i] = part;
+        // The game's own calls come first.
+        await new Promise((ok) => { port1.onmessage = ok; port2.postMessage(0); });
+      }
+    }
+    port1.close();
+  },
+  $homeForget__deps: ['$home'],
+  $homeForget: (id) => {
+    for (const files of [home.ahead, home.snapshots]) {
+      const file = files.get(id);
+      file?.sync?.close();
+      if (file?.parts) file.parts = null;
+      files.delete(id);
+    }
+  },
+  $homeUnlock__deps: ['$home', '$homeForget'],
+  $homeUnlock: async (id) => {
+    const file = home.snapshots.has(id) && (await home.handles.get(id).handle.getFile());
+    homeForget(id);
+    if (file) home.snapshots.set(id, { file });
+  },
 
-  // Retire a removed or replaced handle after the disk operation succeeds. Never
-  // reuse an id: an open descriptor keeps its own snapshot until the last close.
+  // An id is never reused: an open descriptor reads its snapshot until the last close.
   $homeEntry__deps: ['$home'],
   $homeEntry: (parent, name, handle, id) => {
     if (id !== undefined) home.names.delete(home.handles.get(id).key);
@@ -192,9 +255,7 @@ addToLibrary({
     return id;
   },
 
-  // Finishes the replacements a crash cut short, and removes files a closed tab left half written: fs.rs's, and the
-  // game's name.tmp.zip saves, which it would offer as the newest. A whole one has a ZIP end record of 22 bytes ahead of
-  // a comment of at most 65535.
+  // A whole ZIP ends in a 22-byte record and a comment of at most 65535 bytes.
   $homeRecover__deps: ['$opfsRetry'],
   $homeRecover: async (dir, path) => {
     for (const file of await Array.fromAsync(dir.values())) {
@@ -211,7 +272,6 @@ addToLibrary({
     }
   },
 
-  // An entry's handle gets its line number as id.
   _home_list__sig: 'vppp',
   _home_list__deps: ['$home', '$homeEntry', '$homeRecover', '$opfsAnswer', '$stringToNewUTF8'],
   _home_list: (ctx, list, out) =>
@@ -223,7 +283,6 @@ addToLibrary({
         await homeRecover(dir, path);
         for await (const handle of dir.values()) {
           const at = path + handle.name;
-          // files.cpp refuses to make names that would split a line.
           if (handle.name.includes('\n')) {
             err(`Left out ${JSON.stringify(at)} in web_user: its name has a newline`);
             continue;
@@ -242,6 +301,10 @@ addToLibrary({
       await walk(root, '', 0);
       const text = lines.join('');
       {{{ makeSetValue('list', 0, 'stringToNewUTF8(text)', '*') }}};
+      fetch('packs.json').then((r) => r.json()).then(([, , seeds]) => {
+        const find = (path) => path.split('/').reduce((parent, name) => home.names.get(`${parent}/${name}`), 0);
+        for (const [path] of seeds) home.caches.add(find(path));
+      }).catch((e) => err(`Finding the caches failed: ${e.message}`));
     }),
 
   _home_insert__sig: 'vpipip',
@@ -255,25 +318,26 @@ addToLibrary({
     }),
 
   _home_remove__sig: 'vpipp',
-  _home_remove__deps: ['$home', '$homeEntry', '$opfsAnswer', '$UTF8ToString'],
+  _home_remove__deps: ['$home', '$homeEntry', '$homeUnlock', '$opfsAnswer', '$UTF8ToString'],
   _home_remove: (ctx, parent, name, out) =>
     opfsAnswer(ctx, out, async () => {
       const path = UTF8ToString(name);
+      await homeUnlock(home.names.get(`${parent}/${path}`));
       await home.handles.get(parent).handle.removeEntry(path);
       homeEntry(parent, path);
     }),
 
-  // Moves a file. Firefox removes a replaced file before it renames the new one, so the new one, complete, first takes
-  // the free name `to`.factorio-web-replacing, from which homeRecover finishes after a crash. Once the file has moved,
-  // the call succeeds: a snapshot is taken again, because Chromium's no longer reads.
+  // Firefox removes a replaced file before the rename. Chromium's snapshot dies with the move.
   _home_move__sig: 'vpiipp',
-  _home_move__deps: ['$home', '$homeEntry', '$opfsAnswer', '$UTF8ToString'],
+  _home_move__deps: ['$home', '$homeEntry', '$homeUnlock', '$opfsAnswer', '$UTF8ToString'],
   _home_move: (ctx, id, parent, name, out) =>
     opfsAnswer(ctx, out, async () => {
       const { handle, key } = home.handles.get(id);
       const dir = home.handles.get(parent).handle;
       const to = UTF8ToString(name);
-      const replaces = home.names.has(`${parent}/${to}`);
+      const old = home.names.get(`${parent}/${to}`);
+      const replaces = old !== undefined;
+      for (const file of [id, old]) await homeUnlock(file);
       if (replaces) await handle.move(dir, `${to}.factorio-web-replacing`);
       try {
         await handle.move(dir, to);
@@ -292,22 +356,36 @@ addToLibrary({
     }),
 
   _home_open__sig: 'vpiip',
-  _home_open__deps: ['$home', '$opfsAnswer', '$opfsRetry'],
+  _home_open__deps: ['$home', '$homeAhead', '$homeUnlock', '$opfsAnswer', '$opfsRetry'],
   _home_open: (ctx, id, write, out) =>
     opfsAnswer(ctx, out, async () => {
       const { handle } = home.handles.get(id);
-      if (!write) return void home.snapshots.set(id, { file: await handle.getFile() });
+      if (home.caches.delete(id)) {
+        homeAhead([...home.caches]).catch((e) => err(`Reading ahead failed: ${e.message}`));
+        home.caches.clear();
+      }
+      if (!write && home.ahead.has(id)) {
+        home.snapshots.set(id, home.ahead.get(id));
+        return void home.ahead.delete(id);
+      }
+      if (!write) {
+        // In Chromium 60-140 MB/s through a blob, 1.4-2.8 GB/s through a handle
+        const file = await handle.getFile();
+        const sync = file.size >= 16 << 20 && (await handle.createSyncAccessHandle({ mode: 'read-only' }).catch(() => null));
+        return void home.snapshots.set(id, sync ? { sync } : { file });
+      }
+      await homeUnlock(id);
       home.access.set(id, await opfsRetry(() => handle.createSyncAccessHandle()));
       home.snapshots.delete(id);
     }),
 
-  // A file the game finished writing is on disk before its close returns, ahead of the rename that publishes it.
-  _home_close__deps: ['$home', '$opfsSync'],
+  // The rename that publishes the file comes after the close.
+  _home_close__deps: ['$home', '$homeForget', '$opfsSync'],
   _home_close: (id) =>
     opfsSync(() => {
       const access = home.access.get(id);
       home.access.delete(id);
-      home.snapshots.delete(id);
+      homeForget(id);
       try {
         access?.flush();
       } finally {
@@ -321,9 +399,19 @@ addToLibrary({
     opfsAnswer(ctx, out, async () => {
       const access = home.access.get(id);
       if (access) return access.read(HEAPU8.subarray(buf, buf + len), { at });
-      // ZIP directory seeks stay small. Sequential reads share a window, discarded on close or rename.
       const s = home.snapshots.get(id);
       let done = 0;
+      while (s.parts && done < len) {
+        const i = Math.floor((at + done) / home.part);
+        s.at = i;
+        s.next = Math.max(s.next, i + 1);
+        const part = s.parts[i]?.subarray(at + done - i * home.part, at + len - i * home.part);
+        if (!part?.length) break;
+        HEAPU8.set(part, buf + done);
+        done += part.length;
+        if (at + done == s.parts[i].length + i * home.part) delete s.parts[i];
+      }
+      if (s.sync) return done + (done < len ? s.sync.read(HEAPU8.subarray(buf + done, buf + len), { at: at + done }) : 0);
       while (done < len && at + done < s.file.size) {
         const pos = at + done;
         if (!s.bytes || pos < s.start || pos >= s.end) {

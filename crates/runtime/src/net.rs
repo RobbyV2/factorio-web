@@ -1,12 +1,7 @@
-// Sockets over one wisp v2 WebSocket to a relay, first the one the Emscripten environment variable WISP_URL names,
-// then the one the player sets in the game's relay settings (ui.rs), which try other relays on a WebSocket of their own.
-// Only a thread that returns to its event loop receives WebSocket messages, so a runtime thread that does nothing else
-// owns the WebSockets (on WebGPU the main thread draws for wink and holds sends for up to 270 ms): guest threads queue
-// packets for it and sleep on GEN, which every message from the relay bumps.
+// Only a thread that returns to its event loop gets WebSocket messages, so one does nothing else.
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::string::ToString;
 use alloc::vec::Vec;
-use core::ffi::{CStr, c_void};
+use core::ffi::c_void;
 use core::mem::take;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -15,8 +10,8 @@ use crate::fs::sys::{close, fcntl, open};
 use crate::fs::{F_GETFL, O_RDWR};
 use crate::sync::{futex, nanos, relative, span};
 use crate::{
-    EACCES, EAGAIN, EBADF, EINVAL, EOPNOTSUPP, ETIMEDOUT, Lock, addr, clock, code, cstr, fatal,
-    free, imports, malloc, or, put_str, rd, set_errno, slice, slice_mut, status, wr,
+    EACCES, EAGAIN, EBADF, EINVAL, EOPNOTSUPP, ETIMEDOUT, Lock, addr, clock, cstr, fatal, free,
+    imports, or, rd, slice, slice_mut, status, variable, wr,
 };
 
 const ENODEV: i32 = 19;
@@ -37,15 +32,6 @@ const ENOTCONN: i32 = 107;
 const ECONNREFUSED: i32 = 111;
 const EINPROGRESS: i32 = 115;
 
-const EAI_NONAME: i32 = -2;
-const EAI_FAMILY: i32 = -6;
-const EAI_SOCKTYPE: i32 = -7;
-const EAI_SERVICE: i32 = -8;
-const EAI_ADDRFAMILY: i32 = -9;
-const EAI_MEMORY: i32 = -10;
-const EAI_OVERFLOW: i32 = -12;
-const HOST_NOT_FOUND: i32 = 1;
-
 const AF_UNIX: i32 = 1;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
@@ -60,12 +46,6 @@ const SO_TYPE: i32 = 3;
 const SO_ERROR: i32 = 4;
 const SO_RCVTIMEO: i32 = 20;
 const SO_SNDTIMEO: i32 = 21;
-const AI_PASSIVE: i32 = 1;
-const AI_CANONNAME: i32 = 2;
-const AI_NUMERICHOST: i32 = 4;
-const AI_NUMERICSERV: i32 = 0x400;
-const NI_NUMERICHOST: i32 = 1;
-const NI_NAMEREQD: i32 = 8;
 
 const POLLIN: i16 = 1;
 const POLLPRI: i16 = 2;
@@ -76,27 +56,21 @@ const POLLNVAL: i16 = 0x20;
 const POLLRDNORM: i16 = 0x40;
 const POLLWRNORM: i16 = 0x100;
 
-// Emscripten's value, the same as Linux's
-const O_NONBLOCK: i32 = 0o4000;
+pub(crate) const O_NONBLOCK: i32 = 0o4000;
 
-const CONNECT: u8 = 1;
-const DATA: u8 = 2;
-const CONTINUE: u8 = 3;
-const CLOSE: u8 = 4;
-const INFO: u8 = 5;
-const UDP_EXTENSION: u8 = 1;
-const PASSWORD_EXTENSION: u8 = 2;
-const MOTD_EXTENSION: u8 = 4;
-// Optional relay services. A DNS request has one response; a leased socket carries addresses with its datagrams.
-const SERVICES: u8 = 0xf2;
-const SRV: u8 = 0xf2;
-const LEASE: u8 = 0xf3;
-const VOLUNTARY: u8 = 2;
-// relays cap WebSocket messages (epoxy-server: 64 KiB by default)
+// epoxy-server takes WebSocket messages up to 64 KiB.
 const CHUNK: usize = 32 << 10;
 const UDP_MAX: usize = 65507;
 const RCV: usize = 0;
 const SND: usize = 1;
+
+mod names;
+mod session;
+
+pub use session::{Relay, Status};
+
+use names::put_text;
+use session::*;
 
 mod host {
     use super::PollFd;
@@ -112,23 +86,6 @@ mod host {
         pub fn inet_aton(src: *const c_char, dst: *mut c_void) -> i32;
         pub fn inet_ntop(af: i32, src: *const c_void, dst: *mut c_char, size: u32)
         -> *const c_char;
-        pub fn getenv(name: *const c_char) -> *const c_char;
-        pub fn __h_errno_location() -> *mut i32;
-        pub fn ns_initparse(msg: *const u8, len: i32, handle: *mut super::DnsMessage<usize>)
-        -> i32;
-        pub fn ns_parserr(
-            handle: *mut super::DnsMessage<usize>,
-            section: i32,
-            index: i32,
-            record: *mut u8,
-        ) -> i32;
-        pub fn dn_expand(
-            base: *const u8,
-            end: *const u8,
-            src: *const u8,
-            dst: *mut u8,
-            size: i32,
-        ) -> i32;
         pub fn emscripten_exit_with_live_runtime() -> !;
         pub fn em_proxying_queue_create() -> usize;
         pub fn emscripten_proxy_async(
@@ -143,7 +100,7 @@ mod host {
 #[unsafe(export_name = "imp_in6addr_any")]
 pub static IN6ADDR_ANY: [u8; 16] = [0; 16];
 
-// IPv4 addresses are kept IPv4-mapped, so one type serves both families.
+// IPv4 is kept IPv4-mapped.
 #[derive(Clone, Copy, PartialEq)]
 struct Addr {
     ip: [u8; 16],
@@ -157,8 +114,7 @@ const NOWHERE: Addr = Addr {
 
 const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
-// Hostnames resolve to addresses in 240.0.0.0/4, reserved and never routed, that map back to the name: the relay
-// resolves names itself.
+// 240.0.0.0/4 is never routed: these addresses stand for names.
 const PLACEHOLDER: u32 = 0xf000_0001;
 
 fn v4(a: [u8; 4]) -> [u8; 16] {
@@ -226,8 +182,7 @@ fn put_sockaddr(sa: u64, lenp: u64, a: Addr, v6: bool) {
     wr(lenp, n as u32);
 }
 
-// An address as glibc's inet_ntop writes it: as musl's does, but for an IPv4-compatible address, which glibc writes
-// as ::a.b.c.d.
+// glibc writes an IPv4-compatible address as ::a.b.c.d, musl does not.
 fn ntop(ip: [u8; 16], v6: bool) -> Vec<u8> {
     let text = |af: u16, src: &[u8]| {
         let mut out = [0u8; 46];
@@ -244,8 +199,7 @@ fn ntop(ip: [u8; 16], v6: bool) -> Vec<u8> {
     }
 }
 
-// A numeric host as glibc's resolver reads one: inet_aton's forms for IPv4 ("127.1", "0x7f000001"), inet_pton's
-// for IPv6
+// "127.1" and "0x7f000001" are IPv4 too.
 fn number(s: u64) -> Option<[u8; 16]> {
     let (mut a, mut b) = ([0u8; 4], [0u8; 16]);
     let src = s as usize as *const _;
@@ -270,13 +224,11 @@ struct Sock {
     peer: Option<Addr>,
     stream: Option<u32>,
     pair: Option<i32>,
-    // datagrams, or stream data in arrival order with `head` bytes of the first already read
+    // `head`: bytes read of the first
     rx: VecDeque<(Addr, Vec<u8>)>,
     head: usize,
-    // reported once, by the next call or SO_ERROR
     err: i32,
     eof: bool,
-    // DATA packets the relay can still accept on this TCP stream
     credit: u32,
     rd_shut: bool,
     wr_shut: bool,
@@ -306,8 +258,7 @@ impl Sock {
     }
 
     fn events(&self) -> i16 {
-        // as on Linux, a TCP socket is writable unless it is connecting or out of buffer, and hung up unless
-        // connected; any socket is hung up once shut down both ways
+        // As on Linux, a connecting socket is not writable and an unconnected one is hung up.
         let tcp = self.kind == Kind::Tcp;
         let readable = !self.rx.is_empty() || self.eof || self.rd_shut;
         let writable = !tcp || self.stream.is_none() || self.credit > 0;
@@ -323,8 +274,7 @@ impl Sock {
         .fold(0, |e, (_, bit)| e | bit)
     }
 
-    // Like Linux, a stream failure reaches a datagram socket only when it is connected to that peer: a destination
-    // the relay refuses or cannot reach stays silent to an unconnected socket, as do the game's NAT-punch servers.
+    // As on Linux, an unconnected datagram socket hears of no failure.
     fn closed(&mut self, e: i32, to: Addr) {
         match self.kind {
             Kind::Tcp => {
@@ -337,15 +287,14 @@ impl Sock {
         }
     }
 
-    // One attempt: (bytes copied, datagram size, source), or None while nothing has arrived.
     fn recv(&mut self, dst: &mut [u8], peek: bool) -> Option<Result<(usize, usize, Addr), i32>> {
-        // as on Linux, a stream's error comes after the data that arrived before it
+        // as on Linux, after the data that arrived before it
         if self.err != 0 && (self.kind == Kind::Udp || self.rx.is_empty()) {
             return Some(Err(take(&mut self.err)));
         }
         let peer = self.peer.unwrap_or(NOWHERE);
         match self.kind {
-            // as on Linux, shutting down reading ends any wait with 0, connected or not
+            // as on Linux, connected or not
             _ if self.rx.is_empty() && self.rd_shut => Some(Ok((0, 0, peer))),
             Kind::Tcp if self.peer.is_none() => Some(Err(ENOTCONN)),
             Kind::Udp => {
@@ -381,218 +330,11 @@ impl Sock {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Link {
-    Down,
-    Opening,
-    // the relay's buffer size per TCP stream, 0 until its first CONTINUE, which ends the handshake
-    Ready(u32),
-}
-
-// Where a session with a relay stands, as the relay settings and the menus show it.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Status {
-    Connecting,
-    // with the handshake's last round trip in ms
-    Connected(u32),
-    NeedsPassword,
-    WrongPassword,
-    // not a WebSocket address
-    Invalid,
-    // refused by the browser: ws:// from an HTTPS page
-    Blocked,
-    Unreachable,
-}
-
-// A relay as its URL gives it: the URL without user info, and the name and password that user info holds.
-#[derive(Clone, PartialEq)]
-pub struct Relay {
-    pub address: Vec<u8>,
-    pub name: Vec<u8>,
-    pub password: Vec<u8>,
-}
-
-impl Relay {
-    pub fn parse(url: &[u8]) -> Relay {
-        let start = authority(url);
-        let host = &url[start..];
-        let end = host
-            .iter()
-            .position(|c| b"/?#".contains(c))
-            .unwrap_or(host.len());
-        let (info, address) = match host[..end].iter().rposition(|&c| c == b'@') {
-            Some(at) => (&host[..at], [&url[..start], &host[at + 1..]].concat()),
-            None => (&[][..], url.to_vec()),
-        };
-        let (name, password) = match info.iter().position(|&c| c == b':') {
-            Some(colon) => (&info[..colon], &info[colon + 1..]),
-            None => (info, &[][..]),
-        };
-        let [name, password] = [name, password].map(unescape);
-        Relay {
-            address,
-            name,
-            password,
-        }
-    }
-}
-
-// Where a URL's authority starts, after its scheme.
-fn authority(url: &[u8]) -> usize {
-    url.windows(3)
-        .position(|w| w == b"://")
-        .map_or(0, |i| i + 3)
-}
-
-// Percent-encoded bytes decoded, as in a URL's user info
-fn unescape(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while let Some(&c) = s.get(i) {
-        let digit = |k| s.get(i + k).and_then(|&d| char::from(d).to_digit(16));
-        match (c, digit(1), digit(2)) {
-            (b'%', Some(high), Some(low)) => {
-                out.push((high << 4 | low) as u8);
-                i += 3;
-            }
-            _ => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-// The WebSockets: the game's sockets use MAIN, and the relay settings try a relay on CHECK.
 const MAIN: usize = 0;
 const CHECK: usize = 1;
-// An unreachable relay is tried again after this many ns while the menus show its status.
 const RETRY: i64 = 5_000_000_000;
-
-struct Session {
-    relay: Relay,
-    link: Link,
-    sent_login: bool,
-    srv: bool,
-    lease: Option<(u16, u8)>,
-    // when the exchange the relay's first CONTINUE answers began: the client's INFO, or the opening for a v1 relay
-    hello: i64,
-    status: Status,
-    // what the relay says it reaches: its message of the day
-    scope: Vec<u8>,
-}
-
-impl Session {
-    const fn new() -> Session {
-        Session {
-            relay: Relay {
-                address: Vec::new(),
-                name: Vec::new(),
-                password: Vec::new(),
-            },
-            link: Link::Down,
-            sent_login: false,
-            srv: false,
-            lease: None,
-            hello: 0,
-            status: Status::Connecting,
-            scope: Vec::new(),
-        }
-    }
-
-    // The relay's address for the page, NUL-terminated, as the session starts opening.
-    fn open(&mut self) -> Vec<u8> {
-        (self.link, self.status, self.hello) = (Link::Opening, Status::Connecting, now());
-        self.sent_login = false;
-        self.srv = false;
-        self.lease = None;
-        self.scope.clear();
-        [&self.relay.address[..], b"\0"].concat()
-    }
-
-    // Stream 0's packets, the handshake and the end of the session: the client's INFO in reply to the relay's. A relay
-    // that asks for a password gets the one the player supplied.
-    fn control(&mut self, ty: u8, body: &[u8]) -> Option<Vec<u8>> {
-        match ty {
-            INFO => {
-                let exts = body.get(2..)?;
-                let mut reply = Vec::from([2, 0, UDP_EXTENSION, 0, 0, 0, 0]);
-                if let Some([1, caps, ports @ ..]) = extension(exts, SERVICES) {
-                    self.srv = caps & 1 != 0;
-                    if let [a, b, c, d] = ports
-                        && caps & 2 != 0
-                        && (a, b) == (c, d)
-                    {
-                        self.lease = Some((u16::from_le_bytes([*a, *b]), *caps));
-                    }
-                    reply.extend([SERVICES, 2, 0, 0, 0, 1, caps & 3]);
-                }
-                let Relay { name, password, .. } = &self.relay;
-                match extension(exts, PASSWORD_EXTENSION) {
-                    Some(_) if (1..256).contains(&name.len()) => {
-                        self.sent_login = true;
-                        let ext = [&[name.len() as u8][..], name, password].concat();
-                        reply.push(PASSWORD_EXTENSION);
-                        reply.extend((ext.len() as u32).to_le_bytes());
-                        reply.extend(ext);
-                    }
-                    Some([1, ..]) => self.status = Status::NeedsPassword,
-                    _ => {}
-                }
-                self.scope = extension(exts, MOTD_EXTENSION).unwrap_or_default().to_vec();
-                (self.link, self.hello) = (Link::Ready(0), now());
-                Some(packet(INFO, 0, &reply))
-            }
-            CONTINUE => {
-                self.link = Link::Ready(u32::from_le_bytes(body.try_into().ok()?));
-                if self.status == Status::Connecting {
-                    let ms = (now() - self.hello + 999_999) / 1_000_000;
-                    self.status = Status::Connected(ms as u32);
-                }
-                None
-            }
-            // epoxy-server refuses a wrong password with 0xc0, a missing one with 0x04 (a required extension left
-            // out); a close after a CONTINUE ends a session that was up
-            CLOSE => {
-                self.status = match (body.first(), self.status) {
-                    (Some(0xc0), _) => Status::WrongPassword,
-                    (Some(0x04 | 0xc2), _) => Status::NeedsPassword,
-                    (_, Status::NeedsPassword) => Status::NeedsPassword,
-                    _ => Status::Unreachable,
-                };
-                None
-            }
-            _ => None,
-        }
-    }
-
-    // The WebSocket closed or failed to open: a session the relay did not refuse could not reach it or lost it.
-    fn closed(&mut self) {
-        self.link = Link::Down;
-        if matches!(self.status, Status::Connecting | Status::Connected(_)) {
-            self.status = Status::Unreachable;
-        }
-    }
-
-    // The game binds IPv4 and IPv6 separately. A relay bound to one address can only expose that family.
-    fn lease_family(&self, s: &Sock, port: u16) -> Option<&'static [u8]> {
-        let (advertised, caps) = self.lease?;
-        if port != advertised || !self.sent_login || !matches!(self.status, Status::Connected(_)) {
-            return None;
-        }
-        if !s.v6 {
-            return (caps & 8 == 0).then_some(b"4");
-        }
-        // Linux IPPROTO_IPV6 / IPV6_V6ONLY
-        if s.opts.iter().any(|(level, name, value)| {
-            (*level, *name) == (41, 26) && value.first().is_some_and(|&v| v != 0)
-        }) {
-            return (caps & 4 == 0).then_some(b"6");
-        }
-        Some(b"46")
-    }
-}
+// Without a leased port nobody could join, and no error would say so.
+const PATIENCE: i64 = 15_000_000_000;
 
 enum Stream {
     Peer(i32, Addr),
@@ -600,28 +342,24 @@ enum Stream {
     Srv(Vec<u8>),
 }
 
-struct Net {
+pub(crate) struct Net {
     socks: BTreeMap<i32, Sock>,
     streams: BTreeMap<u32, Stream>,
     names: Vec<Vec<u8>>,
     out: Vec<Vec<u8>>,
     sessions: [Session; 2],
-    // whether the game's relay is set: WISP_URL's until the player sets one
     configured: bool,
     save_login: bool,
     pumping: bool,
-    // open the game's session even with nothing to send; end the current one, which goes to a replaced relay; start
-    // the check of another relay
     want: bool,
     replace: bool,
     check: bool,
-    // when the game's session last started opening
-    opened: i64,
+    opened_at: i64,
     last_stream: u32,
     last_port: u16,
 }
 
-static NET: Lock<Net> = Lock::new(Net {
+pub(crate) static NET: Lock<Net> = Lock::new(Net {
     socks: BTreeMap::new(),
     streams: BTreeMap::new(),
     names: Vec::new(),
@@ -633,44 +371,24 @@ static NET: Lock<Net> = Lock::new(Net {
     want: false,
     replace: false,
     check: false,
-    opened: i64::MIN,
+    opened_at: i64::MIN,
     last_stream: 0,
     last_port: 0,
 });
 static GEN: AtomicU32 = AtomicU32::new(0);
-// The network thread and a queue of its own (Emscripten runs its system queue inside waits, where NET may be held),
-// started by the first send; creating a thread waits for the main thread, so not while NET is held.
+// A queue of its own, and never started while NET is held: either would deadlock.
 static THREAD: Lock<Option<(usize, usize)>> = Lock::new(None);
 
 fn sock(socks: &mut BTreeMap<i32, Sock>, fd: i32) -> Result<&mut Sock, i32> {
     socks.get_mut(&fd).ok_or(ENOTSOCK)
 }
 
-fn packet(ty: u8, id: u32, body: &[u8]) -> Vec<u8> {
-    [&[ty][..], &id.to_le_bytes(), body].concat()
-}
-
-// The payload of extension `id` among a relay's INFO extensions (id, payload length, payload).
-fn extension(mut exts: &[u8], id: u8) -> Option<&[u8]> {
-    while let [ext, a, b, c, d, rest @ ..] = exts {
-        let (payload, next) =
-            rest.split_at_checked(u32::from_le_bytes([*a, *b, *c, *d]) as usize)?;
-        if *ext == id {
-            return Some(payload);
-        }
-        exts = next;
-    }
-    None
-}
-
 impl Net {
-    // The game's session.
     fn main(&mut self) -> &mut Session {
         if !self.configured {
             self.configured = true;
-            let url = unsafe { host::getenv(c"WISP_URL".as_ptr()) };
-            if !url.is_null() {
-                self.sessions[MAIN].relay = Relay::parse(cstr(addr(url)));
+            if let Some(url) = variable(c"WISP_URL") {
+                self.sessions[MAIN].relay = Relay::parse(url);
             }
         }
         &mut self.sessions[MAIN]
@@ -741,9 +459,8 @@ impl Net {
         )
     }
 
-    // One attempt: the bytes queued, or None while a TCP stream has no relay buffer left.
     fn send(&mut self, fd: i32, data: &[u8], to: Option<Addr>) -> Option<Result<usize, i32>> {
-        // as on Linux, a socketpair end reports its shutdown before a pending error, TCP the error first
+        // As on Linux, a socketpair reports its shutdown before an error, TCP after it.
         let s = match sock(&mut self.socks, fd) {
             Ok(s) if s.wr_shut && s.kind == Kind::Pair => return Some(Err(EPIPE)),
             Ok(s) if s.err != 0 => return Some(Err(take(&mut s.err))),
@@ -777,7 +494,7 @@ impl Net {
         }
     }
 
-    // Ordinary UDP opens one stream per peer. A hosted game replies from the same public socket to every peer.
+    // A hosted game answers every peer from its public socket.
     fn datagram(&mut self, fd: i32, data: &[u8], to: Option<Addr>) -> Result<usize, i32> {
         let s = sock(&mut self.socks, fd)?;
         let to = to.or(s.peer).ok_or(EDESTADDRREQ)?;
@@ -822,7 +539,6 @@ impl Net {
         self.out.push(packet(CLOSE, id, &[VOLUNTARY]));
     }
 
-    // Ends the streams of fd except the one to `keep`.
     fn end_streams(&mut self, fd: i32, keep: Option<Addr>) {
         let ids: Vec<u32> = self
             .streams
@@ -854,7 +570,6 @@ impl Net {
         true
     }
 
-    // The game's session ended: its streams fail.
     fn down(&mut self) {
         let e = match self.sessions[MAIN].link {
             Link::Ready(_) => ECONNRESET,
@@ -933,7 +648,6 @@ impl Net {
         Some(())
     }
 
-    // One message on a session: the reply to send first, if any.
     fn input(&mut self, session: usize, m: &[u8]) -> Option<Vec<u8>> {
         let [ty, a, b, c, d, body @ ..] = m else {
             return None;
@@ -977,7 +691,7 @@ impl Net {
             }
             CLOSE => {
                 let reason = *body.first()?;
-                // A query's DATA and CLOSE can both arrive before the calling thread wakes.
+                // DATA and CLOSE can both arrive before the caller wakes.
                 if matches!(self.streams.get(&id), Some(Stream::Srv(reply)) if !reply.is_empty()) {
                     return None;
                 }
@@ -1013,7 +727,6 @@ fn after(ns: i64) -> Option<i64> {
     Some(now().saturating_add(ns))
 }
 
-// Runs f on the shared state, then has the network thread act on what f asked for.
 fn net<R>(f: impl FnOnce(&mut Net) -> R) -> R {
     let (r, wake) = NET.with(|n| {
         let r = f(n);
@@ -1043,9 +756,7 @@ fn spawn() -> (usize, usize) {
     }
 }
 
-// On the network thread: ends the game's session with a replaced relay, which only this thread can do before that
-// relay's next message arrives, opens it when packets wait (or a status check does) and none is open, or sends them
-// once it is ready; starts a check of another relay.
+// Only this thread can end a session before its next message arrives.
 extern "C" fn pump(_: *mut c_void) {
     let (replace, open, send) = NET.with(|n| {
         n.pumping = false;
@@ -1056,7 +767,7 @@ extern "C" fn pump(_: *mut c_void) {
         let down = n.main().link == Link::Down;
         let main = match down && (n.want || !n.out.is_empty()) {
             true => {
-                (n.want, n.opened) = (false, now());
+                (n.want, n.opened_at) = (false, now());
                 Some(n.sessions[MAIN].open())
             }
             false => None,
@@ -1094,13 +805,11 @@ extern "C" fn pump(_: *mut c_void) {
     }
 }
 
-// From a session's WebSocket: one message, which this frees, or null when the WebSocket closed. A check ends once the
-// relay answers it.
 #[unsafe(no_mangle)]
 pub extern "C" fn net_input(session: usize, p: *mut u8, n: usize) {
     let mut login = None;
     let (send, close) = NET.with(|net| {
-        // The old socket can still ask for a password until pump closes it.
+        // A replaced relay can still ask for a password.
         if (session == MAIN && net.replace) || (session == CHECK && net.check) {
             return (Vec::new(), false);
         }
@@ -1149,8 +858,7 @@ pub extern "C" fn net_input(session: usize, p: *mut u8, n: usize) {
     }
 }
 
-// Retries f until it yields, sleeping on GEN in between; None once the deadline passes. `tick` bounds each sleep
-// for what GEN does not signal.
+// `tick` bounds each sleep, for what GEN does not signal.
 fn block<T>(
     deadline: Option<i64>,
     tick: Option<i64>,
@@ -1173,7 +881,6 @@ fn block<T>(
     }
 }
 
-// A nonblocking socket or MSG_DONTWAIT tries once; otherwise SO_RCVTIMEO or SO_SNDTIMEO bound the wait.
 fn deadline(fd: i32, flags: i32, dir: usize) -> Result<Option<i64>, i32> {
     let timeo = NET.with(|n| sock(&mut n.socks, fd).map(|s| s.timeo[dir]))?;
     let nonblock = unsafe { fcntl(fd, F_GETFL) }.max(0) & O_NONBLOCK != 0;
@@ -1183,8 +890,7 @@ fn deadline(fd: i32, flags: i32, dir: usize) -> Result<Option<i64>, i32> {
     })
 }
 
-// A socket is an Emscripten fd on /dev/null: its number never collides with a file's, and its O_NONBLOCK is the
-// one fcntl sets.
+// A socket is an fd on /dev/null, so no file gets its number.
 fn reserve(ty: i32) -> Result<i32, i32> {
     match unsafe { open(c"/dev/null".as_ptr(), O_RDWR | ty & SOCK_NONBLOCK) } {
         fd @ 0.. => Ok(fd),
@@ -1238,7 +944,7 @@ fn socketpair(domain: i32, ty: i32, sv: u64) -> Result<(), i32> {
     Ok(())
 }
 
-// Unlike outbound UDP, optional services must wait for the authenticated handshake before sending CONNECT.
+// Unlike UDP, services need the handshake before CONNECT.
 fn services() {
     let wait = net(|n| {
         let s = n.main();
@@ -1253,7 +959,7 @@ fn services() {
         true
     });
     if wait {
-        block(after(RETRY), None, || {
+        block(after(PATIENCE), None, || {
             NET.with(|n| {
                 (!n.want && !n.replace && n.sessions[MAIN].status != Status::Connecting)
                     .then_some(())
@@ -1296,7 +1002,7 @@ fn bind(fd: i32, sa: u64, len: u32) -> Result<(), i32> {
     let Some(id) = lease else {
         return Ok(());
     };
-    let ready = block(after(RETRY), None, || {
+    let ready = block(after(PATIENCE), None, || {
         NET.with(|n| match sock(&mut n.socks, fd) {
             Ok(s) if s.err != 0 => Some(Err(take(&mut s.err))),
             Ok(s) if s.stream != Some(id) => Some(Err(ECONNRESET)),
@@ -1317,8 +1023,7 @@ fn bind(fd: i32, sa: u64, len: u32) -> Result<(), i32> {
     })
 }
 
-// wisp acknowledges no connection: a TCP connect completes once the relay session grants the stream its buffer,
-// and a refused destination shows up at the first send or receive, when the relay has closed the stream.
+// wisp acknowledges no connect: a refusal shows at the first send or receive.
 fn connect(fd: i32, sa: u64, len: u32) -> Result<(), i32> {
     let to = match len >= 2 && rd::<u16>(sa) == 0 {
         true => None,
@@ -1419,7 +1124,7 @@ fn shutdown(fd: i32, how: i32) -> Result<(), i32> {
         if !(0..3).contains(&how) {
             return Err(EINVAL);
         }
-        // Linux shuts an unconnected socket down too, which wakes its waits, and still reports ENOTCONN
+        // Linux shuts an unconnected socket down and still reports ENOTCONN.
         let r = match (s.kind, s.peer) {
             (Kind::Tcp | Kind::Udp, None) => Err(ENOTCONN),
             _ => Ok(()),
@@ -1432,7 +1137,6 @@ fn shutdown(fd: i32, how: i32) -> Result<(), i32> {
                 s.eof = true;
                 n.end_stream(id);
             }
-            // as on Linux, the peer stops reading what this end no longer writes, and writing what it no longer reads
             (_, Some(p), _) => {
                 if let Some(p) = n.socks.get_mut(&p) {
                     p.rd_shut |= how != 0;
@@ -1470,7 +1174,6 @@ fn setsockopt(fd: i32, level: i32, name: i32, val: u64, len: u32) -> Result<(), 
     })
 }
 
-// Options read back as set; one never set reads as int 0.
 fn getsockopt(fd: i32, level: i32, name: i32, val: u64, lenp: u64) -> Result<(), i32> {
     let v = NET.with(|n| {
         let s = sock(&mut n.socks, fd)?;
@@ -1519,8 +1222,7 @@ struct PollFd {
     revents: i16,
 }
 
-// Sockets from the table, other fds from Emscripten's poll, which cannot also wait on GEN: while other fds are in
-// the set, each wait wakes after 10 ms to look at them again. `always` adds to every fd's requested events.
+// Emscripten's poll cannot wait on GEN, so other fds are looked at every 10 ms.
 fn wait_fds(fds: &mut [PollFd], deadline: Option<i64>, always: i16) -> usize {
     let files: Vec<usize> = NET.with(|n| {
         (0..fds.len())
@@ -1553,10 +1255,9 @@ fn wait_fds(fds: &mut [PollFd], deadline: Option<i64>, always: i16) -> usize {
     .unwrap_or(0)
 }
 
-// select readiness as Linux has it: read on input, hangup or error, write on output or error, except on priority.
 fn select(n: i32, sets: [u64; 3], tv: u64) -> Result<i64, i32> {
     const READY: [i16; 3] = [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI];
-    // Linux reads no further than its fd table, glibc's fd_set holds 1024
+    // Linux stops at its fd table, glibc's fd_set at 1024.
     let n = usize::try_from(n).map_err(|_| EINVAL)?.min(1024);
     let bit = |set: u64, fd: usize| (set + fd as u64 / 8, 1u8 << (fd % 8));
     let has = |k: usize, fd: usize| {
@@ -1573,7 +1274,7 @@ fn select(n: i32, sets: [u64; 3], tv: u64) -> Result<i64, i32> {
             })
         })
         .collect();
-    // glibc folds whole seconds of tv_usec into tv_sec, which it reads as 32 bits
+    // glibc folds whole seconds of tv_usec into a 32-bit tv_sec.
     let d = match tv {
         0 => None,
         t => match rd::<[i64; 2]>(t) {
@@ -1607,227 +1308,11 @@ fn select(n: i32, sets: [u64; 3], tv: u64) -> Result<i64, i32> {
     Ok(hits.len() as i64)
 }
 
-// A numeric address as is, localhost as loopback, any other name as its placeholder.
-fn resolve(name: u64, numeric: bool, v6: bool) -> Result<[u8; 16], i32> {
-    let text = cstr(name);
-    match number(name) {
-        Some(a) => Ok(a),
-        None if numeric || text.is_empty() => Err(EAI_NONAME),
-        None if text.eq_ignore_ascii_case(b"localhost") => Ok(loopback(v6)),
-        None => Ok(NET.with(|n| n.placeholder(text))),
-    }
-}
-
-fn getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> Result<(), i32> {
-    let [flags, family, socktype, protocol] = match hints {
-        0 => [0; 4],
-        h => rd::<[i32; 4]>(h),
-    };
-    let port = match (service, flags & AI_NUMERICSERV) {
-        (0, _) => 0,
-        // glibc keeps the low 16 bits of a larger number
-        (s, numeric) => {
-            let s = cstr(s);
-            match (
-                (1..=9).contains(&s.len()) && s.iter().all(u8::is_ascii_digit),
-                numeric,
-            ) {
-                (true, _) => s.iter().fold(0u32, |n, d| n * 10 + u32::from(d - b'0')) as u16,
-                (false, 0) => return Err(EAI_SERVICE),
-                (false, _) => return Err(EAI_NONAME),
-            }
-        }
-    };
-    let want6 = family == i32::from(AF_INET6);
-    let ip = match (node, flags & AI_PASSIVE) {
-        (0, _) if service == 0 => return Err(EAI_NONAME),
-        (0, 0) => loopback(want6),
-        (0, _) => any(want6),
-        (n, _) => resolve(n, flags & AI_NUMERICHOST != 0, want6)?,
-    };
-    let v6 = match (u16::try_from(family), as_v4(ip)) {
-        (Ok(0), mapped) => mapped.is_none(),
-        (Ok(AF_INET), Some(_)) => false,
-        (Ok(AF_INET), None) => return Err(EAI_ADDRFAMILY),
-        (Ok(AF_INET6), _) => true,
-        _ => return Err(EAI_FAMILY),
-    };
-    let kinds: Vec<(i32, i32)> = [(SOCK_STREAM, 6), (SOCK_DGRAM, 17), (3, 0)]
-        .into_iter()
-        .filter(|&(t, p)| (socktype == 0 || socktype == t) && (protocol == 0 || protocol == p))
-        .collect();
-    if kinds.is_empty() {
-        return Err(EAI_SOCKTYPE);
-    }
-    let canon = (flags & AI_CANONNAME != 0 && node != 0).then(|| cstr(node));
-    let (sa, salen) = sockaddr_bytes(Addr { ip, port }, v6);
-    let mut next = 0;
-    for (i, &(t, p)) in kinds.iter().enumerate().rev() {
-        let name = canon.filter(|_| i == 0);
-        let a = malloc(48 + 28 + name.map_or(0, |c| c.len() + 1));
-        if a == 0 {
-            free_addrinfo(next);
-            return Err(EAI_MEMORY);
-        }
-        wr(
-            a,
-            [
-                flags,
-                i32::from(if v6 { AF_INET6 } else { AF_INET }),
-                t,
-                p,
-                salen as i32,
-                0,
-            ],
-        );
-        wr(a + 24, [a + 48, name.map_or(0, |_| a + 76), next]);
-        wr(a + 48, sa);
-        if let Some(c) = name {
-            put_str(a + 76, c);
-        }
-        next = a;
-    }
-    wr(res, next);
-    Ok(())
-}
-
-fn free_addrinfo(mut p: u64) {
-    while p != 0 {
-        let next = rd(p + 40);
-        free(p);
-        p = next;
-    }
-}
-
-fn put_text(dst: u64, cap: u32, s: &[u8]) -> Result<(), i32> {
-    match (dst, s.len() < cap as usize) {
-        (0, _) => {}
-        (_, true) => put_str(dst, s),
-        (_, false) => return Err(EAI_OVERFLOW),
-    }
-    Ok(())
-}
-
-fn getnameinfo(
-    sa: u64,
-    salen: u32,
-    host: u64,
-    hostlen: u32,
-    serv: u64,
-    servlen: u32,
-    flags: i32,
-) -> Result<(), i32> {
-    let a = sockaddr(sa, salen).map_err(|_| EAI_FAMILY)?;
-    let v6 = rd::<u16>(sa) == AF_INET6;
-    let name = match flags & NI_NUMERICHOST {
-        0 => NET.with(|n| n.name(a.ip).map(<[u8]>::to_vec)),
-        _ => None,
-    };
-    let text = match (
-        name,
-        flags & NI_NAMEREQD != 0 && flags & NI_NUMERICHOST == 0,
-    ) {
-        (Some(n), _) => n,
-        (None, true) => return Err(EAI_NONAME),
-        (None, false) => ntop(a.ip, v6),
-    };
-    put_text(host, hostlen, &text)?;
-    put_text(serv, servlen, a.port.to_string().as_bytes())
-}
-
-static HOSTENT: Lock<[u64; 40]> = Lock::new([0; 40]);
-
-// glibc's static result: the hostent, its empty alias list, its one-address list, the address and the name.
-fn gethostbyname(name: u64) -> u64 {
-    let ip = match resolve(name, false, false).ok().and_then(as_v4) {
-        Some(ip) if cstr(name).len() < 256 => ip,
-        _ => {
-            unsafe { *host::__h_errno_location() = HOST_NOT_FOUND };
-            return 0;
-        }
-    };
-    HOSTENT.with(|h| {
-        let b = addr(h.as_ptr());
-        wr(b, [b + 64, b + 32]);
-        wr(b + 16, [i32::from(AF_INET), 4]);
-        wr(b + 24, [b + 40, 0, b + 56, 0]);
-        wr(b + 56, ip);
-        put_str(b + 64, cstr(name));
-        b
-    })
-}
-
-fn srv_query(name: &[u8], answer: u64, size: i32) -> Option<i32> {
-    const PREFIX: &[u8] = b"_factorio._udp.";
-    let (prefix, host) = name.split_at_checked(PREFIX.len())?;
-    if !prefix.eq_ignore_ascii_case(PREFIX) || host.is_empty() || name.len() > 254 || size < 12 {
-        return None;
-    }
-    services();
-    let id = net(|n| {
-        let s = &n.sessions[MAIN];
-        (s.srv && matches!(s.status, Status::Connected(_)) && !n.replace)
-            .then(|| n.start(Stream::Srv(Vec::new()), SRV, 0, host))
-    })?;
-    let result = block(after(RETRY), None, || {
-        NET.with(|n| match n.streams.get_mut(&id) {
-            Some(Stream::Srv(reply)) if reply.is_empty() => None,
-            Some(Stream::Srv(reply)) => Some(Some(take(reply))),
-            _ => Some(None),
-        })
-    });
-    net(|n| {
-        if result.is_none() {
-            n.end_stream(id);
-        } else {
-            n.streams.remove(&id);
-        }
-    });
-    let reply = result??;
-    if reply.len() > size as usize
-        || reply[2] & 0x82 != 0x80
-        || reply[3] & 15 != 0
-        || reply[6..8] == [0, 0]
-    {
-        return None;
-    }
-    slice_mut(answer, reply.len()).copy_from_slice(&reply);
-    Some(reply.len() as i32)
-}
-
-// The two libcs share ns_msg's layout except for pointer width.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct DnsMessage<P> {
-    base: P,
-    end: P,
-    header: [u16; 6],
-    sections: [P; 4],
-    section: i32,
-    index: i32,
-    next: P,
-}
-
-impl<P> DnsMessage<P> {
-    fn map<T>(self, f: impl Fn(P) -> T) -> DnsMessage<T> {
-        DnsMessage {
-            base: f(self.base),
-            end: f(self.end),
-            header: self.header,
-            sections: self.sections.map(&f),
-            section: self.section,
-            index: self.index,
-            next: f(self.next),
-        }
-    }
-}
-
-// The game's relay: the one the player set, or WISP_URL's.
 pub fn relay() -> Relay {
     NET.with(|n| n.main().relay.clone())
 }
 
-// Only the address goes to site storage. Offer the password manager the login once this connection authenticates.
+// Only the address is stored. The login goes to the password manager.
 pub fn set_relay(relay: Relay) {
     let url = [&relay.address[..], b"\0"].concat();
     if unsafe { host::net_relay(url.as_ptr().cast()) } {
@@ -1839,11 +1324,9 @@ pub fn set_relay(relay: Relay) {
     }
 }
 
-// How the game's session stands, which the menus show: opened when down, and tried again every RETRY while the relay
-// was unreachable.
 pub fn relay_status() -> Status {
     net(|n| {
-        let due = n.opened.saturating_add(RETRY) <= now();
+        let due = n.opened_at.saturating_add(RETRY) <= now();
         let s = n.main();
         let retry =
             s.link == Link::Down && matches!(s.status, Status::Connecting | Status::Unreachable);
@@ -1852,7 +1335,6 @@ pub fn relay_status() -> Status {
     })
 }
 
-// Tries `relay` on a WebSocket of its own; check_status() tells how that went and what the relay says it reaches.
 pub fn check(relay: Relay) {
     net(|n| {
         let s = &mut n.sessions[CHECK];
@@ -1867,7 +1349,6 @@ pub fn check_status() -> (Status, Vec<u8>) {
     })
 }
 
-// For the fd calls in fs.rs: sockets share the Emscripten fd numbering.
 pub fn is_socket(fd: i32) -> bool {
     NET.with(|n| n.socks.contains_key(&fd))
 }
@@ -1949,7 +1430,6 @@ imports! {
         wait_fds(slice_mut(fds, n), d, POLLERR | POLLHUP | POLLNVAL) as i64
     }
 
-    // no signals reach guest threads, so the mask changes nothing
     fn imp_ppoll[c](fds: u64, n: usize, ts: u64) -> i64 {
         let d = match ts {
             0 => Ok(None),
@@ -1982,10 +1462,8 @@ imports! {
         }
     }
 
-    // a page sees no network interfaces
     fn imp_if_nametoindex[c]() -> u32 {
-        set_errno(c, ENODEV);
-        0
+        or(c, Err(ENODEV), 0)
     }
 
     fn imp_getifaddrs(ifap: u64) -> i32 {
@@ -1995,102 +1473,4 @@ imports! {
 
     fn imp_freeifaddrs() {}
 
-    fn imp_getaddrinfo(node: u64, service: u64, hints: u64, res: u64) -> i32 {
-        code(getaddrinfo(node, service, hints, res))
-    }
-
-    fn imp_freeaddrinfo(p: u64) {
-        free_addrinfo(p)
-    }
-
-    fn imp_gai_strerror(e: i32) -> u64 {
-        addr(gai_message(e).as_ptr())
-    }
-
-    fn imp_getnameinfo(sa: u64, salen: u32, host: u64, hostlen: u32, serv: u64, servlen: u32, flags: i32) -> i32 {
-        code(getnameinfo(sa, salen, host, hostlen, serv, servlen, flags))
-    }
-
-    fn imp_gethostbyname(name: u64) -> u64 {
-        gethostbyname(name)
-    }
-
-    // no services database
-    fn imp_getservbyname() -> u64 {
-        0
-    }
-
-    fn imp___h_errno_location() -> u64 {
-        addr(unsafe { host::__h_errno_location() })
-    }
-
-    fn imp___res_ninit() -> i32 {
-        0
-    }
-
-    fn imp___res_nclose() {}
-
-    fn imp_res_nquery(_state: u64, name: u64, class: i32, ty: i32, answer: u64, size: i32) -> i32 {
-        if (class, ty) == (1, 33) && let Some(n) = srv_query(cstr(name), answer, size) {
-            return n;
-        }
-        unsafe { *host::__h_errno_location() = HOST_NOT_FOUND };
-        -1
-    }
-
-    fn imp_ns_initparse[c](msg: u64, len: i32, handle: u64) -> i32 {
-        let mut h = DnsMessage::default();
-        if unsafe { host::ns_initparse(msg as usize as *const u8, len, &mut h) } < 0 {
-            return or(c, Err(crate::fs::errno()), -1);
-        }
-        wr(handle, h.map(|p| p as u64));
-        0
-    }
-
-    fn imp_ns_parserr[c](handle: u64, section: i32, index: i32, record: u64) -> i32 {
-        let mut h = rd::<DnsMessage<u64>>(handle).map(|p| p as usize);
-        if !(0..4).contains(&section) {
-            return or(c, Err(ENODEV), -1);
-        }
-        if unsafe { host::ns_parserr(&mut h, section, index, record as usize as *mut u8) } < 0 {
-            return or(c, Err(crate::fs::errno()), -1);
-        }
-        // ns_rr ends in the rdata pointer at byte 1040 on both ABIs.
-        wr(record + 1040, rd::<usize>(record + 1040) as u64);
-        wr(handle, h.map(|p| p as u64));
-        0
-    }
-
-    fn imp_ns_get16(p: u64) -> u32 {
-        u16::from_be(rd(p)).into()
-    }
-
-    fn imp_dn_expand[c](base: u64, end: u64, src: u64, dst: u64, size: i32) -> i32 {
-        if !(base..end).contains(&src) {
-            return or(c, Err(EMSGSIZE), -1);
-        }
-        let n = unsafe { host::dn_expand(base as _, end as _, src as _, dst as _, size) };
-        if n < 0 {
-            set_errno(c, EMSGSIZE);
-        }
-        n
-    }
-}
-
-fn gai_message(e: i32) -> &'static CStr {
-    match e {
-        -1 => c"Bad value for ai_flags",
-        -2 => c"Name or service not known",
-        -3 => c"Temporary failure in name resolution",
-        -4 => c"Non-recoverable failure in name resolution",
-        -5 => c"No address associated with hostname",
-        -6 => c"ai_family not supported",
-        -7 => c"ai_socktype not supported",
-        -8 => c"Servname not supported for ai_socktype",
-        -9 => c"Address family for hostname not supported",
-        -10 => c"Memory allocation failure",
-        -11 => c"System error",
-        -12 => c"Result too large for supplied buffer",
-        _ => c"Unknown error",
-    }
 }

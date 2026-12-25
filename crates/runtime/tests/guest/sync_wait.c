@@ -58,7 +58,7 @@ static void *wait_gate(void *lock) {
   return 0;
 }
 
-// The last broadcast permits immediate reuse, even before waiters reacquire the lock.
+// After the last broadcast the object may be reused at once.
 static void gate_round(pthread_mutex_t *lock) {
   pthread_t t[WAITERS];
   unsigned char data[sizeof gate] = {0};

@@ -134,10 +134,8 @@ pub(crate) const HOOKS: [&str; 8] = [TICK, NEW, LOAD, FACTORY, PACKAGE, CHUNKED,
 pub(crate) const PREPARE: &str = "_ZN8MainLoop7prepareEv";
 
 fn entry(env: &Env, name: &str) -> Option<u64> {
-    let names = env.p.names.get(name)?;
-    let &a = names.first()?;
-    (names.len() == 1
-        && env.entries.contains_key(&a)
+    let a = env.p.unique(name)?;
+    (env.entries.contains_key(&a)
         // Recording interposes on the original under the runtime's tick wrapper.
         && (!env.imports.contains_key(&a) || (name == TICK && env.wraps.contains(&a))))
     .then_some(a)
@@ -353,13 +351,36 @@ fn configure(
     header.push_str("#endif\n");
 }
 
+// The hash of the last 32 allocation sites in one unsigned expression, for the profiler and the generated allocator. The
+// oldest of them has turned by 160 bits, or 32 modulo 64.
+macro_rules! history {
+    ($old:ident, $outgoing:ident, $incoming:ident, $next:expr) => {
+        #[cfg(test)]
+        #[expect(clippy::manual_rotate, reason = "shared with emitted C++")]
+        fn roll($old: u64, $outgoing: u64, $incoming: u64) -> u64 {
+            $next
+        }
+        macro_rules! roll_text {
+            () => {
+                stringify!($next)
+            };
+        }
+    };
+}
+history!(
+    old,
+    outgoing,
+    incoming,
+    ((old << 5) | (old >> 59)) ^ ((outgoing << 32) | (outgoing >> 32)) ^ incoming
+);
+
 // Link-time interposition keeps ordinary translation units identical with
 // or without profiles. All addresses come from this executable's symbols.
 pub(crate) fn emit(env: &Env, out: &mut Out, dir: Option<&Path>) -> Result<()> {
     let targets = [("load", LOAD), ("new", NEW), ("tick", TICK)];
     let mut header = format!(
         "constexpr unsigned small = {SMALL};\nstatic inline uint64_t roll(uint64_t old, uint64_t outgoing, uint64_t incoming) {{ return {}; }}\n",
-        crate::rolling::condition!()
+        roll_text!()
     );
     let mut flags = String::from("-Wl,--wrap=imp_malloc -Wl,--wrap=imp_free");
     let mut recorder = String::new();
@@ -536,7 +557,7 @@ mod tests {
         let mut state = 0;
         for i in 0..130u64 {
             let next = i.wrapping_mul(0x9e3779b97f4a7c15);
-            state = crate::rolling::roll(state, q[0], next);
+            state = roll(state, q[0], next);
             q.rotate_left(1);
             q[31] = next;
             assert_eq!(state, q.iter().fold(0u64, |h, e| h.rotate_left(5) ^ e));

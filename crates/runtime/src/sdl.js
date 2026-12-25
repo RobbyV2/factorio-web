@@ -1,10 +1,9 @@
 addToLibrary({
   sdl_first_frame__proxy: 'async',
   sdl_first_frame: () => Module.onFirstFrame?.(),
-  // Whether the page has the transient activation of a recent user gesture, which entering fullscreen takes.
   sdl_user_gesture__proxy: 'sync',
   sdl_user_gesture: () => navigator.userActivation.isActive,
-  // An EditContext on the canvas holds only the current composition. SDL owns the field, its selection and edits.
+  // SDL owns the text. The EditContext holds only a composition.
   sdl_text_input__proxy: 'sync',
   sdl_text_input__sig: 'vpi',
   sdl_text_input__deps: ['$PThread', '_emscripten_run_callback_on_thread', '$stringToNewUTF8', '$lengthBytesUTF8', 'free'],
@@ -30,7 +29,7 @@ addToLibrary({
         e.stopImmediatePropagation();
       }
     };
-    // Ctrl+V asks SDL for the clipboard. A paste from a menu has no keystroke, so deliver its text here.
+    // A paste from a menu has no keystroke.
     canvas.onpaste = (e) => {
       e.preventDefault();
       const text = e.clipboardData.getData('text/plain');
@@ -38,7 +37,7 @@ addToLibrary({
       else send(text);
       shortcut = false;
     };
-    // EditContext has no secure entry mode. Passwords stay on SDL's keypress path.
+    // EditContext has no password mode.
     if (password || !window.EditContext) return;
     const edit = canvas.editContext = new EditContext();
     let composing = false;
@@ -89,12 +88,10 @@ addToLibrary({
       navigator.clipboard?.writeText(UTF8ToString(text)).catch((e) => console.warn(`Copy failed: ${e.message}`));
     }
   },
-  // SDL's own message box builds its dialog on the calling thread, which has no DOM. This one runs on the main thread
-  // and stores the id of the button pressed (Escape: the escape-key default, else -1) in `answer`, waking its waiter;
-  // a null `answer` has none.
+  // SDL's own box needs a DOM on the calling thread.
   sdl_message_box__proxy: 'async',
   sdl_message_box__sig: 'vpppip',
-  sdl_message_box__deps: ['$UTF8ToString'],
+  sdl_message_box__deps: ['$UTF8ToString', '$uiAnswer'],
   sdl_message_box: (title, message, buttons, n, answer) => {
     const dialog = document.createElement('dialog');
     const [heading, text, row] = ['h1', 'p', 'div'].map((tag) => document.createElement(tag));
@@ -103,14 +100,11 @@ addToLibrary({
     dialog.append(heading, text, row);
     const close = (id) => {
       dialog.remove();
-      if (!answer) return;
-      const index = {{{ getHeapOffset('answer', 'i32') }}};
-      Atomics.store(HEAP32, index, id);
-      Atomics.notify(HEAP32, index);
+      if (answer) uiAnswer(answer, id);
     };
     let escape = -1;
     for (let i = 0; i < n; i++) {
-      // Buttons keep the guest's 16-byte stride on both targets.
+      // the guest's stride at both widths
       const at = buttons + 16 * i;
       const flags = {{{ makeGetValue('at', 0, 'u32') }}};
       const id = {{{ makeGetValue('at', 4, 'i32') }}};

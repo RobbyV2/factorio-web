@@ -1,6 +1,4 @@
-// A save stores the references to active entities after their constructors.
-// Read only the trailing level blocks, on a separate descriptor. This is an
-// allocation hint. The regular loader remains responsible for the save.
+// An allocation hint from the end of a save, read on a descriptor of its own
 use crate::fs;
 use alloc::vec::Vec;
 use core::ffi::c_char;
@@ -52,8 +50,7 @@ impl Archive {
         Some(())
     }
 
-    // Only single-disk ZIPs with stored, numbered level.datN members.
-    // The order of members in the central directory can differ from N.
+    // The central directory's order can differ from N.
     fn blocks(&self) -> Option<(Vec<u8>, Vec<Block>)> {
         if !(22..=u32::MAX as usize).contains(&self.size) {
             return None;
@@ -198,7 +195,6 @@ fn decode(parts: &[Vec<u8>], mut skip: usize, max: usize, words: usize) -> Optio
     let mut result = buffer::<u32>(words + 2)?;
     result[0] = max as u32;
     result[1] = words as u32;
-    // Stored u32 IDs are little endian and often split across blocks.
     let mut out = unsafe {
         core::slice::from_raw_parts_mut(result.as_mut_ptr().add(2).cast::<u8>(), words * 4)
     };
@@ -219,8 +215,7 @@ fn decode(parts: &[Vec<u8>], mut skip: usize, max: usize, words: usize) -> Optio
     Some(result)
 }
 
-// The caller owns the result. Heap uses the same aligned allocator and
-// free as the placement code, so no extra copy of the table is necessary.
+// The placement code frees it with the same allocator.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn entity_references(path: *const c_char) -> *mut u32 {
     let fd = unsafe { fs::sys::open(path, 0, 0) };
@@ -249,7 +244,6 @@ mod tests {
     use miniz_oxide::deflate::compress_to_vec_zlib;
     use std::{fs::File, io::Write, os::fd::AsRawFd};
 
-    // Store the zlib blocks in reverse order to exercise the numbered lookup.
     fn zip(parts: &[&[u8]]) -> Vec<u8> {
         let mut file = Vec::new();
         let mut dir = Vec::new();

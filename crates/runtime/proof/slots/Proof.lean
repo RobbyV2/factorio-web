@@ -214,7 +214,6 @@ private theorem left {x k : Nat} (hx : x < 2^32) (hk : k < 32) :
   rw [mod]
   rfl
 
--- The placement and inverse share a straight-line MIR shape.
 private def code (inv : Bool) := if inv then Captured.body_1 else Captured.body_0
 private def result (inv : Bool) := if inv then index else offset
 

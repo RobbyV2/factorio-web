@@ -6,8 +6,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use gimli::{
-    BaseAddresses, CieOrFde, DwEhPe, EhFrame, EndianSlice, LittleEndian, Pointer, Reader,
-    UnwindSection, constants,
+    BaseAddresses, CallFrameInstruction, CieOrFde, DwEhPe, EhFrame, EndianSlice, LittleEndian,
+    Pointer, Reader, UnwindSection, Vendor, constants,
 };
 use object::{
     Architecture, Endianness, Object, ObjectSection, ObjectSymbol, ObjectSymbolTable,
@@ -15,11 +15,13 @@ use object::{
     elf::{self, DynamicTag},
     read::elf::{Dyn, ElfFile64, FileHeader, ProgramHeader},
 };
+use rayon::prelude::*;
 
 pub struct Segment<'a> {
     pub addr: u64,
     pub size: u64,
     pub align: u64,
+    pub writable: bool,
     pub data: &'a [u8],
 }
 
@@ -61,8 +63,12 @@ pub struct Program<'a> {
     pub symbols: BTreeMap<u64, u64>,
     // function and data symbols; local ones of different files can share a name
     pub names: BTreeMap<&'a str, BTreeSet<u64>>,
+    // the end and the name of the symbol at each address
+    pub(crate) located: BTreeMap<u64, (u64, &'a str)>,
     pub(crate) vtables: BTreeMap<u64, u64>,
     pub unwind: BTreeMap<u64, (u64, Option<u64>)>,
+    // by function, the registers its unwind rules bring back: x0-x30, and v0-v31 from bit 32 on
+    pub(crate) unwound: BTreeMap<u64, u64>,
     pub relative: Vec<(u64, u64)>,
     pub pointer_relocations: usize,
     pub code_pointers: BTreeSet<u64>,
@@ -73,6 +79,8 @@ pub struct Program<'a> {
     // call-site ranges with a landing pad: start -> (end, pad)
     pub call_sites: BTreeMap<u64, (u64, u64)>,
     pub setjmp: BTreeSet<u64>,
+    // plain accesses that the source makes through std::atomic, by the DWARF inlining records
+    pub atomics: BTreeSet<u64>,
     pub needed: Vec<String>,
     pub imports: BTreeSet<String>,
     pub dlopen: BTreeSet<String>,
@@ -118,6 +126,7 @@ impl<'a> Program<'a> {
                 addr: 0,
                 size: end.next_multiple_of(8) + 8 * slots.len() as u64,
                 align: 16,
+                writable: false,
                 data: code,
             }],
             code: std::iter::once(0..end).collect(),
@@ -132,8 +141,10 @@ impl<'a> Program<'a> {
                 .into_iter()
                 .zip(starts().map(|a| BTreeSet::from([a])))
                 .collect(),
+            located: BTreeMap::new(),
             vtables: BTreeMap::new(),
             unwind: BTreeMap::new(),
+            unwound: BTreeMap::new(),
             relative: Vec::new(),
             pointer_relocations: 0,
             code_pointers: BTreeSet::new(),
@@ -143,6 +154,7 @@ impl<'a> Program<'a> {
             landing_pads: BTreeSet::new(),
             call_sites: BTreeMap::new(),
             setjmp: BTreeSet::new(),
+            atomics: BTreeSet::new(),
             needed: Vec::new(),
             imports: BTreeSet::new(),
             dlopen: BTreeSet::new(),
@@ -196,6 +208,7 @@ impl<'a> Program<'a> {
                     addr: ph.p_vaddr(endian),
                     size: ph.p_memsz(endian),
                     align: ph.p_align(endian),
+                    writable: ph.p_flags(endian).0 & elf::PF_W.0 != 0,
                     data: ph
                         .data(endian, data)
                         .map_err(|()| anyhow::anyhow!("segment out of file"))?,
@@ -241,6 +254,7 @@ impl<'a> Program<'a> {
 
         let mut symbols = BTreeMap::new();
         let mut names: BTreeMap<_, BTreeSet<u64>> = BTreeMap::new();
+        let mut located = BTreeMap::new();
         let mut vtables = BTreeMap::new();
         let mut function_symbols = 0;
         for s in file.symbols().filter(|s| {
@@ -249,6 +263,9 @@ impl<'a> Program<'a> {
                 && s.size() > 0
         }) {
             names.entry(s.name()?).or_default().insert(s.address());
+            let symbol = (s.address() + s.size(), s.name()?);
+            let first = located.entry(s.address()).or_insert(symbol);
+            *first = symbol.min(*first);
             if s.kind() == SymbolKind::Text {
                 function_symbols += 1;
                 let end = symbols.entry(s.address()).or_insert(0);
@@ -259,9 +276,10 @@ impl<'a> Program<'a> {
             }
         }
 
-        let mut unwind = BTreeMap::new();
+        let (mut unwind, mut unwound) = (BTreeMap::new(), BTreeMap::new());
         if let Some(eh) = file.section_by_name(".eh_frame") {
-            let eh_frame = EhFrame::new(eh.data()?, LittleEndian);
+            let mut eh_frame = EhFrame::new(eh.data()?, LittleEndian);
+            eh_frame.set_vendor(Vendor::AArch64);
             let bases = BaseAddresses::default()
                 .set_eh_frame(eh.address())
                 .set_text(text.start);
@@ -275,6 +293,20 @@ impl<'a> Program<'a> {
                         None => None,
                     };
                     unwind.insert(fde.initial_address(), (fde.end_address(), lsda));
+                    let mut rules = fde.instructions(&eh_frame, &bases);
+                    let mut all = 0;
+                    while let Some(rule) = rules.next()? {
+                        if let CallFrameInstruction::Offset { register, .. }
+                        | CallFrameInstruction::OffsetExtendedSf { register, .. } = rule
+                        {
+                            all |= match register.0 {
+                                n @ 0..31 => 1 << n,
+                                n @ 64..96 => 1 << (n - 32),
+                                _ => 0,
+                            };
+                        }
+                    }
+                    unwound.insert(fde.initial_address(), all);
                 }
             }
         }
@@ -419,8 +451,10 @@ impl<'a> Program<'a> {
             function_symbols,
             symbols,
             names,
+            located,
             vtables,
             unwind,
+            unwound,
             relative: relative_relocs,
             pointer_relocations,
             code_pointers,
@@ -430,12 +464,48 @@ impl<'a> Program<'a> {
             landing_pads,
             call_sites,
             setjmp,
+            atomics: atomics(&file)?,
             needed,
             imports,
             dlopen,
             compilers,
             stand_in: false,
         })
+    }
+
+    // The functions whose address the executable holds, by relocation, or makes with adr, or adrp and an add in one function,
+    // and those the runtime starts.
+    pub fn addressed(&self) -> BTreeSet<u64> {
+        let made = self.symbols.par_iter().flat_map_iter(|(&start, &end)| {
+            let mut pages: [BTreeSet<u64>; 32] = Default::default();
+            let (mut sums, mut found) = (Vec::new(), Vec::new());
+            for (a, w) in (start..end)
+                .step_by(4)
+                .filter_map(|a| Some((a, self.word(a)?)))
+            {
+                let (d, n) = ((w & 31) as usize, (w >> 5 & 31) as usize);
+                let near = (w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3;
+                let near = i64::from((near << 11) as i32 >> 11);
+                match w {
+                    _ if w & 0x9f00_0000 == 0x9000_0000 => {
+                        pages[d].insert((a & !0xfff).wrapping_add_signed(near << 12));
+                    }
+                    _ if w & 0x9f00_0000 == 0x1000_0000 => found.push(a.wrapping_add_signed(near)),
+                    _ if w & 0xff80_0000 == 0x9100_0000 => {
+                        sums.push((n, u64::from(w >> 10 & 0xfff) << (12 * (w >> 22 & 1))));
+                    }
+                    _ => {}
+                }
+            }
+            for (n, more) in sums {
+                found.extend(pages[n].iter().map(|page| page + more));
+            }
+            found
+        });
+        let made: BTreeSet<u64> = made.filter(|a| self.symbols.contains_key(a)).collect();
+        let started = [Some(self.entry), self.init.init, self.init.fini];
+        let started: BTreeSet<u64> = started.into_iter().flatten().collect();
+        &(&made | &self.code_pointers) | &started
     }
 
     pub fn bytes(&self, addr: u64, len: u64) -> Option<&'a [u8]> {
@@ -445,6 +515,17 @@ impl<'a> Program<'a> {
             .find(|s| s.addr <= addr && addr + len <= s.addr + s.data.len() as u64)?;
         let at = (addr - s.addr) as usize;
         Some(&s.data[at..at + len as usize])
+    }
+
+    pub fn constant(&self, addr: u64, len: u64) -> Option<&'a [u8]> {
+        let mut writable = self.segments.iter().filter(|s| s.writable);
+        let fixed = writable.all(|s| !(s.addr..s.addr + s.size).contains(&addr));
+        self.bytes(addr, len).filter(|_| fixed)
+    }
+
+    pub fn unique(&self, name: &str) -> Option<u64> {
+        let found = self.names.get(name)?;
+        found.first().filter(|_| found.len() == 1).copied()
     }
 
     pub fn word(&self, addr: u64) -> Option<u32> {
@@ -510,6 +591,98 @@ fn parse_lsda(data: &[u8], func: u64) -> gimli::Result<Vec<(u64, u64, u64)>> {
     Ok(pads)
 }
 
+// A relaxed std::atomic access compiles to a plain load or store that only the DWARF records tell apart: its line lies
+// in a libstdc++ atomics header and its inlining record names the member. Frame slots there are spills and local
+// copies.
+fn atomics(file: &ElfFile64<Endianness>) -> Result<BTreeSet<u64>> {
+    let mut found = BTreeSet::new();
+    if file.architecture() != Architecture::Aarch64 {
+        return Ok(found);
+    }
+    let Some(text) = file.section_by_name(".text") else {
+        return Ok(found);
+    };
+    let (base, code) = (text.address(), text.data()?.as_chunks::<4>().0);
+    let single = |a: u64| {
+        let word = u32::from_le_bytes(code[((a - base) / 4) as usize]);
+        word >> 27 & 7 == 7 && !matches!(word >> 5 & 31, 29 | 31)
+    };
+    let dwarf = gimli::Dwarf::load(|id| -> Result<_> {
+        let data = match file.section_by_name(id.name()) {
+            Some(s) => s.data()?,
+            None => &[],
+        };
+        Ok(EndianSlice::new(data, LittleEndian))
+    })?;
+    let inside = |begin: u64, end: u64| base <= begin && end <= base + 4 * code.len() as u64;
+    let mut units = dwarf.units();
+    while let Some(header) = units.next()? {
+        let unit = dwarf.unit(header)?;
+        let mut lines = BTreeSet::new();
+        if let Some(program) = unit.line_program.clone() {
+            let (mut rows, mut open) = (program.rows(), None);
+            while let Some((header, row)) = rows.next_row()? {
+                let end = row.address();
+                if let Some(start) = open.take()
+                    && inside(start, end)
+                {
+                    lines.extend((start..end).step_by(4).filter(|&a| single(a)));
+                }
+                if let Some(f) = row.file(header)
+                    && !row.end_sequence()
+                    && let path = dwarf.attr_string(&unit, f.path_name())?
+                    && let Some(b"atomic" | b"atomic_base.h" | b"shared_ptr_base.h") =
+                        path.slice().rsplit(|&b| b == b'/').next()
+                {
+                    open = Some(end);
+                }
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        // A record can precede the member it names.
+        let mut members = BTreeSet::new();
+        let mut entries = unit.entries();
+        while let Some(e) = entries.next_dfs()? {
+            if let Some(name) = e.attr_value(constants::DW_AT_name)
+                && let name = dwarf.attr_string(&unit, name)?
+                && let Some(b"load" | b"store" | b"_M_get_use_count") =
+                    name.slice().split(|&b| b == b'<').next()
+            {
+                members.insert(e.offset());
+            }
+        }
+        let mut entries = unit.entries();
+        while let Some(e) = entries.next_dfs()? {
+            if !matches!(
+                e.tag(),
+                constants::DW_TAG_subprogram | constants::DW_TAG_inlined_subroutine
+            ) {
+                continue;
+            }
+            let origin = match e.attr_value(constants::DW_AT_abstract_origin) {
+                Some(gimli::AttributeValue::UnitRef(o)) => o,
+                _ => e.offset(),
+            };
+            // A function of the program can be named load too: what it inlines belongs to the innermost record.
+            let mut ranges = dwarf.die_ranges(&unit, e)?;
+            while let Some(r) = ranges.next()? {
+                if !inside(r.begin, r.end) {
+                    continue;
+                }
+                for &a in lines.range(r.begin..r.end) {
+                    match members.contains(&origin) {
+                        true => found.insert(a),
+                        false => found.remove(&a),
+                    };
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 // `adrp x16, page; ldr x17, [x16, #off]`: AArch64 PLT stub head
 fn plt_slot(pc: u64, adrp: u32, ldr: u32) -> Option<u64> {
     if adrp & 0x9f00_001f != 0x9000_0010 || ldr & 0xffc0_03ff != 0xf940_0211 {
@@ -561,6 +734,11 @@ impl fmt::Display for Program<'_> {
             self.code_pointers.len(),
             self.pointer_relocations,
             self.code_pointers.intersection(&functions).count()
+        )?;
+        writeln!(
+            f,
+            "atomics        {} plain accesses named by inlining records",
+            self.atomics.len()
         )?;
         writeln!(
             f,

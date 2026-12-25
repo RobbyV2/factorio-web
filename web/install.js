@@ -1,4 +1,4 @@
-// Bound even a corrupt compressed response to the size declared by the build.
+// Stops a corrupt response at the declared size.
 async function verify(stream, bytes, hash, name) {
   if (name.endsWith('.gz')) stream = stream.pipeThrough(new DecompressionStream('gzip'));
   let at = 0;
@@ -15,8 +15,7 @@ async function verify(stream, bytes, hash, name) {
 
 const writeSize = 4 << 20;
 
-// Response(BufferSource) copies its input. Feed Cache Storage and OPFS bounded
-// views of the verified buffer, keeping it untouched until the write completes.
+// Response(BufferSource) would copy its input.
 function chunks(bytes) {
   let offset = 0;
   return new ReadableStream({
@@ -35,7 +34,7 @@ async function manifest(scope, cacheName) {
   return res.json();
 }
 
-// A closed OPFS writer publishes one verified pack. Keep compressed sprite templates for offline repair.
+// Closing an OPFS writer publishes the pack.
 function downloads(scope, objects, existing, [count, packs, , startup = count], progress, stream) {
   const files = new Map();
   packs.forEach(([hash, size, file, encoded], i) => {
@@ -71,8 +70,7 @@ function downloads(scope, objects, existing, [count, packs, , startup = count], 
     progress({ stored: (stored += size), total });
   }
 
-  // Reserve a separate, serialized path for cache misses. A read joins an
-  // existing transfer, but can retry if the background installation stopped.
+  // A read joins a running transfer and tries again if the installation stopped.
   let urgent = Promise.resolve();
   function start(p, worker, signal) {
     if (!p.request) {
@@ -95,8 +93,7 @@ function downloads(scope, objects, existing, [count, packs, , startup = count], 
     return start(p);
   }
 
-  // Speculation takes the next background slot. A slow scene download
-  // must not queue a blocking file read behind it.
+  // No blocking read may queue behind a slow speculative download.
   const hints = [];
   function hint(hash) {
     const p = files.get(hash);
@@ -107,16 +104,13 @@ function downloads(scope, objects, existing, [count, packs, , startup = count], 
   }
 
   async function run(initial = false, place) {
-    // Fetch the first data pack alongside the templates. The remaining packs
-    // are ordered by the game's recorded reads, with menu assets first.
     const queue = initial ? all.filter((p) => p.seed || (startup && p.i == 0)) : all.slice();
     total = queue.reduce((sum, p) => sum + p.size, 0);
     const abort = new AbortController();
     const workers = Array.from({ length: 3 }, async (_, slot) => {
       const worker = { place };
       while (queue.length && !abort.signal.aborted) {
-        // Leave disk and CPU time for the live scene once its startup set
-        // has been dispatched. A foreground miss still has its own lane.
+        // leaves disk and CPU time for the running game
         if (stream && !initial && slot && queue[0].i >= startup) break;
         const p = hints.shift();
         if (p) {
@@ -139,8 +133,7 @@ function downloads(scope, objects, existing, [count, packs, , startup = count], 
   return { files, run, pack, hint };
 }
 
-// Each template part has a fixed offset. Downloads can finish out of order,
-// but each writer publishes a whole file only after every part is verified.
+// A file appears only after all its parts are verified.
 async function seedHome(scope, state, root, objects, [, packs, seeds], fill) {
   const home = await root.getDirectoryHandle('web_user', { create: true });
   const outputs = [];
@@ -177,8 +170,7 @@ async function seedHome(scope, state, root, objects, [, packs, seeds], fill) {
       }
     }
 
-    // Fresh downloads hand over verified bytes before reusing their buffers.
-    // Interrupted or offline installs need only the remaining local parts.
+    // verified bytes, before the downloads reuse their buffers
     if (fill) await fill(place);
     let buffer;
     for (const [stored, { hash, size }] of pending) {
@@ -209,17 +201,11 @@ async function installGame(scope, build, progress, stream = false) {
   const existing = new Map();
   for await (const handle of objects.values()) existing.set(handle.name, handle);
 
-  // One cache entry selects the shell and all its data. Never switch a running
-  // game to another build or delete any of its files while staging an update.
+  // One entry selects the shell and its data, so a running game never changes builds.
   async function publish(wanted) {
     if (previous != site) await state.put(scope, new Response(site));
     try {
       for (const name of existing.keys()) if (!wanted.has(name)) await objects.removeEntry(name);
-      if (!previous && new URL(scope).pathname == '/') for (const name of ['pack', 'packs', 'index', 'home']) {
-        await storage.removeEntry(name, { recursive: true }).catch((e) => {
-          if (e.name != 'NotFoundError') throw e;
-        });
-      }
       if (previous && previous != site) await caches.delete(previous);
     } catch (e) {
       console.warn('Could not remove obsolete game files', e);
@@ -245,7 +231,7 @@ async function installGame(scope, build, progress, stream = false) {
           throw e;
         });
       const complete = retry();
-      complete.catch(() => {}); // Downloads may fail before the caller receives the promise.
+      complete.catch(() => {}); // may fail before the caller receives it
       return { reload: false, pack: jobs.pack, hint: jobs.hint, complete, retry };
     }
     await publish(jobs.files);

@@ -1,5 +1,3 @@
-// Random sequences of stdio calls on files in every open mode and buffer setup, including buffers of the caller's
-// under and over 128 bytes; any difference from glibc shows in the transcript.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -16,7 +14,7 @@ static unsigned long sum(const char *b, long n) {
 
 static char data[12000], buf[12000], ubuf[20000];
 
-// A buffer mode and size, the caller's buffer or none; mode 3 leaves the stream as it is.
+// mode 3 leaves the stream as it is
 static void setup(FILE *f, const char *when) {
   unsigned mode = rnd(4), size = rnd(2) ? 1 + rnd(300) : 4096 + rnd(15000), own = rnd(2);
   if (mode < 3) {
@@ -41,7 +39,7 @@ int main(void) {
     int last = 0;
     for (int op = 0; op < 40; op++) {
       unsigned n = rnd(5) ? rnd(300) : rnd(9000), kind = rnd(wronly ? 11 : 13);
-      // C requires a flush or seek between writing and reading in either order.
+      // C requires a flush or seek between writing and reading.
       int dir = kind <= 1 || kind == 7 || kind == 8 ? 'w' : kind >= 10 && !wronly ? 'r' : kind == 2 || kind == 4;
       if (dir > 1 && last > 1 && dir != last) printf("switch %d\n", dir == 'r' ? fflush(f) : fseek(f, 0, SEEK_CUR));
       if (dir) last = dir;

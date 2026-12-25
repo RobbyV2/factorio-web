@@ -1,8 +1,7 @@
-// A WasmFS read can block the window. Downloads and demand replies run independently.
+// A WASMFS read can block the window, so downloads run here.
 importScripts('install.js');
 
-// The game chooses its scenes. A variant can share a map with its parent.
-// Names are hints only. The filesystem always asks for the actual file's pack.
+// Only hints: the file system asks for the pack it needs.
 async function scenePacks(scope, build) {
   const site = scope + ' ' + build;
   const [[, packs], listing] = await Promise.all([

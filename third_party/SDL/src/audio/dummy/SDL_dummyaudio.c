@@ -64,7 +64,7 @@ static bool DUMMYAUDIO_OpenDevice(SDL_AudioDevice *device)
     MAIN_THREAD_EM_ASM({
         var a = Module['SDL3'].dummy_audio;
         if (a.timers[$0] !== undefined) { clearInterval(a.timers[$0]); }
-        a.timers[$0] = setInterval(function() { dynCall('vi', $3, [$4]); }, ($1 / $2) * 1000);
+        a.timers[$0] = setInterval(function() { dynCall('ip', $3, [$4]); }, ($1 / $2) * 1000);
     }, device->recording ? 1 : 0, device->sample_frames, device->spec.freq, device->recording ? SDL_RecordingAudioThreadIterate : SDL_PlaybackAudioThreadIterate, device);
     #endif
 

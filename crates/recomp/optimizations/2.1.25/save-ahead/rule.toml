@@ -1,0 +1,7 @@
+# The game decides here, by the tick, on an autosave and whether saves go on in the background (at 1900 in the scenario;
+# non-blocking-saving, a setting without a place in the menus). They do where memory has room for a second process, which
+# is set up before a single player's autosave. When that process dies, the game says so and saves without from then on.
+tags = ["tested-byte-for-byte", "tested-in-multiplayer", "saving", "several-threads", "64-bit-only", "safe-relaxed", "differs-in-moment-of-saving"]
+replace = "save.cpp"
+[functions]
+_ZN8Scenario10updateStepEv = "53e9c7c7c17cfdd8b50951e325c371d95f6e41353cca32e619db66e9ead482e1"

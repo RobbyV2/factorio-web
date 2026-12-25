@@ -1,20 +1,24 @@
 prelude
 import Expected
 import Anneal.MirWp.Execution
+import Convert
+import Tests
 
+noncomputable section
 namespace Proof
 open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Spec
 
 private def mask (n z c v : Bool) : Nat :=
-  Nat.rec 0 (fun k bits => bits + (if holds n z c v k then 2 ^ k else 0)) 16
+  Nat.rec 0 (fun k bits => bits + (if Arm.ConditionHolds ⟨n, z, c, v⟩ k then 2 ^ k else 0)) 16
 
-private theorem projected (n z c v : Bool) : equivalent n z c v (mask n z c v) := by
-  have table : CheckRange 16 (fun k => (mask n z c v).testBit k = holds n z c v k) := by
-    cases n <;> cases z <;> cases c <;> cases v <;>
-      repeat (first | exact True.intro | refine And.intro rfl ?_)
-  intro k hk guard a b d e
-  rw [checkRange_sound 16 _ table k hk]
-  cases guard <;> cases holds n z c v k <;> simp
+private theorem table (n z c v : Bool) : mask n z c v < 2 ^ 16 ∧ ∀ j < 16, (BitVec.ofNat 32 (mask n z c v)).getLsbD j = Arm.ConditionHolds ⟨n, z, c, v⟩ j := by
+  cases n <;> cases z <;> cases c <;> cases v <;> decide
+
+private theorem literals (n z c v : Bool) : literal (.ofNat 32 (mask n z c v)) ⟨n, z, c, v⟩ := by
+  have h := (table n z c v).2
+  intro g k
+  exact ⟨fun a b => literal_csub64 a b k _ g _ h, fun a b => literal_cadd64 a b k _ g _ h, fun a b => literal_cfcmp64 a b k _ g _ h,
+    fun a b => literal_csub32 a b k _ g _ h, fun a b => literal_cadd32 a b k _ g _ h, fun a b => literal_cfcmp32 a b k _ g _ h⟩
 
 -- Check four groups independently so the kernel can release intermediate
 -- execution states between groups even on Anneal's default memory budget.
@@ -46,7 +50,11 @@ private theorem run (n z c v : Bool) : checked n z c v := by
   · exact run11 c v
 
 theorem verify : Expected.claim := by
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ⟨fcvtzs_d, fcvtzs_s, fmaxnm_d, fminnm_d, fmaxnm_s, fminnm_s⟩,
+    ⟨add_d, add_s, fcmp_d, fcmp_s, nz_d, nz_s, cc_text, cond_text⟩,
+    fun k h => ⟨fun a b => csub_d a b k h, fun a b => cadd_d a b k, fun a b => cand_d a b k, fun a b => cfcmp_d a b k h,
+      fun a b => csub_s a b k h, fun a b => cadd_s a b k, fun a b => cand_s a b k, fun a b => cfcmp_s a b k h⟩,
+    ⟨snan_d, snan_s, nannm_d, nannm_s, packed_text⟩, ?_⟩
   · intro id body found
     cases id with
     | succ _ => cases found
@@ -68,7 +76,7 @@ theorem verify : Expected.claim := by
       rw [checkArgsMatch_nil_iff.mp tw]
       exact (run_initial_success (run n z c v)).1
   · intro n z c v
-    exact ⟨mask n z c v, projected n z c v,
+    exact ⟨mask n z c v, (table n z c v).1, literals n z c v,
       behavior_of_returns rfl rfl rfl (run_initial_success (run n z c v)).2⟩
 
 end Proof

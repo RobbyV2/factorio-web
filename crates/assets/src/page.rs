@@ -1,5 +1,3 @@
-//! The page that builds the game in a visitor's browser. `glue` runs there. `page` assembles what the site hosts, from a
-//! link of a stand-in for the game (`just kit`).
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -8,7 +6,7 @@ use wasmparser::{Operator, Parser, Payload, TypeRef};
 
 use crate::digest;
 
-// The addresses Emscripten writes into game.js, by the exported symbol that holds them.
+// exported around the addresses that Emscripten writes into game.js
 const RODATA: [&str; 2] = ["__rodata_start", "__rodata_end"];
 const EM_ASM: [&str; 2] = ["__start_em_asm", "__stop_em_asm"];
 
@@ -75,7 +73,6 @@ impl<'a> Module<'a> {
         Ok([at(names[0])?, at(names[1])?])
     }
 
-    // The C sources' inline JavaScript, a segment of its own.
     fn inline_js(&self) -> Result<&'a [u8]> {
         let [start, end] = self.range(EM_ASM)?;
         let mut same = self.data.iter().filter(|d| d.len() as u64 == end - start);
@@ -86,8 +83,7 @@ impl<'a> Module<'a> {
     }
 }
 
-/// The game.js of the stand-in, with `@{symbol}` or `@{symbol+offset}` for the addresses that depend on the game, and
-/// what a module must agree on to use it.
+/// The stand-in's game.js, with `@{symbol+offset}` for addresses that depend on the game
 #[derive(Serialize, Deserialize)]
 struct Template {
     imports: BTreeSet<String>,
@@ -148,7 +144,6 @@ pub fn template(js: &str, wasm: &[u8]) -> Result<Vec<u8>> {
     })?)
 }
 
-/// The game.js of a module linked like the stand-in the template came from.
 pub fn glue(template: &[u8], wasm: &[u8]) -> Result<String> {
     let template: Template = serde_json::from_slice(template)?;
     let mut m = Module::parse(wasm)?;
@@ -188,11 +183,11 @@ mod host {
     use serde_json::{Value, json};
 
     use crate::{
-        digest,
+        digest, read,
         site::{PAGE, entry, put, shell},
     };
 
-    // The page takes the icon from the visitor's archive.
+    // comes from the visitor's archive
     const ICON: &str = "icon.png";
     const BUILD: [&str; 7] = [
         "OFL.txt",
@@ -204,7 +199,6 @@ mod host {
         "worker.js",
     ];
 
-    // The words of a command line as clang and lld print them.
     fn words(line: &str) -> Vec<String> {
         let (mut words, mut word, mut quoted, mut chars) =
             (Vec::new(), None::<String>, false, line.chars());
@@ -223,7 +217,6 @@ mod host {
         words
     }
 
-    // The flags of a compiler command that `em++ -###` printed, without its files and search paths.
     fn compiler_flags(path: &Path) -> Result<Vec<String>> {
         let text = fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
         let command = text.lines().find(|l| l.contains("\"-###\""));
@@ -245,15 +238,8 @@ mod host {
         Ok(flags)
     }
 
-    fn read(path: &Path) -> Result<Vec<u8>> {
-        fs::read(path).with_context(|| format!("reading {}", path.display()))
-    }
-
-    // A file the page downloads: its size, digest and name in the store.
     type Stored = (usize, String, String);
 
-    // What a browser links the game with: the command the SDK's linker recorded for the stand-in, with the stand-in's
-    // own files and addresses left open, and every other file it read.
     fn kit(dir: &Path, keep: &mut impl FnMut(&[u8]) -> Result<Stored>) -> Result<Value> {
         let read = |name: &str| read(&dir.join(name));
         let mut inputs = BTreeMap::new();
@@ -271,7 +257,6 @@ mod host {
             .filter_map(|w| w.strip_prefix("-Wl,--wrap="))
             .collect();
         let mut link = Vec::new();
-        // An option and its values, or a file, per line.
         for line in String::from_utf8(command)?.lines() {
             let line = words(line);
             let (word, values) = line.split_first().context("empty linker option")?;
@@ -327,7 +312,7 @@ mod host {
         }))
     }
 
-    // File names without directories, nor the random prefix of Emscripten's temporary one.
+    // Emscripten's temporary file has a random prefix.
     fn base(path: &str) -> &str {
         const SYMBOLS: &str = "libemscripten_js_symbols.so";
         match path {
@@ -337,13 +322,12 @@ mod host {
         }
     }
 
-    /// Assembles the page (`web/build`) and all it downloads, but no game: the site's own page files for the game it
-    /// will install, the LLVM and `fw` modules, and a link kit per memory width.
     pub fn page(
         web: &Path,
         llvm: &Path,
         tools: &Path,
         kits: &[(String, std::path::PathBuf)],
+        optimizations: &BTreeMap<String, Vec<u8>>,
         out: &Path,
     ) -> Result<()> {
         let store = out.join("data");
@@ -367,12 +351,17 @@ mod host {
         ] {
             modules.insert(name, keep(&read(&path)?)?);
         }
+        let versions = optimizations
+            .iter()
+            .map(|(version, bundle)| Ok((version, keep(bundle)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let kits = kits
             .iter()
             .map(|(bits, dir)| Ok((bits, kit(dir, &mut keep)?)))
             .collect::<Result<BTreeMap<_, _>>>()?;
-        let kit =
-            serde_json::to_string(&json!({"shell": files, "modules": modules, "kits": kits}))?;
+        let kit = serde_json::to_string(
+            &json!({"shell": files, "modules": modules, "kits": kits, "optimizations": versions}),
+        )?;
         for file in fs::read_dir(&store)? {
             let file = file?;
             if !wanted.contains(&*file.file_name().to_string_lossy()) {
@@ -393,10 +382,12 @@ mod host {
         for dir in [out, &build] {
             fs::copy(web.join("install.js"), dir.join("install.js"))?;
         }
-        // Until a build is committed the site has no game to open.
+        // no game to open until a build is committed
         fs::write(
             out.join("index.html"),
-            "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Factorio</title>\n<meta http-equiv=\"refresh\" content=\"0; url=build/\">\n<a href=\"build/\">Build Factorio from your game files</a>\n",
+            "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Factorio</title>\n\
+             <meta http-equiv=\"refresh\" content=\"0; url=build/\">\n\
+             <a href=\"build/\">Build Factorio from your game files</a>\n",
         )?;
         shell(web, out, &[], &[Vec::new()])
     }
@@ -406,7 +397,6 @@ mod host {
 mod tests {
     use super::*;
 
-    // A module as the linker lays one out: imported memory and functions, addresses as exported globals, and data.
     fn module(imports: &[&str], pages: u8, asm: u8, js: &[u8]) -> Vec<u8> {
         let name = |s: &str| [&[s.len() as u8], s.as_bytes()].concat();
         let section = |id: u8, count: usize, body: Vec<u8>| {

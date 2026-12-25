@@ -13,8 +13,7 @@ abbrev Plan := Nat → Cursor
 noncomputable def word (x : Word) : Val :=
   .scalar ⟨.i64, false, bvZeroExtend 128 x⟩
 
--- One entry per distinct file. A mandatory cut starts a new group.
--- A file exceeding the target is allowed in a fresh pack only.
+-- Only a fresh pack may hold a file above the limit.
 def permitted (a b : Cursor) (size limit : Nat) (cut : Bool) : Prop :=
   b = (a.1+1, size) ∨
   (cut = false ∧ a.2 + size ≤ limit ∧ b = (a.1, a.2 + size))
@@ -29,8 +28,7 @@ def place (fits : Fits) (a : Cursor) (size limit : Nat) (cut : Bool) : Cursor :=
 def layout (fits : Fits) (size limit : Trace) (cut : Nat → Bool) (n : Nat) : Cursor :=
   Nat.rec (motive := fun _ => Cursor) (0,0) (fun i a => place fits a (size i) (limit i) (cut i)) n
 
--- Every earlier end is at or before the new file. Reading any byte at its
--- packed 64-bit position recovers the same pack number and byte offset.
+-- A byte's packed 64-bit position gives back its pack and offset.
 def before (a b : Cursor) : Prop := a.1 < b.1 ∨ (a.1 = b.1 ∧ a.2 ≤ b.2)
 
 def exact (p : Plan) (size : Trace) (i : Nat) : Prop :=

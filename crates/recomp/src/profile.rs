@@ -41,7 +41,7 @@ pub(crate) struct Inline<'a> {
 
 impl<'a> Inline<'a> {
     fn parse(entry: u64, text: &'a str) -> Option<Self> {
-        let header = text.lines().nth(1)?;
+        let header = text.lines().find(|l| !l.starts_with('#'))?;
         if header.starts_with("void f_") {
             return Some(Self {
                 body: text,

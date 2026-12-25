@@ -22,7 +22,6 @@ struct Tm {
     zone: u64,
 }
 
-// Emscripten's struct tm, the same fields with a C long tm_gmtoff and a pointer tm_zone.
 #[repr(C)]
 struct HostTm {
     f: [i32; 9],
@@ -61,8 +60,7 @@ impl From<HostTm> for Tm {
     }
 }
 
-// Emscripten takes the local zone from JS Date: the browser's, or TZ under node. Its zone names are offsets such as
-// "UTC+0100" where glibc reads abbreviations from tzdata.
+// Its zone names are offsets such as "UTC+0100", glibc's are abbreviations.
 unsafe extern "C" {
     fn localtime_r(t: *const i64, tm: *mut HostTm) -> *mut HostTm;
     fn mktime(tm: *mut HostTm) -> i64;
@@ -103,7 +101,7 @@ fn breakdown(t: i64) -> Option<Tm> {
     })
 }
 
-// None outside JS Date's range of 8.64e12 s either side of 1970, where glibc still converts.
+// JS Date ends 8.64e12 s from 1970.
 fn local(t: i64) -> Option<Tm> {
     let mut h = HostTm::from(&Tm::default());
     (!unsafe { localtime_r(&t, &mut h) }.is_null()).then(|| h.into())
@@ -115,10 +113,7 @@ fn to_tm(c: &Ctx, out: u64, tm: Option<Tm>) -> u64 {
             wr(out, tm);
             out
         }
-        None => {
-            set_errno(c, EOVERFLOW);
-            0
-        }
+        None => or(c, Err(EOVERFLOW), 0),
     }
 }
 
@@ -156,7 +151,7 @@ impl Flags {
 
     fn number(&self, out: &mut Vec<u8>, v: i64, digits: usize, default_pad: u8) {
         let pad = if self.pad == 0 { default_pad } else { self.pad };
-        // glibc's '-' drops the default width but still space-pads to an explicit one.
+        // glibc's '-' still pads with spaces to an explicit width.
         let width = match (pad, self.width) {
             (b'-', w) => w.unwrap_or(0),
             (_, w) => w.map_or(digits, |w| w.max(digits)),
@@ -176,7 +171,7 @@ impl Flags {
     }
 }
 
-// glibc's names of a field out of range are "?"
+// glibc's name for a field out of range
 fn name(base: usize, v: i32, n: i32) -> &'static [u8] {
     match (0..n).contains(&v) {
         true => time_str(base + v as usize),
@@ -184,7 +179,6 @@ fn name(base: usize, v: i32, n: i32) -> &'static [u8] {
     }
 }
 
-// Widths stop at max, the room that every longer output overflows.
 fn ftime(fmt: &[u8], tm: &Tm, out: &mut Vec<u8>, max: usize) {
     let year = tm.year as i64 + 1900;
     let hour12 = match tm.hour {
@@ -223,9 +217,7 @@ fn ftime(fmt: &[u8], tm: &Tm, out: &mut Vec<u8>, max: usize) {
         }
         let modifier = fmt.get(i).copied().filter(|m| matches!(m, b'E' | b'O'));
         i += modifier.is_some() as usize;
-        // glibc prints back, padded, a conversion it does not know, one with a modifier it rejects, or the end of
-        // the format inside one: from the last '%', which for a rejected %O% is the conversion itself. Its %b and %h
-        // apply '#' before rejecting E.
+        // glibc prints a conversion it does not know back, padded, from the last '%'.
         let bad = |out: &mut Vec<u8>, end: usize, upper: bool| {
             let from = fmt[..end].iter().rposition(|&b| b == b'%').unwrap_or(start);
             let fl = Flags {
@@ -292,7 +284,7 @@ fn ftime(fmt: &[u8], tm: &Tm, out: &mut Vec<u8>, max: usize) {
                 &time_str(AM + (tm.hour >= 12) as usize).to_ascii_lowercase(),
                 false,
             ),
-            // An unnamed zone is the local one, as though strftime called tzset.
+            // as though strftime called tzset
             b'Z' => {
                 let zone = match (tm.zone, tm.isdst) {
                     (z @ 1.., _) if rd::<u8>(z) != 0 => cstr(z),
@@ -336,13 +328,13 @@ fn ftime(fmt: &[u8], tm: &Tm, out: &mut Vec<u8>, max: usize) {
                 2,
                 b'0',
             ),
-            // glibc reads the fields as local time, whichever zone they came from, and pads only to the width
+            // glibc reads the fields as local time, whatever their zone.
             b's' => {
                 let t = unsafe { mktime(&mut tm.into()) };
                 fl.text(out, alloc::format!("{t}").as_bytes(), false)
             }
             b'z' if tm.isdst < 0 => {}
-            // glibc pads the sign to the full width, then the number again, from tm_gmtoff cut to an int
+            // glibc pads the sign to the full width, then the number again.
             b'z' => {
                 let off = tm.gmtoff as i32;
                 fl.text(out, if off < 0 { b"-" } else { b"+" }, false);
@@ -543,7 +535,7 @@ mod tests {
             let mut tm = Tm::default();
             unsafe { gmtime_r(&secs, &mut tm) };
             tm.gmtoff = (r.next() % 100_000) as i64 - 50_000;
-            // glibc names an unnamed zone from tzname, which its localtime_r in other tests rewrites
+            // glibc takes tzname, which other tests rewrite.
             tm.isdst = (r.next() % 5) as i32 - 1;
             if !matches!(tm.isdst, 0 | 1) {
                 tm.zone = [tm.zone, 0, addr(c"".as_ptr())][(r.next() % 3) as usize];

@@ -1,0 +1,11 @@
+tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions"]
+[functions]
+_ZN8Inserter6updateEv = "02f0ec356747d651d3bc69f9518566c0970d2da5f446f24d095600efeb837b88"
+
+[[edit]]
+at = 0x26c
+insert = "axis.h"
+
+[[edit]]
+at = 0x358
+insert = "phase_y: "

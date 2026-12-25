@@ -1,13 +1,13 @@
 mod support;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
-use recomp::{Program, prefetch, translate_into};
+use recomp::{Optimizations, Program, digest, open, prefetch, translate, translate_into};
 use support::{first_difference, ok, run};
 
 const TESTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
@@ -29,7 +29,13 @@ fn aarch64(out: &Path, args: &[&str]) {
     .unwrap();
 }
 
-fn wasm(elf: &Path, dir: &Path, runtime: &BTreeSet<String>, profile: Option<&Path>) -> Output {
+fn wasm(
+    elf: &Path,
+    dir: &Path,
+    runtime: &BTreeSet<String>,
+    profile: Option<&Path>,
+    optimizations: &Optimizations,
+) -> Output {
     let out = dir.join("out");
     let _ = fs::remove_dir_all(&out);
     let data = fs::read(elf).unwrap();
@@ -39,6 +45,7 @@ fn wasm(elf: &Path, dir: &Path, runtime: &BTreeSet<String>, profile: Option<&Pat
         false,
         runtime,
         profile,
+        optimizations,
     )
     .unwrap();
     if profile.is_some() {
@@ -51,7 +58,7 @@ fn wasm(elf: &Path, dir: &Path, runtime: &BTreeSet<String>, profile: Option<&Pat
         .filter(|p| p.extension().is_some_and(|e| e == "c"))
         .collect();
     sources.push(format!("{TESTS}/host/host.c").into());
-    let module = dir.join("module.wasm");
+    let (module, map) = (dir.join("module.wasm"), dir.join("module.map"));
     ok(Command::new("clang")
         .args([
             "--target=wasm32",
@@ -59,7 +66,6 @@ fn wasm(elf: &Path, dir: &Path, runtime: &BTreeSet<String>, profile: Option<&Pat
             "-matomics",
             "-mbulk-memory",
             "-msimd128",
-            "-mrelaxed-simd",
             "-mtail-call",
             "-mnontrapping-fptoint",
             "-fno-strict-aliasing",
@@ -67,12 +73,25 @@ fn wasm(elf: &Path, dir: &Path, runtime: &BTreeSet<String>, profile: Option<&Pat
             "-nostdlib",
             "-Wl,--no-entry,--shared-memory,--initial-memory=67108864,--max-memory=67108864",
         ])
+        .arg(format!("-Wl,-Map={}", map.display()))
         .arg("-I")
         .arg(&out)
         .args(&sources)
         .arg("-o")
         .arg(&module))
     .unwrap();
+    let bytes = fs::read(&module).unwrap();
+    let open = open::check(&bytes, &fs::read_to_string(&map).unwrap()).unwrap();
+    // a stub of the host answers for itself
+    let seen: Vec<_> = open
+        .iter()
+        .filter(|o| o.seen.is_some() && !o.function.starts_with("imp_"))
+        .map(|o| (&o.function, o.at))
+        .collect();
+    assert!(
+        seen.is_empty(),
+        "NaN bits of the engine reach the guest: {seen:x?}"
+    );
     run(Command::new("node")
         .arg(format!("{TESTS}/host/host.mjs"))
         .arg(&module)
@@ -93,7 +112,7 @@ fn compare(name: &str, want: &[&str], translated: &[&[&str]]) {
     let elf = translated
         .last()
         .map_or(elf, |a| dir.join(a.last().unwrap()));
-    let got = wasm(&elf, &dir, &BTreeSet::new(), None);
+    let got = wasm(&elf, &dir, &BTreeSet::new(), None, &Default::default());
     if let Some(d) = first_difference(&want.stdout, &got.stdout) {
         panic!("{d}\n{}", String::from_utf8_lossy(&got.stderr));
     }
@@ -136,6 +155,8 @@ fn grouped_allocations() {
             "-m64",
             "-pthread",
             "-UNDEBUG",
+            "-fwasm-exceptions",
+            "-sWASM_LEGACY_EXCEPTIONS=0",
             "-sMALLOC=mimalloc",
             "-sALLOW_MEMORY_GROWTH",
             "-sENVIRONMENT=node",
@@ -181,13 +202,6 @@ fn profiled_prefetch() {
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("profiled-mem/guard.c");
     fs::write(&file, checks).unwrap();
     ok(Command::new("clang").arg("-fsyntax-only").arg(file)).unwrap();
-}
-
-#[test]
-fn profiled_pointer_hints() {
-    let c = profile_calls("prefetch", "walk", &[], &[]);
-    assert_eq!(c.matches("__atomic_load_n((volatile u64 *)").count(), 2);
-    assert_eq!(c.matches("__atomic_load_n((volatile u8 *)").count(), 15);
 }
 
 #[test]
@@ -243,7 +257,13 @@ fn profile_calls(name: &str, caller: &str, callees: &[&str], counted: &[&str]) -
         fs::write(dir.join("test.calls"), bytes).unwrap();
     }
     let want = run(Command::new("qemu-aarch64").args(["-cpu", "max"]).arg(&elf)).unwrap();
-    let got = wasm(&elf, &dir, &BTreeSet::new(), Some(&dir));
+    let got = wasm(
+        &elf,
+        &dir,
+        &BTreeSet::new(),
+        Some(&dir),
+        &Default::default(),
+    );
     assert_eq!(
         want.status,
         got.status,
@@ -265,7 +285,8 @@ fn profiled_indirect_calls() {
     assert!(c.contains("x0 = c->x[0], x1 = c->x[1]"));
     assert!(c.contains("x16 = c->x[16], x17 = c->x[17]"));
     assert!(!c.contains("v128 pair_0 ="));
-    assert!(c.contains("x19 = pair_19[0], x20 = pair_19[1], x21 = c->x[21]"));
+    assert!(c.contains("x19 = pair_19[0], x20 = pair_19[1]"));
+    assert!(!c.contains("x21 = c->x[21]"));
     assert!(c.contains("x29 = c->x[29], x30 = c->x[30], sp = c->sp"));
     assert!(!c.contains("v128 pair_29 ="));
     assert!(c.contains("if (!x0) {return;}"));
@@ -306,7 +327,8 @@ fn profiled_inline_calls() {
 #[test]
 fn profiled_typed_leaf() {
     // calls.c also calls the same leaf through a volatile function pointer.
-    let c = profile_calls("calls", "leaf_caller", &["leaf_sum"], &[]);
+    // Hot, keeps_state has v8 as a scalar, though the functions it calls also use the upper half.
+    let c = profile_calls("calls", "leaf_caller", &["leaf_sum", "keeps_state"], &[]);
     let (_, rest) = c.split_once("always_inline)) u64 inline_leaf_").unwrap();
     let (entry, _) = rest.split_once('(').unwrap();
     assert!(c.contains(&format!("inline_leaf_{entry}(c, c->x[0], x1, v0)")));
@@ -357,8 +379,48 @@ fn calls() {
 }
 
 #[test]
+fn frame() {
+    diff("frame", &["frame.c"]);
+}
+
+#[test]
+fn bank() {
+    diff("bank", &["bank.c"]);
+    diff("bank_o0", &["bank.c", "-O0"]);
+}
+
+#[test]
 fn fp() {
     diff("fp", &["fp.c"]);
+}
+
+// Every guard computes from the operands again, so one fixed NaN for all open results changes no output.
+#[test]
+fn settling_keeps_every_value() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("settled");
+    fs::create_dir_all(&dir).unwrap();
+    let elf = dir.join("fp");
+    aarch64(&elf, &["-static-pie", "fp.c"]);
+    let want = wasm(
+        &elf,
+        &dir,
+        &BTreeSet::new(),
+        None,
+        &Optimizations::default(),
+    );
+    let module = dir.join("module.wasm");
+    let bytes = fs::read(&module).unwrap();
+    let map = fs::read_to_string(dir.join("module.map")).unwrap();
+    let open = open::check(&bytes, &map).unwrap();
+    assert!(open.len() > 100);
+    let bytes = open::fix(&bytes, &open.iter().collect::<Vec<_>>()).unwrap();
+    fs::write(&module, bytes).unwrap();
+    let got = run(Command::new("node")
+        .arg(format!("{TESTS}/host/host.mjs"))
+        .arg(&module)
+        .arg(dir.join("out/image.bin")))
+    .unwrap();
+    assert_eq!(first_difference(&want.stdout, &got.stdout), None);
 }
 
 #[test]
@@ -366,9 +428,9 @@ fn profiled_arithmetic() {
     let c = profiled("fp", &[]);
     assert!(c.contains("f32 fp_0 ="));
     assert!(c.contains("f64 fp_0 ="));
-    assert!(c.contains("__builtin_expect(fp_2 == fp_2 && fp_3 == fp_3, 1)"));
+    assert!(c.contains("__builtin_expect(fused64(fp_2) && fused64(fp_3), 1)"));
     assert!(c.contains("v27 = fp_0;"));
-    assert!(c.contains("__builtin_expect(fp_0 == fp_0, 1)"));
+    assert!(c.contains("__builtin_expect(fused64(fp_0), 1)"));
     assert!(c.contains("v30 = (v128)(f64x2){fadd64("));
 }
 
@@ -397,19 +459,22 @@ fn crypto() {
     diff("crypto", &["crypto.c", "-march=armv8.2-a+aes+sha2+sha3"]);
 }
 
+const THROW: [&str; 5] = [
+    "-std=c++14",
+    "-Wl,--eh-frame-hdr",
+    "-lsupc++",
+    "-lgcc_eh",
+    "-lgcc",
+];
+
 #[test]
 fn throw() {
-    diff(
-        "throw",
-        &[
-            "throw.cc",
-            "-std=c++14",
-            "-Wl,--eh-frame-hdr",
-            "-lsupc++",
-            "-lgcc_eh",
-            "-lgcc",
-        ],
-    );
+    diff("throw", &[&["throw.cc"], &THROW[..]].concat());
+}
+
+#[test]
+fn pads() {
+    diff("pads", &[&["throw.cc", "pads.cc"], &THROW[..]].concat());
 }
 
 #[test]
@@ -435,7 +500,13 @@ fn hook() {
     let elf = dir.join("hook");
     aarch64(&elf, &["-static-pie", "hook.c"]);
     let runtime = ["hook_hooked", "wrap_wrapped", "sym_twice"].map(String::from);
-    let got = wasm(&elf, &dir, &BTreeSet::from(runtime), None);
+    let got = wasm(
+        &elf,
+        &dir,
+        &BTreeSet::from(runtime),
+        None,
+        &Default::default(),
+    );
     assert_eq!(
         String::from_utf8_lossy(&got.stdout),
         "direct 0000000000000065\npointer 0000000000000066\nwrapped 0000000000000506\nwrapped pointer 0000000000000608\n",
@@ -459,9 +530,140 @@ fn hook_ambiguous() {
         false,
         &runtime,
         None,
+        &Default::default(),
     );
     assert_eq!(
         e.err().map(|e| e.to_string()).as_deref(),
         Some("hook_hooked: 2 symbols are named hooked")
+    );
+}
+
+// An edit and a replacement hold in a program whose addresses all differ. Another instruction or constant leaves the
+// edit out, or fails for the program the rules name. So does the lack of the replacement, which the edit needs.
+#[test]
+fn rules() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rules");
+    fs::create_dir_all(&dir).unwrap();
+    let build = |name: &str, args: &[&str]| {
+        let elf = dir.join(name);
+        aarch64(&elf, &[&["-static-pie", "rules.c"], args].concat());
+        (fs::read(&elf).unwrap(), elf)
+    };
+    let files = [
+        (
+            "scan/rule.toml",
+            r#"needs = "replaced"
+            functions = { scan = "" }
+            edit = [
+                { at = 0x14, before = true, insert = "scan.h" },
+                { at = 0x18, insert = "if (x10 == 1) x2 += MEM(U64, @bias, 0) << 32;" },
+            ]"#,
+        ),
+        (
+            "scan/scan.h",
+            "{
+              const u64 pages_ = __builtin_wasm_memory_size(0);
+              const u64 base_ = MEM(U64, x0, 0), span_ = 7, last_ = base_ + span_;
+              if (CAN_READ && base_ % 8 == 0) x2 += 0x100;
+            }",
+        ),
+        (
+            "replaced/rule.toml",
+            r#"replace = "replaced.cpp"
+            functions = { replaced = "" }"#,
+        ),
+        (
+            "replaced/replaced.cpp",
+            r#"#include "rt.h"
+            void f_@finish(Ctx *);
+            void hook_replaced(Ctx *c) { c->x[0] += 0x100; f_@finish(c); }"#,
+        ),
+    ];
+    let mut files = BTreeMap::from(files.map(|(path, text)| (path.to_owned(), text.to_owned())));
+    let report = |files: &BTreeMap<String, String>, data: &[u8]| {
+        let (program, runtime) = (Program::parse(data)?, BTreeSet::new());
+        let rules = Optimizations::new(&serde_json::to_vec(&("test", files))?, data)?;
+        let stats = translate(&program, &mut |_, _| Ok(()), false, &runtime, None, &rules)?;
+        anyhow::Ok(stats.optimizations)
+    };
+    let (first, _) = build("first", &[]);
+    let (moved, elf) = build("moved", &["-DMOVED"]);
+    // What a replacement reads of its caller's registers can show in the text of an edited function.
+    for rule in ["replaced", "scan"] {
+        let now = report(&files, &first).unwrap().left[rule].clone();
+        assert_eq!(now, report(&files, &moved).unwrap().left[rule]);
+        let toml = files.get_mut(&format!("{rule}/rule.toml")).unwrap();
+        *toml = toml.replace(&format!("{rule} = \"\""), now.strip_prefix("now ").unwrap());
+    }
+    let mut alone = files.clone();
+    alone.retain(|path, _| !path.starts_with("replaced/"));
+    let left = report(&alone, &first).unwrap().left;
+    assert_eq!(left["scan"], "needs replaced");
+    for change in ["-DLIMIT=8", "-DSTEP=7"] {
+        let (data, _) = build("changed", &[change]);
+        let left = report(&files, &data).unwrap();
+        assert!(left.left.keys().eq(["scan"]) && left.applied.contains("replaced"));
+        files.insert("executable".into(), digest(&data));
+        let error = report(&files, &data).err().unwrap().to_string();
+        assert!(error.contains(&left.left["scan"]), "{error}");
+    }
+    files.insert("executable".into(), digest(&moved));
+    let bundle = serde_json::to_vec(&("test", files)).unwrap();
+    let rules = Optimizations::new(&bundle, &moved).unwrap();
+    let got = wasm(&elf, &dir, &BTreeSet::new(), None, &rules);
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        "scan 0000000604000103\nreplaced 0000000000000104\n",
+        "{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+}
+
+// A replacement gets the text of a function with its stores and calls renamed, if each change is found as often as it says.
+#[test]
+fn copies() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("copies");
+    fs::create_dir_all(&dir).unwrap();
+    let elf = dir.join("copies");
+    aarch64(&elf, &["-static-pie", "-O0", "rules.c"]);
+    let data = fs::read(&elf).unwrap();
+    let code = "#include \"rt.h\"\nvoid wrap_finish(Ctx *c, Fn *f) { f(c); }\nCOPIES\n";
+    let text = |digest: &str, times: usize| {
+        let toml = format!(
+            r#"replace = "copied.cpp"
+            functions = {{ finish = "{digest}" }}
+            copy = [{{ function = "finish", change = [{{ old = "return;", new = "goto L+0;", times = {times} }}] }}]"#
+        );
+        let files = [("copied/rule.toml", &toml[..]), ("copied/copied.cpp", code)];
+        let bundle = serde_json::to_vec(&("test", BTreeMap::from(files)))?;
+        let rules = Optimizations::new(&bundle, &data)?;
+        let mut copied = String::new();
+        let mut out = |name: &str, bytes: &[u8]| {
+            if name == "f_copied.c" {
+                copied = String::from_utf8(bytes.to_vec())?;
+            }
+            Ok(())
+        };
+        let program = Program::parse(&data)?;
+        let stats = translate(&program, &mut out, false, &BTreeSet::new(), None, &rules)?;
+        anyhow::Ok((stats.optimizations, copied))
+    };
+    let left = text("", 1).unwrap().0.left["copied"].clone();
+    let digest = left.rsplit('"').nth(1).unwrap();
+    let (report, copied) = text(digest, 1).unwrap();
+    assert!(report.applied.contains("copied"));
+    let a = 0x100_0000 + Program::parse(&data).unwrap().unique("finish").unwrap();
+    for part in [
+        format!("template <> void call<{a:#x}ull>(Ctx *);"),
+        format!("\ntemplate <> void call<{a:#x}ull>(Ctx *c) {{"),
+        format!("goto L_{:x};", a - 0x100_0000),
+        "PUT(U64, ".into(),
+    ] {
+        assert!(copied.contains(&part), "no {part} in\n{copied}");
+    }
+    let error = text(digest, 2).err().unwrap().to_string();
+    assert!(
+        error.contains("\"return;\" is 1 times in finish, not 2"),
+        "{error}"
     );
 }

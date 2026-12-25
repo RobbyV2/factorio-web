@@ -1,0 +1,7 @@
+tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "skips-work"]
+[functions]
+_ZN7Surface6updateEv = "327cf641e5188faee2372083877b6b8daf57da7ad5f320f0a77beef43bf45341"
+
+[[edit]]
+at = 0x2e80
+insert = "rows.h"

@@ -1,7 +1,6 @@
-// The worker can activate when the last window closes, even midway through a multi-GB
-// download. Keep serving the committed build until install.js publishes its replacement.
+// It can activate during a download: serve the old build until install.js publishes the new one.
 importScripts('install.js');
-// A shared Memory64 with a 16 GiB maximum. Validate the type without reserving the memory.
+// A shared memory of 16 GiB validates only with Memory64.
 const memory64 = WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 6, 1, 7, 0, 128, 128, 16]));
 shell.push(...(memory64 && modules[1] ? modules[1] : modules[0]));
 const scope = self.registration.scope;
@@ -20,7 +19,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(respond(e.request));
 });
 
-// Install only the shell here. Large game packs are resumable outside the worker's install timeout.
+// Game packs would outlast the worker's install timeout.
 async function install() {
   const cache = await caches.open(site);
   const progress = new BroadcastChannel('install');

@@ -23,7 +23,7 @@ static void put(const char *path, const char *s) {
   fclose(f);
 }
 
-// Raw writes to the stream's fd land before whatever the stream still holds.
+// A raw write lands before what the stream still holds.
 static void buffering(void) {
   const int modes[] = {_IOFBF, _IOLBF, _IONBF};
   for (int i = 0; i < 3; i++) {
@@ -71,7 +71,6 @@ static void buffering(void) {
   fclose(b);
 }
 
-// Size of a file and where the raw write marked R landed among the stream's output
 static void marked(const char *path) {
   static char b[20000];
   int fd = open(path, O_RDONLY);
@@ -81,8 +80,6 @@ static void marked(const char *path) {
   printf("%s size %zd R@%td\n", path, n, r ? r - b : -1);
 }
 
-// When output reaches the file: buffer changes with output pending, printf's pieces, buffers under 128 bytes and a
-// device that refuses writes.
 static void flushing(void) {
   FILE *f = fopen("pending", "w");
   fputs("pending", f);
@@ -238,7 +235,7 @@ static void reading(void) {
   printf("partial items %zu eof %d tell %lld\n", fread(back, 4, 5, f), feof(f), (long long)ftello64(f));
   fclose(f);
 
-  // End of file sticks for buffered reads only: a read of a block or more tries the file again.
+  // End of file sticks for buffered reads only.
   f = fopen("data", "r");
   printf("whole %zu", fread(back, 1, sizeof back, f));
   printf(" then %zu eof %d\n", fread(back, 1, 1, f), feof(f));
@@ -251,7 +248,6 @@ static void reading(void) {
   printf("getc after clearerr %d\n", getc(f));
   fclose(f);
 
-  // A closed stream hands back its read-ahead; a seek to the current position after ungetc drops the pushback.
   fd = open("data", O_RDONLY);
   int keep = fcntl(fd, F_DUPFD, 0);
   f = fdopen(fd, "r");
@@ -314,7 +310,7 @@ static void standard(void) {
   fprintf(stderr, "stderr ");
   write(2, "[raw stderr]\n", 13);
   fputs("fputs\n", stderr);
-  // reading a line-buffered stream first writes out a line-buffered stdout
+  // Reading first writes out a line-buffered stdout.
   setvbuf(stdout, NULL, _IOLBF, 0);
   printf("prompt ");
   FILE *f = fopen("data", "r");

@@ -1,24 +1,11 @@
-// The browser's file system for the game: its read-only data at /usr/share/factorio (the Linux install location,
-// so the game finds it without a config file) and its home directory, /home/web_user (Emscripten's HOME), both in
-// OPFS. files.js lists each tree once, at mount, with file sizes and modification times, and serves each backend's
-// calls on the backend's proxy thread: lookups, stat and listings never wait for the network or OPFS.
-//
-// data.txt names the pack and byte offset for every file. Installed packs are
-// ready at mount. During installation, only a read of a missing pack waits.
-//
-// The home is the OPFS directory web_user. Its times survive a reload, which the game's Continue button and save list
-// sort by. A file's contents go through a sync access handle while the game has it open for writing. Every change
-// reaches OPFS before its call returns and a closed file is flushed to disk, so a reload or crash keeps what the game
-// finished writing. Directories made in the game's scratch directory, .factorio/temp, live in memory instead: a new
-// game, a load and each of the main menu's background scenes write and delete up to 300 files and directories in
-// them, and Firefox commits each OPFS entry change and each sync access handle's open and close to disk (25-70 ms).
-// Moves between them and OPFS fail with EXDEV. Files directly in .factorio/temp, such as a multiplayer map download,
-// stay in OPFS, out of wasm memory.
+// The game's data and home directory in OPFS, through files.js
 #include <emscripten/html5.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -37,12 +24,12 @@
 #include "thread_utils.h"
 #include "wasmfs.h"
 
-// Calls taking a proxying context answer through their last argument: 0 or a result, or a negative errno.
+// They answer through the last argument, errors as a negative errno.
 extern "C" {
 void _data_list(em_proxying_ctx* ctx, char** list, int* out);
 void _data_open(em_proxying_ctx* ctx, uint32_t pack, int* out);
 ssize_t _data_read(uint8_t* buf, size_t len, uint32_t pack, uint32_t offset);
-uint32_t _data_sample(const uint8_t* source, uint32_t length, uint8_t* dest, uint32_t size);
+void _data_sample(em_proxying_ctx* ctx, const uint8_t* source, uint32_t length, uint8_t* dest, uint32_t size, int* out);
 void _home_list(em_proxying_ctx* ctx, char** list, int* out);
 void _home_insert(em_proxying_ctx* ctx, uint32_t parent, const char* name, bool dir, int* out);
 void _home_remove(em_proxying_ctx* ctx, uint32_t parent, const char* name, int* out);
@@ -67,7 +54,7 @@ int ask(ProxyWorker& proxy, auto call, auto... args) {
   return out;
 }
 
-// WASMFS creates files and symlinks without checking the directory's write permission.
+// WASMFS does not check the directory's write permission.
 struct Dir : MemoryDirectory {
   using MemoryDirectory::insertChild;
   using MemoryDirectory::MemoryDirectory;
@@ -75,8 +62,7 @@ struct Dir : MemoryDirectory {
   std::shared_ptr<Symlink> insertSymlink(const std::string&, const std::string&) override { return nullptr; }
 };
 
-// A file of a listed tree. Its time stays the same on every launch, for caches the game keys on the data's times and
-// for the save list, which sorts by the home's.
+// The game's caches and save list go by its time.
 class ListedFile : public DataFile {
 protected:
   off_t size;
@@ -85,7 +71,7 @@ protected:
   off_t getSize() override { return size; }
 
 public:
-  uint32_t id; // what files.js knows the file by
+  uint32_t id;
 
   ListedFile(mode_t mode, backend_t backend, uint32_t id, off_t size, double time, ProxyWorker& proxy)
     : DataFile(mode, backend), size(size), proxy(proxy), id(id) {
@@ -93,15 +79,12 @@ public:
   }
 };
 
-// A backend whose tree files.js lists once, at mount, a line per entry: "path/" for a directory, parents first, and
-// "position size mtime path" for a file, mtime in milliseconds. A malformed line, or one in a missing directory, is left
-// out with a message.
+// lines: "path/", parents first, or "position size mtime path"
 template <class D> class Tree : public Backend {
 protected:
   ProxyWorker proxy;
   std::shared_ptr<D> root;
 
-  // `dir` and `file` make the entry of a line, counted from 1.
   int load(void (*list)(em_proxying_ctx*, char**, int*), auto dir, auto file) {
     char* text = nullptr;
     if (int err = ask(proxy, list, &text)) {
@@ -144,10 +127,15 @@ protected:
 
 public:
   std::shared_ptr<DataFile> createFile(mode_t) override { return nullptr; }
-  // Called once, by the mount: the directory it creates is the listed tree.
   std::shared_ptr<Directory> createDirectory(mode_t) override { return root; }
   std::shared_ptr<Symlink> createSymlink(std::string) override { return nullptr; }
 };
+
+struct {
+  std::atomic<uint8_t*> bytes;
+  std::atomic<int> readers;
+} heldPacks[64];
+std::atomic<uint32_t> packReached;
 
 class GameFile : public ListedFile {
   uint32_t start;
@@ -158,8 +146,22 @@ class GameFile : public ListedFile {
     if (!len || offset >= size) {
       return 0;
     }
+    len = std::min<off_t>(len, size - offset);
+    if (id < std::size(heldPacks)) {
+      packReached = std::max<uint32_t>(packReached, id);
+      auto& [bytes, readers] = heldPacks[id];
+      readers++;
+      const uint8_t* from = bytes;
+      if (from) {
+        memcpy(buf, from + start + offset, len);
+      }
+      readers--;
+      if (from) {
+        return len;
+      }
+    }
     ssize_t n;
-    auto read = [&] { n = _data_read(buf, std::min<off_t>(len, size - offset), id, start + offset); };
+    auto read = [&] { n = _data_read(buf, len, id, start + offset); };
     proxy(read);
     if (n == -EAGAIN) {
       if (int err = ask(proxy, _data_open, id)) {
@@ -195,8 +197,7 @@ public:
 
 constexpr const char* scratch[] = {".factorio", "temp"};
 
-// Its id, as a home directory's, is its line of the listing, or its place among later creations. Reads of a file
-// opened only for reading come from a snapshot of it, which costs no commit in Firefox.
+// A snapshot costs no commit in Firefox. Large files go through a read-only handle.
 class HomeFile : public ListedFile {
   int opens = 0;
 
@@ -227,7 +228,7 @@ class HomeFile : public ListedFile {
     size = n > 0 ? std::max<off_t>(size, offset + n) : size;
     return n;
   }
-  // truncate() reaches a closed file, which needs a handle for the call.
+  // truncate() reaches closed files.
   int setSize(off_t to) override {
     if (int err = open(O_RDWR)) {
       return err;
@@ -247,20 +248,18 @@ class HomeFile : public ListedFile {
   }
 
 public:
-  bool writable = false; // with a sync access handle open, under which OPFS neither moves nor removes the file
+  bool writable = false; // OPFS neither moves nor removes a file with an open handle
 
   HomeFile(backend_t backend, uint32_t id, off_t size, double time, ProxyWorker& proxy)
     : ListedFile(S_IRUGO | S_IWUGO, backend, id, size, time, proxy) {}
 };
 
-// The listing is line based, so names with a newline are refused: creating one fails with EIO (WASMFS's errno for
-// any failed creation), moving onto one with EINVAL.
+// A newline would split a line of the listing.
 struct HomeDir : Dir {
   uint32_t id;
-  int depth; // how many leading names of the scratch path lead here, or -1
+  int depth; // leading names of the scratch path, or -1
   ProxyWorker& proxy;
 
-  // A directory move's OPFS calls to undo, should it fail, or to finish it.
   struct Steps {
     std::vector<std::function<int()>> undo, finish;
   };
@@ -274,8 +273,7 @@ struct HomeDir : Dir {
   static uint32_t idOf(const std::shared_ptr<File>& file) {
     return file->is<DataFile>() ? file->cast<HomeFile>()->id : file->cast<HomeDir>()->id;
   }
-  // 0, or why OPFS cannot move the entry: it, or an entry under it, is in another backend or open for writing. Every
-  // entry checked stays locked in `held`, so none opens or closes before the move ends.
+  // Checked entries stay locked until the move ends.
   int movable(const std::shared_ptr<File>& file, std::vector<File::Handle>& held) {
     if (file->getBackend() != getBackend()) {
       return -EXDEV;
@@ -296,10 +294,7 @@ struct HomeDir : Dir {
   int insert(uint32_t parent, const std::string& name, bool dir) {
     return name.find('\n') == name.npos ? ask(proxy, _home_insert, parent, name.c_str(), dir) : -EINVAL;
   }
-  // OPFS moves files only (Chromium has no directory move, and Firefox's leaves the handles of the files inside at
-  // the old path), so a directory, entry `old` of OPFS directory `from`, moves as the directory `to` filled file by
-  // file, and the emptied old directories go once every file has moved: a crash leaves each file under the old or the
-  // new path.
+  // OPFS moves files only. A crash leaves each under its old or its new path.
   int moveDir(HomeDir& dir, uint32_t from, const std::string& old, int to, Steps& steps) {
     if (to < 0) {
       return to;
@@ -360,7 +355,7 @@ struct HomeDir : Dir {
     int err = child && child->getBackend() == getBackend() ? ask(proxy, _home_remove, id, name.c_str()) : 0;
     return err ? err : MemoryDirectory::removeChild(name);
   }
-  // A replaced directory is empty (WASMFS checks) and becomes the moved one's new directory.
+  // WASMFS has checked that a replaced directory is empty.
   int move(const std::string& name, const std::shared_ptr<File>& file, const std::shared_ptr<File>& replaced) {
     std::vector<File::Handle> held;
     int err = name.find('\n') == name.npos ? movable(file, held) : -EINVAL;
@@ -391,7 +386,6 @@ struct HomeDir : Dir {
     }
     return err;
   }
-  // A memory directory in .factorio/temp moves only in memory.
   int insertMove(const std::string& name, std::shared_ptr<File> file) override {
     bool memory = depth == int(std::size(scratch)) && file->getBackend() != getBackend();
     if (int err = memory ? 0 : move(name, file, getChild(name))) {
@@ -417,7 +411,6 @@ public:
   }
 };
 
-// Lists a tree, then mounts it at `path`, making the directories above it.
 template <class T> int mount(const char* path, mode_t mode) {
   auto tree = std::make_unique<T>();
   if (int err = tree->load()) {
@@ -431,17 +424,37 @@ template <class T> int mount(const char* path, mode_t mode) {
   return wasmfs_create_directory(path, mode, wasmFS.addBackend(std::move(tree)));
 }
 
-} // namespace
-} // namespace wasmfs
-
-// The same worker owns the read-only handles for both halves of a cache hit.
-extern "C" uint32_t web_sample(const uint8_t* source, uint32_t length, uint8_t* dest, uint32_t size) {
-  uint32_t bytes = 0;
-  (*wasmfs::dataWorker)([&] { bytes = _data_sample(source, length, dest, size); });
-  return bytes;
+}
 }
 
-// Runs on a thread other than the browser's main thread, before the game starts. Returns 0 or a negative errno.
+extern "C" uint32_t web_sample(const uint8_t* source, uint32_t length, uint8_t* dest, uint32_t size) {
+  return std::max(wasmfs::ask(*wasmfs::dataWorker, _data_sample, source, length, dest, size), 0);
+}
+
+extern "C" uint32_t data_reached(void) { return wasmfs::packReached; }
+
+extern "C" void data_hold(uint32_t pack, uint8_t* bytes) {
+  auto& held = wasmfs::heldPacks[pack];
+  uint8_t* old = held.bytes.exchange(bytes);
+  while (held.readers) {
+    sched_yield();
+  }
+  free(old);
+}
+
+extern "C" int data_spare(void) {
+  wasmfs::packReached = -1; // stops the reader ahead
+  int any = 0;
+  for (uint32_t pack = 0; pack < std::size(wasmfs::heldPacks); pack++) {
+    if (wasmfs::heldPacks[pack].bytes) {
+      data_hold(pack, nullptr);
+      any = 1;
+    }
+  }
+  return any;
+}
+
+// not for the browser's main thread
 extern "C" int web_mount(void) {
   int err = wasmfs::mount<wasmfs::Data>("/usr/share/factorio", 0555);
   return err ? err : wasmfs::mount<wasmfs::Home>("/home/web_user", 0777);

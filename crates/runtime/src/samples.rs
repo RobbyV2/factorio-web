@@ -6,8 +6,7 @@ const BLOCK: usize = 256;
 pub(crate) const RING: u64 = 128 << 10;
 const BYTES: usize = COUNT * 2 * BLOCK;
 
-// Memory-backed adapters never access the streaming ring. Interleave their
-// two live ends at the original displacement, including padding and locks.
+// Two live ends interleaved at their original distance
 #[repr(C, align(16))]
 struct Arena([u8; BYTES]);
 static mut ARENA: MaybeUninit<Arena> = MaybeUninit::uninit();

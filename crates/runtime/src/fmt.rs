@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::iter::repeat_n;
 use core::mem::replace;
 
-// printf's ll (and w64) is both l and L: a wide character or string, a long double
+// ll is both l and L: wide text, long double
 #[derive(Clone, Copy, PartialEq)]
 enum Len {
     Char,
@@ -77,7 +77,7 @@ fn to_base(mut v: u64, base: u64, upper: bool) -> Vec<u8> {
     d
 }
 
-// Rounds the exact digits to `keep` digits, half to even; p is the decimal point position.
+// half to even
 fn round(d: &[u8], p: i32, keep: i32) -> (Vec<u8>, i32) {
     let k = match keep {
         ..0 => return (Vec::new(), p),
@@ -237,8 +237,7 @@ fn float(out: &mut Vec<u8>, sp: &Spec, bits: u128, f: Float, conv: u8) {
         }
         Kind::Num(m, e) => (m, e),
     };
-    // Only the numbered pass left-justifies with '0' still set (from a negative width argument): glibc then pads %f, %e
-    // and %g with zeros on the right and %a not at all.
+    // glibc pads left-justified %f, %e and %g with zeros on the right, %a not at all.
     if conv | 0x20 == b'a' {
         let prefix: &[u8] = match (neg, sp.plus, sp.space, upper) {
             (true, .., false) => b"-0x",
@@ -273,7 +272,7 @@ fn float(out: &mut Vec<u8>, sp: &Spec, bits: u128, f: Float, conv: u8) {
                 true => 0,
                 false => round(&d, p, prec as i32).1 - 1,
             };
-            // glibc keeps the zero fraction width of the fixed form when rounding carries into an extra digit.
+            // glibc keeps the fraction's width when rounding carries into a digit.
             let mut s = match (
                 x < prec as i32 && x >= -4,
                 x == prec as i32 && p - 1 == x - 1,
@@ -298,7 +297,6 @@ fn wide_utf8(out: &mut Vec<u8>, w: u32) -> Result<(), i32> {
     Ok(())
 }
 
-// How a va_list argument is read
 #[derive(Clone, Copy)]
 enum Class {
     Int,
@@ -306,7 +304,7 @@ enum Class {
     F128,
 }
 
-// A conversion as glibc's __parse_one_specmb reads it, with the indexes of the arguments it uses.
+// as glibc's __parse_one_specmb reads it
 struct Conv {
     start: usize,
     end: usize,
@@ -315,13 +313,10 @@ struct Conv {
     prec: Option<usize>,
     data: Option<(usize, Class)>,
     len: Len,
-    // the modifier was a single 'h'
     half: bool,
     conv: Option<u8>,
     numbered: bool,
-    // a number above INT_MAX before any `N$`, which the sequential pass rejects
     overflow: bool,
-    // a %w width other than 8, 16, 32 or 64
     bad: bool,
 }
 
@@ -336,7 +331,7 @@ fn number(f: &[u8], i: &mut usize) -> Option<usize> {
     n
 }
 
-// `N$` names argument N; a number too large for one drops its `$`.
+// A number too large for an argument drops its $.
 fn dollar(f: &[u8], i: &mut usize, refs: &mut usize) -> (Option<usize>, bool) {
     let at = *i;
     match (number(f, i), f.get(*i)) {
@@ -357,7 +352,6 @@ fn dollar(f: &[u8], i: &mut usize, refs: &mut usize) -> (Option<usize>, bool) {
     }
 }
 
-// Unnumbered arguments are taken in order: a `*` width, a `.*` precision, then the value.
 fn parse(f: &[u8], start: usize, next: &mut usize, refs: &mut usize) -> Conv {
     let mut i = start + 1;
     let (data, mut overflow) = dollar(f, &mut i, refs);
@@ -416,7 +410,7 @@ fn parse(f: &[u8], start: usize, next: &mut usize, refs: &mut usize) -> Conv {
         (Some(b'l'), Some(b'l')) => (Len::LongLong, 2),
         (Some(b'l' | b'j' | b'z' | b'Z' | b't'), _) => (Len::Long, 1),
         (Some(b'L' | b'q'), _) => (Len::Quad, 1),
-        // C23 exact and fast widths; the fast types wider than a byte are 64-bit on AArch64
+        // C23. Fast types wider than a byte have 64 bits on AArch64.
         (Some(b'w'), fast) => {
             let mut k = i + 1 + (fast == Some(&b'f')) as usize;
             let bits = match f.get(k) {
@@ -460,7 +454,7 @@ fn parse(f: &[u8], start: usize, next: &mut usize, refs: &mut usize) -> Conv {
     }
 }
 
-// glibc prints an unknown conversion back in a canonical form.
+// glibc prints an unknown conversion in a canonical form.
 fn unknown(out: &mut Vec<u8>, sp: &Spec, conv: Option<u8>) {
     out.push(b'%');
     let flags = [
@@ -490,7 +484,7 @@ fn read(ap: &mut VaList, cl: Class) -> u128 {
     }
 }
 
-// The numbered pass reads every argument once, in order, by the type its last use gives it.
+// glibc reads each argument once, by the type its last use gives.
 fn numbered(convs: &[Conv], mut ap: VaList, n: usize) -> Result<Vec<u128>, i32> {
     let mut classes = Vec::new();
     classes.try_reserve_exact(n).map_err(|_| ENOMEM)?;
@@ -515,11 +509,7 @@ pub fn format(c: &Ctx, fmt: u64, ap: &mut VaList) -> Result<Vec<u8>, i32> {
     format_into(c, fmt, ap, &mut out).map(|()| out)
 }
 
-// glibc reads arguments in order, each by its conversion's type, until a conversion numbers one or is one this
-// sequential pass does not handle. Its numbered pass then rereads the whole format and every argument from the start
-// and prints from that conversion on, where a format ending inside a conversion is printed back instead of failing
-// with EINVAL and a negative width argument keeps the '0' flag. The output up to an error stays in out, as glibc's
-// buffers keep it.
+// glibc starts over at the first conversion that is numbered or unknown to its first pass.
 fn format_into(c: &Ctx, fmt: u64, ap: &mut VaList, out: &mut Vec<u8>) -> Result<(), i32> {
     let f = cstr(fmt);
     let (mut next, mut refs, mut i) = (0, 0, 0);
@@ -534,7 +524,7 @@ fn format_into(c: &Ctx, fmt: u64, ap: &mut VaList, out: &mut Vec<u8>) -> Result<
     for (n, cv) in convs.iter().enumerate() {
         out.extend_from_slice(&f[at..cv.start]);
         at = cv.end;
-        // after a single 'h' the sequential pass handles only the integer conversions
+        // after a single 'h' only the integer conversions
         let handled = match (cv.conv, cv.half) {
             (None, _) => true,
             (Some(c), true) => b"diouxXnbB%".contains(&c),
@@ -573,7 +563,7 @@ fn format_into(c: &Ctx, fmt: u64, ap: &mut VaList, out: &mut Vec<u8>) -> Result<
             sp.prec = usize::try_from(get(k, Class::Int) as i32).ok();
         }
         let v = cv.data.map_or(0, |(k, cl)| get(k, cl));
-        // l, ll and the size modifiers make c and s wide, and the sequential pass's L and q do too
+        // In glibc's first pass L and q make c and s wide too.
         let wide = match cv.len {
             Len::Long | Len::LongLong => true,
             Len::Quad => !positional,
@@ -625,7 +615,6 @@ fn format_into(c: &Ctx, fmt: u64, ap: &mut VaList, out: &mut Vec<u8>) -> Result<
                 sp.pad(out, b"", &body, false);
             }
             Some(conv @ (b's' | b'S')) => string(out, &sp, v as u64, wide || conv == b'S')?,
-            // %#m names the error, or prints its number where it has no name
             Some(b'm') => {
                 let e = unsafe { (*thread(c)).errno };
                 match (sp.alt, errname(e)) {
@@ -668,7 +657,6 @@ fn string(out: &mut Vec<u8>, sp: &Spec, a: u64, wide: bool) -> Result<(), i32> {
         (0, _) if limit >= 6 => Vec::from(&b"(null)"[..]),
         (0, _) => Vec::new(),
         (a, false) => slice::<u8>(a, nlen::<u8>(a, limit)).to_vec(),
-        // a precision stops the reading too, so the string needs no end past it
         (a, true) => {
             let (mut s, mut k) = (Vec::new(), a);
             while s.len() < limit {
@@ -710,7 +698,6 @@ fn integer(out: &mut Vec<u8>, sp: &Spec, v: u64, neg: bool, base: u64, prefix: &
     sp.pad(out, &pre, &body, sp.zero && !sp.left && sp.prec.is_none());
 }
 
-// sscanf over a byte string; returns assignments, or -1 on input failure before the first one, and the bytes consumed.
 pub fn scan(input: &[u8], fmt: u64, ap: &mut VaList, c23: bool) -> (i32, usize) {
     let f = cstr(fmt);
     let (mut i, mut pos, mut count) = (0, 0, 0);
@@ -972,19 +959,13 @@ mod tests {
         x.extend_from_slice(ints);
         let stack: std::vec::Vec<u64> = x.split_off(x.len().min(8));
         let n = t.run(imp_snprintf, &x, fps, &stack).x[0] as i32;
-        (
-            n,
-            String::from_utf8_lossy(cstr(addr(buf.as_ptr()))).into_owned(),
-        )
+        (n, text(&buf))
     }
 
     fn host1<A>(fmt: &str, a: A) -> (i32, String) {
         let (f, mut buf) = (cs(fmt), vec![0u8; 600]);
         let n = unsafe { snprintf(buf.as_mut_ptr(), 600, f.as_ptr().cast(), a) };
-        (
-            n,
-            String::from_utf8_lossy(cstr(addr(buf.as_ptr()))).into_owned(),
-        )
+        (n, text(&buf))
     }
 
     fn spec(r: &mut Rng, convs: &[&str], lens: &[&str]) -> String {
@@ -1083,10 +1064,7 @@ mod tests {
                 core::arch::asm!("call {f}", f = in(reg) strfromf128 as *const () as usize, in("rdi") buf.as_mut_ptr(), in("rsi") 6000usize,
                     in("rdx") hf.as_ptr(), in("xmm0") core::mem::transmute::<u128, core::arch::x86_64::__m128>(q), lateout("eax") n, clobber_abi("C"));
             }
-            let host = (
-                n,
-                String::from_utf8_lossy(cstr(addr(buf.as_ptr()))).into_owned(),
-            );
+            let host = (n, text(&buf));
             let f = cs(&std::format!("%.{prec}L{conv}"));
             let mut ob = vec![0u8; 6000];
             let got = t
@@ -1097,14 +1075,7 @@ mod tests {
                     &[],
                 )
                 .x[0] as i32;
-            assert_eq!(
-                (
-                    got,
-                    String::from_utf8_lossy(cstr(addr(ob.as_ptr()))).into_owned()
-                ),
-                host,
-                "%.{prec}L{conv} {q:032x}"
-            );
+            assert_eq!((got, text(&ob)), host, "%.{prec}L{conv} {q:032x}");
         }
     }
 
@@ -1132,7 +1103,6 @@ mod tests {
             .1,
             "hé€|hé|€"
         );
-        // a precision stops reading, ll is wide, and L is wide only before the numbered pass
         let cut = [0x61u32, 0xd800];
         for (f, want) in [
             ("%.1ls|%lls|%Ls", "a|hé€|hé€"),
@@ -1178,10 +1148,7 @@ mod tests {
             unsafe { *__errno_location() = e };
             let n = unsafe { snprintf(buf.as_mut_ptr(), 600, cs(f).as_ptr().cast()) };
             unsafe { (*thread(&t.c)).errno = e };
-            let host = (
-                n,
-                String::from_utf8_lossy(cstr(addr(buf.as_ptr()))).into_owned(),
-            );
+            let host = (n, text(&buf));
             assert_eq!(ours(&mut t, f, &[], &[]), host);
         }
         let n = std::boxed::Box::new(0i32);
@@ -1269,10 +1236,7 @@ mod tests {
             let host =
                 unsafe { snprintf(buf.as_mut_ptr(), 600, cf.as_ptr().cast(), -12, 7, 1.5f64, 9) };
             let e = unsafe { *__errno_location() };
-            let host = (
-                host,
-                String::from_utf8_lossy(cstr(addr(buf.as_ptr()))).into_owned(),
-            );
+            let host = (host, text(&buf));
             assert_eq!(
                 ours(
                     &mut t,

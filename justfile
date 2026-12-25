@@ -1,82 +1,87 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
+set script-interpreter := ["bash", "-euo", "pipefail"]
 set dotenv-load
 
+# Builds of the game, as the archives in games/ name them
 input := "space-age_linux-arm64"
 server := if arch() == "aarch64" { "headless_linux-arm64" } else { "headless_linux" }
 native := if arch() == "aarch64" { "space-age_linux-arm64" } else { "space-age_linux" }
+pgo := env("PGO", "1")
+optimizations := env("OPTIMIZATIONS", "1")
+profiler := if env("HEAP_PROFILE", "0") == "1" { "record" } else { "profile" }
+
+just := just_executable()
+fw := "cargo run -q --release --locked -p fw --"
 relay := "third_party/epoxy-tls/target/release/epoxy-server"
 emsdk := "third_party/emsdk"
 emsdk_version := "7.0.5"
-pgo := env("PGO", "1")
-profiler := if env("HEAP_PROFILE", "0") == "1" { "record" } else { "profile" }
-emcc := emsdk + "/upstream/emscripten/emcc"
-emxx := emsdk + "/upstream/emscripten/em++"
+emscripten := emsdk + "/upstream/emscripten"
+emxx := emscripten + "/em++"
+# sets EMSDK_NODE
+node := "EMSDK_QUIET=1 source " + emsdk + "/emsdk_env.sh"
+
 bits := env("WASM_BITS", "32")
 wide := if bits == "64" { "64" } else if bits == "32" { "" } else { error("WASM_BITS must be 32 or 64") }
 target := if wide == "64" { "wasm64-unknown-unknown" } else { "wasm32-wasip1-threads" }
 memory := if wide == "64" { "16GB" } else { "4GB" }
 runtime := "target/" + target + "/release/libruntime.a"
-# No local path in what the browser downloads
-remap := "--remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 wink := "build/wink" + wide + "/out/mt"
 out := "build/out" + wide + "/"
 kit := "build/kit" + wide
-cflags := "-m" + bits + " -c -O2 -pthread -msimd128 -mrelaxed-simd -mtail-call -fno-strict-aliasing -ffp-contract=off"
-cxxflags := cflags + " -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -Wno-c++11-narrowing -Wno-c99-designator -x c++"
+
+# No local path in what the browser downloads.
+remap := "--remap-path-prefix=$(rustc --print sysroot)=/rust --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+exceptions := "-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0"
+cflags := "-m" + bits + " -c -O2 -pthread -msimd128 -mtail-call -fno-strict-aliasing -ffp-contract=off -Werror=parentheses -Werror=logical-not-parentheses"
+cxxflags := cflags + " " + exceptions + " -Wno-c++11-narrowing -Wno-c99-designator -x c++"
 
 # List recipes
 default:
-    @just --list --unsorted
+    @{{just}} --list --unsorted
 
-# Check host tools needed for extraction, translation, graphics builds and site assembly
+# Check that the tools are installed
+[script]
 doctor:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    required=(cargo rustup just git curl tar xz cc c++ cmake ninja bison flex python3 xvfb-run xauth)
     missing=()
-    for tool in "${required[@]}"; do command -v "$tool" >/dev/null || missing+=("$tool"); done
-    if command -v python3 >/dev/null && ! python3 -c 'import ensurepip, sys, venv; sys.exit(sys.version_info < (3, 10))'; then
+    has() { command -v "$1" >/dev/null; }
+    need() { for tool; do has "$tool" || missing+=("$tool"); done; }
+    from() { printf '%s\n' "$@" | sort -VC; }
+    need cargo rustup just git curl tar xz cc c++ cmake ninja bison flex python3 xvfb-run xauth
+    if has python3 && ! python3 -c 'import ensurepip, sys, venv; sys.exit(sys.version_info < (3, 10))'; then
         missing+=("python3>=3.10 with venv")
     fi
-    if command -v cmake >/dev/null && ! printf '%s\n' 3.22.1 "$(cmake --version | awk 'NR == 1 {print $3}')" | sort -VC; then
-        missing+=("cmake>=3.22.1")
-    fi
+    if has cmake && ! from 3.22.1 "$(cmake --version | awk 'NR == 1 {print $3}')"; then missing+=("cmake>=3.22.1"); fi
     if ((${#missing[@]})); then
-        printf 'missing host tools: %s\n' "${missing[*]}" >&2
+        echo "missing host tools: ${missing[*]}" >&2
         exit 1
     fi
-    printf 'host tools are ready\n'
+    echo "host tools are ready"
     prefix=${AARCH64_PREFIX:-/usr}
     sysroot=$prefix/aarch64-linux-gnu
-    for tool in qemu-aarch64 clang clang++ ld.lld wasm-ld; do command -v "$tool" >/dev/null || missing+=("$tool"); done
-    if ! printf '%s\n' 2.38 "$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" | sort -VC; then
-        missing+=("host glibc>=2.38")
-    fi
-    if [[ ! -f "$sysroot/include/stdio.h" ]] || ! grep -aq __isoc23_fscanf "$sysroot/lib/libc.so.6" 2>/dev/null; then
+    need qemu-aarch64 clang clang++ ld.lld wasm-ld
+    from 2.38 "$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)" || missing+=("host glibc>=2.38")
+    if [[ ! -f $sysroot/include/stdio.h ]] || ! grep -aq __isoc23_fscanf "$sysroot/lib/libc.so.6" 2>/dev/null; then
         missing+=("AArch64 glibc>=2.38 under $sysroot")
     fi
-    if command -v clang++ >/dev/null; then
-        lib=$(clang++ --target=aarch64-linux-gnu --sysroot="$sysroot" --gcc-toolchain="$prefix" --print-file-name=libstdc++.a)
-        [[ -f "$lib" ]] || missing+=("AArch64 libstdc++")
-    fi
+    if has clang++ && [[ ! -f $(clang++ --target=aarch64-linux-gnu --sysroot="$sysroot" --gcc-toolchain="$prefix" \
+        --print-file-name=libstdc++.a) ]]; then missing+=("AArch64 libstdc++"); fi
     if ((${#missing[@]})); then
-        printf 'just check also needs: %s\n' "${missing[*]}" >&2
+        echo "just check also needs: ${missing[*]}" >&2
     else
-        printf 'differential test sysroot: %s\n' "$sysroot"
+        echo "differential test sysroot: $sysroot"
     fi
 
-# Fetch all Rust dependencies from the two locked workspaces
+# Download the Rust dependencies
 fetch:
     cargo fetch --locked
     cargo fetch --locked --manifest-path third_party/epoxy-tls/Cargo.toml
 
-# Unpack each archive in games/ into build/game/<archive name>
+# Unpack the archives in games/ into build/game
+[script]
 extract:
-    #!/usr/bin/env bash
-    set -euo pipefail
     shopt -s nullglob
     archives=(games/factorio-*.tar*)
-    (( ${#archives[@]} )) || { echo "no factorio-*.tar* archives in games/" >&2; exit 1; }
+    ((${#archives[@]})) || { echo "no factorio-*.tar* archives in games/" >&2; exit 1; }
     for archive in "${archives[@]}"; do
         name=${archive##*/}
         out=build/game/${name%.tar*}
@@ -86,82 +91,84 @@ extract:
         mv "$out.part" "$out"
     done
 
-# Print the newest extracted game of a build such as space-age_linux or headless_linux-arm64
+# Print the newest extracted game of a build
+[script]
 dir build=input:
-    #!/usr/bin/env bash
-    set -euo pipefail
     shopt -s nullglob
     dirs=(build/game/factorio-{{build}}_*/)
-    (( ${#dirs[@]} )) || { echo "no build/game/factorio-{{build}}_*, run just extract" >&2; exit 1; }
+    ((${#dirs[@]})) || { echo "no build/game/factorio-{{build}}_*, run just extract" >&2; exit 1; }
     printf '%s\n' "${dirs[@]%/}" | sort -V | tail -n1
 
-# Print the executable of the newest extracted game of a build, for any disassembler or debugger
+# Print the executable of that game
 exe build=input:
-    @ls -d "$({{just_executable()}} dir {{build}})"/factorio/bin/*/factorio
+    @ls -d "$({{just}} dir {{build}})"/factorio/bin/*/factorio
+
+[private]
+[script]
+rules build:
+    dir=$({{just}} dir {{build}})
+    echo "crates/recomp/optimizations/${dir##*_}"
 
 # Summarize what the translator reads from that executable
 inspect build=input:
-    @cargo run -q --release --locked -p fw -- inspect "$({{just_executable()}} exe {{build}})"
+    @{{fw}} inspect "$({{just}} exe {{build}})"
 
-# Run a wisp relay on port 4000 for any public server or a single host:port (see `just relay --help`)
+# Run a relay on port 4000 for browser players (see `just relay --help`)
 [positional-arguments]
 relay *args: relay-build
-    @cargo run -q --release --locked -p fw -- relay {{relay}} "$@"
+    @{{fw}} relay {{relay}} "$@"
 
-# Host a save on the native headless server with a dedicated relay on port 4000
+# Host a save on the native server, with a relay on port 4000
 [positional-arguments]
+[script]
 host save *args: relay-build
-    #!/usr/bin/env bash
-    set -euo pipefail
-    exe=$({{just_executable()}} exe {{server}})
+    exe=$({{just}} exe {{server}})
     save=$1
     shift
     mkdir -p games/server
     config=$PWD/games/server/config.ini
-    if [[ ! -f "$config" ]]; then
-        { head -n1 crates/runtime/src/config.ini; printf '[path]\nread-data=__PATH__executable__/../../data\nwrite-data=%s\n' "$PWD/games/server"; } > "$config"
+    if [[ ! -f $config ]]; then
+        { head -n1 crates/runtime/src/config.ini; printf '[path]\nread-data=__PATH__executable__/../../data\nwrite-data=%s\n[other]\nenable-crash-log-uploading=false\n' "$PWD/games/server"; } > "$config"
     fi
-    [[ -f "$save" ]] || "$exe" --config "$config" --create "$save"
-    cargo run -q --release --locked -p fw -- relay {{relay}} 127.0.0.1:34197 &
+    [[ -f $save ]] || "$exe" --config "$config" --create "$save"
+    {{fw}} relay {{relay}} 127.0.0.1:34197 &
     proxy=$!
     "$exe" --config "$config" --start-server "$save" --server-settings relay/server-settings.json "$@" <&0 &
     game=$!
     trap 'kill "$proxy" "$game" 2>/dev/null || true; wait' EXIT
     wait -n "$proxy" "$game"
 
-# Install the Emscripten release pinned in the bundled SDK
+# Install the Emscripten SDK, with its Node
+[script]
 emsdk:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    version={{emsdk_version}}
-    [[ -x {{emcc}} && -f {{emsdk}}/.emscripten && $(cat {{emsdk}}/upstream/.installed 2>/dev/null) == "$version" ]] && exit 0
+    version={{emsdk_version}} installed={{emsdk}}/upstream/.installed
+    [[ -x {{emxx}} && -f {{emsdk}}/.emscripten && $(cat $installed 2>/dev/null) == "$version" ]] && exit 0
     {{emsdk}}/emsdk install "$version"
     {{emsdk}}/emsdk activate "$version" >/dev/null
-    echo "$version" > {{emsdk}}/upstream/.installed
+    echo "$version" > $installed
 
-# Build mesa-wink's OpenGL on WebGPU for a thread variant (mt or st) into build/wink/out/<variant>
+# Build mesa-wink, OpenGL on WebGPU, with threads (mt) or without (st)
 wink variant="mt": emsdk
-    WINK_MEMORY64={{if wide == "64" { "1" } else { "0" }}} WINK_EMSDK_VERSION=$(cat {{emsdk}}/upstream/.installed) third_party/mesa-wink/wink/build.sh --variant={{variant}} \
-        --emsdk={{emsdk}} --build-dir=build/wink{{wide}}
+    WINK_MEMORY64={{if wide == "64" { "1" } else { "0" }}} WINK_EMSDK_VERSION=$(cat {{emsdk}}/upstream/.installed) \
+        third_party/mesa-wink/wink/build.sh --variant={{variant}} --emsdk={{emsdk}} --build-dir=build/wink{{wide}}
 
-# Build SDL for Emscripten into build/sdl without GL (gl.rs creates the context)
+# Build SDL for Emscripten, without GL
 sdl: emsdk
-    {{emsdk}}/upstream/emscripten/emcmake cmake -S third_party/SDL -B build/sdl{{wide}} -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    {{emscripten}}/emcmake cmake -S third_party/SDL -B build/sdl{{wide}} -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_FLAGS=-m{{bits}} -DCMAKE_CXX_FLAGS=-m{{bits}} \
         -DSDL_PTHREADS=ON -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF -DSDL_GPU=OFF -DSDL_RENDER=OFF -DSDL_CAMERA=OFF \
         -DSDL_HAPTIC=OFF -DSDL_SENSOR=OFF -DSDL_HIDAPI=OFF -DSDL_VIRTUAL_JOYSTICK=OFF -DSDL_DIALOG=OFF -DSDL_TRAY=OFF \
-        -DSDL_DUMMYVIDEO=OFF -DSDL_OFFSCREEN=OFF -DSDL_DUMMYAUDIO=OFF -DSDL_DISKAUDIO=OFF -DSDL_TEST_LIBRARY=OFF >/dev/null
+        -DSDL_DUMMYVIDEO=ON -DSDL_OFFSCREEN=OFF -DSDL_DUMMYAUDIO=ON -DSDL_DISKAUDIO=OFF -DSDL_TEST_LIBRARY=OFF >/dev/null
     cmake --build build/sdl{{wide}}
 
-# Build clang and wasm-ld as one WebAssembly module, from the LLVM revision of the SDK, into build/llvm/bin
+# Build clang and wasm-ld as one WebAssembly module, from the LLVM revision of the SDK
+[script]
 llvm: emsdk
-    #!/usr/bin/env bash
-    set -euo pipefail
     rev=$({{emsdk}}/upstream/bin/clang --version | grep -oE '[0-9a-f]{40}')
-    built="$rev $({{just_executable()}} --show llvm | sha256sum)"
+    built="$rev $({{just}} --show llvm | sha256sum)"
     [[ $(cat build/llvm/revision 2>/dev/null) == "$built" ]] && exit 0
     src=${XDG_CACHE_HOME:-$HOME/.cache}/factorio-web/llvm-$rev
-    if [[ ! -d "$src" ]]; then
+    if [[ ! -d $src ]]; then
         rm -rf "$src.part" && mkdir -p "$src.part"
         curl -fsSL "https://github.com/llvm/llvm-project/archive/$rev.tar.gz" | tar -xz -C "$src.part" --strip-components=1 \
             "llvm-project-$rev"/{clang,cmake,libc,libunwind/include,lld,llvm,third-party}
@@ -175,9 +182,10 @@ llvm: emsdk
     done
     export CMAKE_BUILD_PARALLEL_LEVEL=${JOBS:-$(nproc)}
     # The page starts each tool with callMain on files it put into the module's memory file system.
+    link="-sMODULARIZE -sEXPORT_NAME=llvm -sENVIRONMENT=worker,node -sINVOKE_RUN=0 -sFORCE_FILESYSTEM"
+    link+=" -sEXPORTED_RUNTIME_METHODS=callMain,FS -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -sMALLOC=mimalloc"
     cmake -Wno-author -S "$src/llvm" -B build/llvm -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_WARNINGS=OFF \
-        -DCMAKE_TOOLCHAIN_FILE="$PWD/{{emsdk}}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake" \
-        -DCMAKE_EXE_LINKER_FLAGS="-sMODULARIZE -sEXPORT_NAME=llvm -sENVIRONMENT=worker,node -sINVOKE_RUN=0 -sFORCE_FILESYSTEM -sEXPORTED_RUNTIME_METHODS=callMain,FS -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -sMALLOC=mimalloc" \
+        -DCMAKE_TOOLCHAIN_FILE="$PWD/{{emscripten}}/cmake/Modules/Platform/Emscripten.cmake" -DCMAKE_EXE_LINKER_FLAGS="$link" \
         -DLLVM_ENABLE_PROJECTS="clang;lld" -DLLVM_TARGETS_TO_BUILD=WebAssembly -DLLVM_DEFAULT_TARGET_TRIPLE=wasm32-unknown-emscripten \
         -DLLVM_TOOL_LLVM_DRIVER_BUILD=ON "${off[@]}" -DCLANG_ENABLE_CIR=OFF -DCLANG_ENABLE_STATIC_ANALYZER=OFF -DCLANG_ENABLE_OBJC_REWRITER=OFF \
         -DLLVM_BUILD_STATIC=ON -DLLVM_ENABLE_PIC=OFF -DLLVM_ENABLE_THREADS=OFF -DLLVM_ENABLE_BACKTRACES=OFF -DLLVM_ENABLE_CRASH_OVERRIDES=OFF \
@@ -187,206 +195,230 @@ llvm: emsdk
     cmake --build build/llvm --target llvm-driver
     echo "$built" > build/llvm/revision
 
-# Translate the executable of a build into C under build/out/<build>, with the runtime's hooks
+# Translate a game into C, with PGO=0 without profiles, with OPTIMIZATIONS=0 without rules
+[script]
 translate build=input: runtime
-    #!/usr/bin/env bash
-    set -euo pipefail
-    exe=$({{just_executable()}} exe {{build}})
+    exe=$({{just}} exe {{build}})
+    rules=$({{just}} rules {{build}})
+    profiles=games/profiles/{{build}}/$(git hash-object "$exe")
     args=()
-    if [[ {{quote(pgo)}} == 1 && -d games/profiles/{{build}} ]]; then
-        profiles=games/profiles/{{build}}/$(git hash-object "$exe")
-        if compgen -G "$profiles/*.cpuprofile" >/dev/null; then args+=(--profile "$profiles"); fi
-    fi
-    cargo run -q --release --locked -p fw -- translate "$exe" {{out}}{{build}} --runtime {{runtime}} "${args[@]}"
+    if [[ {{quote(optimizations)}} == 1 && -d $rules ]]; then args+=(--optimizations "$rules"); fi
+    if [[ {{quote(pgo)}} == 1 ]] && compgen -G "$profiles/*.cpuprofile" >/dev/null; then args+=(--profile "$profiles"); fi
+    {{fw}} translate "$exe" {{out}}{{build}} --runtime {{runtime}} "${args[@]}"
 
-# Record CPU samples, indirect calls and branches. WASM_BITS=64 HEAP_PROFILE=1 records placement instead of calls.
+# Carry the rules over to a new version of the game
+[script]
+adapt build=input: runtime
+    shopt -s nullglob
+    from=$(printf '%s\n' crates/recomp/optimizations/*/ | sort -V | tail -n1)
+    to=$({{just}} rules {{build}})
+    old=("build/game/factorio-{{build}}_$(basename "$from")"/factorio/bin/*/factorio)
+    {{fw}} adapt "$from" "$to" "$({{just}} exe {{build}})" --runtime {{runtime}} --texts build/adapt "${old[@]/#/--old=}"
+
+# List the optimizations, or those that have all the given tags
+optimizations *tags:
+    @{{fw}} optimizations {{tags}}
+
+# Check a translation against its Arm code
+[script]
+verify build=input: (translate build)
+    cargo build -q --release --locked -p fw
+    exe=$({{just}} exe {{build}})
+    rules=$({{just}} rules {{build}})
+    dir={{out}}{{build}}
+    # Translating again leaves unchanged files alone.
+    if [[ -f $dir/verified && -z $(find "$dir" target/release/fw -maxdepth 1 -newer "$dir/verified" \
+        \( -name 'f*.c' -o -name dispatch.c -o -name rt.h -o -name fw \)) ]]; then exit 0; fi
+    args=()
+    if [[ {{quote(optimizations)}} == 1 && -d $rules ]]; then args+=(--optimizations "$rules" --runtime {{runtime}}); fi
+    target/release/fw check "$exe" "$dir" "${args[@]}"
+    if [[ ${#args[@]} != 0 && $(cat "$rules/executable" 2>/dev/null) == $(sha256sum "$exe" | cut -d' ' -f1) ]]; then
+        text=$(target/release/fw translate "$exe" "$dir/plain" "${args[@]}" | awk '$1 == "text" {print $2}')
+        target/release/fw check "$exe" "$dir/plain" "${args[@]}"
+        # The page compares its own translation with this.
+        echo "$text" > "$rules/translation"
+    fi
+    touch "$dir/verified"
+
+# Record a save's profile for later builds, with HEAP_PROFILE=1 (64 bits only) its allocations
 [positional-arguments]
+[script]
 profile save build=input ticks="1200": (compile build) wink sdl (link out + build profiler)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    exe=$(realpath "$({{just_executable()}} exe "$2")")
+    exe=$(realpath "$({{just}} exe "$2")")
     dest=$PWD/games/profiles/$2/$(git hash-object "$exe")
     mkdir -p "$dest"
     work=$(mktemp -d "$dest/.record-XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
-    EMSDK_QUIET=1 source {{emsdk}}/emsdk_env.sh
-    extra=
+    run=$work/${work##*/.} extra=
     if [[ {{profiler}} == record ]]; then
         extra="$work/$(git hash-object -- "$1").heap64"
         export RECORD_PLACEMENT="$extra"
-    elif [[ -s "{{out}}$2/calls.rsp" ]]; then
-        # Existing guards bypass lookup, so each run adds evidence for the remaining targets.
-        extra="$work/${work##*/.}.calls"
-        export RECORD_CALLS="$extra"
+    else
+        export RECORD_BRANCHES="$work/counts"
+        # Guards already built in bypass lookup, so each run adds targets.
+        if [[ -s {{out}}$2/calls.rsp ]]; then extra=$run.calls; export RECORD_CALLS="$extra"; fi
     fi
-    if [[ {{profiler}} == profile ]]; then export RECORD_BRANCHES="$work/counts"; fi
+    {{node}}
     "$EMSDK_NODE" --cpu-prof --cpu-prof-dir="$work" "{{out}}$2/{{profiler}}.js" "$exe" \
         --benchmark "$(realpath "$1")" --benchmark-ticks "$3" --benchmark-consistency
-    [[ -z "$extra" || -s "$extra" ]] || { echo "Missing profile ${extra##*/}" >&2; exit 1; }
-    if [[ {{profiler}} == profile ]]; then
-        cargo run -q --release --locked -p fw -- branches collect "{{out}}$2/branches.key" "$work/counts" "$dest/${work##*/.}.branches"
-    fi
-    mv "$work"/*.cpuprofile "$dest/"
-    if [[ -n "$extra" ]]; then mv "$extra" "$dest/"; fi
+    [[ -z $extra || -s $extra ]] || { echo "Missing profile ${extra##*/}" >&2; exit 1; }
+    if [[ {{profiler}} == profile ]]; then {{fw}} branches collect "{{out}}$2/branches.key" "$work/counts" "$run.branches"; fi
+    rm -f "$work/counts"
+    mv "$work"/* "$dest/"
 
-# Convert the game shaders of a build into the WebGL2 shader table under build/out/<build>
+# Convert the game's shaders to WebGL2
 assets build=input:
-    @cargo run -q --release --locked -p fw -- assets "$({{just_executable()}} dir {{build}})/factorio" {{out}}{{build}}
+    @{{fw}} assets "$({{just}} dir {{build}})/factorio" {{out}}{{build}}
 
-# Compile the translated C of a build into wasm objects
+# Compile the translated C
 compile build=input: (translate build) (assets build) (objects out + build)
 
-# Link the game of a build for node: real files through NODERAWFS, no graphics
+# Link the game for Node
 node build=input: (compile build) wink sdl (link out + build)
 
-# Link the game of a build for the page into build/out/<build>/game.js
+# Link the game for the page
 web build=input: (compile build) wink sdl (link out + build "web")
 
-# Run the game in node as `qemu-aarch64 <exe> args` would
+# Run the game in Node
 [positional-arguments]
 run *args: node
-    EMSDK_QUIET=1 source {{emsdk}}/emsdk_env.sh && "$EMSDK_NODE" {{out}}{{input}}/main.js "$(realpath "$({{just_executable()}} exe)")" "$@"
+    {{node}} && "$EMSDK_NODE" {{out}}{{input}}/main.js "$(realpath "$({{just}} exe)")" "$@"
 
-# Compile the C files of a translated directory into wasm objects, skipping those that are current
+# Compile the changed C files of a directory
+[script]
 objects dir: emsdk
-    #!/usr/bin/env bash
-    set -euo pipefail
     for c in "{{dir}}"/*.c; do [[ "$c.o" -nt "$c" && "$c.o" -nt "{{dir}}/rt.h" ]] || echo "$c"; done \
         | xargs -r -P "${JOBS:-$(nproc)}" -I{} bash -c '
-            c="$1"
-            if [[ "${c##*/}" == shaders.c ]]; then
-                exec {{emcc}} {{cflags}} "$c" -o "$c.o"
-            fi
-            exec {{emxx}} {{cxxflags}} "$c" -o "$c.o"
-        ' _ {}
+            case "$1" in
+                */shaders.c) exec {{emscripten}}/emcc {{cflags}} "$1" -o "$1.o" ;;
+                *) exec {{emxx}} {{cxxflags}} "$1" -o "$1.o" ;;
+            esac' _ {}
 
-# Link a translated directory with the runtime into <dir>/main.js for node or <dir>/game.js for the page (web)
+# Link a translated directory: main.js (node), game.js (web) or a profiler
 link dir target="node": runtime (_link dir target)
 
-# The parallel guest tests already build the runtime once before translating.
+# For tests that link in parallel: they have built the runtime.
+[script]
 _link dir target="node": (objects dir)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # A game's directory holds its shader table (`just assets`) and links SDL and both GL backends, which the runtime's
-    # SDL and GL hooks call. imports.c.o comes after the runtime: its weak stand-ins fill only the imports the runtime
-    # leaves undefined.
-    flags=()
-    if [[ {{bits}} == 64 ]]; then flags+=(-sMALLOC=mimalloc); fi
-    if [[ -f "{{dir}}/shaders.c.o" ]]; then
+    # imports.c.o is linked last: its weak stand-ins fill what the runtime leaves undefined.
+    dir="{{dir}}" flags=()
+    module=$dir/{{if target == "node" { "main" } else if target == "web" { "game" } else { target }}}
+    if [[ {{bits}} == 64 ]]; then
+        mimalloc={{emscripten}}/system/lib/mimalloc
+        flags+=(-sMALLOC=mimalloc -I"$mimalloc/include" -I"$mimalloc/src/arena" crates/runtime/src/spans.cpp)
+    fi
+    if [[ -f $dir/shaders.c.o ]]; then
         flags+=(-sMAX_WEBGL_VERSION=2 -sDEFAULT_TO_CXX @{{wink}}/wink.rsp --js-library crates/runtime/src/gl.js
-            "{{dir}}/shaders.c.o" build/sdl{{wide}}/libSDL3.a {{wink}}/lib/libwink.a
-            {{wink}}/lib/libwink_webgpu.a {{wink}}/lib/libwink_tint.a)
+            "$dir/shaders.c.o" build/sdl{{wide}}/libSDL3.a {{wink}}/lib/{libwink,libwink_webgpu,libwink_tint}.a)
     fi
-    plan="{{dir}}/placement.rsp"
-    if [[ {{target}} == record ]]; then
-        plan="{{dir}}/record.rsp"
-        [[ {{bits}} == 64 && -s "$plan" ]] || { echo "HEAP_PROFILE needs WASM_BITS=64 and map loading symbols" >&2; exit 1; }
+    plan=$dir/{{if target == "record" { "record" } else { "placement" }}}.rsp
+    if [[ {{bits}} == 64 && -s $plan ]]; then
+        flags+=(@"$plan" -I"$dir" crates/recomp/src/placement.cpp)
+    elif [[ {{target}} == record ]]; then
+        echo "HEAP_PROFILE needs WASM_BITS=64 and map loading symbols" >&2
+        exit 1
     fi
-    if [[ {{bits}} == 64 && -s "$plan" ]]; then
-        flags+=(@"$plan" -I"{{dir}}" crates/recomp/src/placement.cpp)
+    if [[ {{target}} == profile ]]; then
+        if [[ -s $dir/calls.rsp ]]; then flags+=(@"$dir/calls.rsp" -I"$dir" crates/recomp/src/calls.cpp); fi
+        # The counters take 32 MiB of static data.
+        flags+=(crates/recomp/src/branches.cpp -sINITIAL_MEMORY=256MB)
     fi
-    if [[ {{target}} == profile && -s "{{dir}}/calls.rsp" ]]; then
-        flags+=(@"{{dir}}/calls.rsp" -I"{{dir}}" crates/recomp/src/calls.cpp)
-    fi
-    # The branch counters take 32 MiB of static data, more than image.rsp leaves.
-    if [[ {{target}} == profile ]]; then flags+=(crates/recomp/src/branches.cpp -sINITIAL_MEMORY=256MB); fi
     case {{target}} in
         node|profile|record)
-            out={{if target == "node" { "main" } else { target }}}.js
-            flags+=(--profiling-funcs -sENVIRONMENT=node -sNODERAWFS -sNODE_HOST_ENV -sEXIT_RUNTIME -sSTACK_SIZE=1MB) ;;
+            flags+=(--profiling-funcs -sENVIRONMENT=node -sNODERAWFS -sNODE_HOST_ENV -sEXIT_RUNTIME -sSTACK_SIZE=1MB)
+            if [[ -f $dir/shaders.c.o ]]; then flags+=(--js-library crates/runtime/src/node.js); fi ;;
         web)
             if [[ {{bits}} == 64 ]]; then
                 flags+=(-sMEMORY_GROWTH_GEOMETRIC_CAP=16MB -Wl,--wrap=_mi_arena_reserve crates/runtime/src/arena.cpp)
             fi
-            {{emxx}} -m{{bits}} -c -O2 -pthread -std=c++20 -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -I{{emsdk}}/upstream/emscripten/system/lib/wasmfs \
-                crates/runtime/src/files.cpp -o "{{dir}}/files.o"
-            flags+=(--js-library crates/runtime/src/files.js "{{dir}}/files.o")
-            out=game.js; flags+=(-Wl,--compress-relocations,--strip-debug -sENVIRONMENT=web,worker -sWASMFS -sFORCE_FILESYSTEM -sOFFSCREENCANVAS_SUPPORT -sJSPI
-                -sEXPORTED_RUNTIME_METHODS=ENV) ;;
+            {{emxx}} -m{{bits}} -c -O2 -pthread -std=c++20 {{exceptions}} -I{{emscripten}}/system/lib/wasmfs \
+                crates/runtime/src/files.cpp -o "$dir/files.o"
+            flags+=(--js-library crates/runtime/src/files.js "$dir/files.o" -Wl,--compress-relocations,--strip-debug
+                -sENVIRONMENT=web,worker -sWASMFS -sFORCE_FILESYSTEM -sOFFSCREENCANVAS_SUPPORT -sJSPI -sEXPORTED_RUNTIME_METHODS=ENV) ;;
         *) echo "unknown link target {{target}}" >&2; exit 1 ;;
     esac
-    # Memory grows: a fixed 4 GB is committed up front on Windows. Growth makes JS check the heap buffer at each access
-    # (15 ns); emcc's remedy, -sGROWABLE_ARRAYBUFFERS=2, gives heap views that WebGL rejects in Firefox and Chromium.
-    {{emxx}} -m{{bits}} -O1 -pthread -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -sPROXY_TO_PTHREAD -sALLOW_MEMORY_GROWTH \
-        -Wno-pthreads-mem-growth @"{{dir}}/image.rsp" --js-library crates/runtime/src/start.js \
-        --js-library crates/runtime/src/net.js --js-library crates/runtime/src/ui.js --js-library crates/runtime/src/sdl.js \
-        "{{dir}}"/f*.c.o \
-        "{{dir}}/dispatch.c.o" {{runtime}} "${flags[@]}" -sMAXIMUM_MEMORY={{memory}} "{{dir}}/imports.c.o" -Wl,-Map="{{dir}}/${out%.js}.map" -o "{{dir}}/$out"
-    branches=(cargo run -q --release --locked -p fw -- branches)
+    # what fork.rs has the game's threads do for the child
+    forked=(__syscall_{openat,stat64,lstat64,fstat64,newfstatat,getdents64,fcntl64,faccessat,chmod,fchmodat2,fchownat,mkdirat,renameat,unlinkat}
+        __wasi_fd_{close,read,write,seek,fdstat_get})
+    # Windows commits a fixed 4 GB up front.
+    {{emxx}} -m{{bits}} -O1 -pthread {{exceptions}} -sPROXY_TO_PTHREAD -sALLOW_MEMORY_GROWTH -Wno-pthreads-mem-growth \
+        @"$dir/image.rsp" --js-library=crates/runtime/src/{start,net,ui,sdl,fork}.js "${forked[@]/#/-Wl,--wrap=}" \
+        "$dir"/f*.c.o "$dir/dispatch.c.o" {{runtime}} "${flags[@]}" -sMAXIMUM_MEMORY={{memory}} "$dir/imports.c.o" \
+        -Wl,-Map="$module.map" -o "$module.js"
+    # NaN bits are the engine's choice: fixed here in the libraries, guarded in the game's code.
+    {{fw}} settle "$module.wasm" "$module.map"
     if [[ {{target}} == profile ]]; then
-        "${branches[@]}" count "{{dir}}/profile.wasm" "{{dir}}/profile.map" "{{dir}}/branches.key"
-    elif [[ -s "{{dir}}/branches.txt" ]]; then
-        "${branches[@]}" hint "{{dir}}/${out%.js}.wasm" "{{dir}}/${out%.js}.map" "{{dir}}/branches.txt"
+        {{fw}} branches count "$module.wasm" "$module.map" "$dir/branches.key"
+    elif [[ -s $dir/branches.txt ]]; then
+        {{fw}} branches hint "$module.wasm" "$module.map" "$dir/branches.txt"
     fi
 
-# Build the runtime staticlib that links into the browser module
+# Build the runtime library
+[script]
 runtime:
-    #!/usr/bin/env bash
-    set -euo pipefail
     args=()
     export RUSTFLAGS="${RUSTFLAGS:-} {{remap}}"
     if [[ {{bits}} == 64 ]]; then
-        # wasm64 has no prebuilt atomics-enabled core or alloc.
+        # wasm64 has no prebuilt core or alloc with atomics.
         export RUSTC_BOOTSTRAP=1 RUSTFLAGS="$RUSTFLAGS -Zllvm-target-feature=+atomics"
         args+=(-Zbuild-std=core,alloc)
     fi
     cargo build -q --release --locked -p runtime --target {{target}} "${args[@]}"
 
-# Make the sprite caches a build's page installs and its data read order with the host's native game under xvfb-run
+# Make the sprite caches and the read order with this machine's native game
 cache build=input:
-    @cargo run -q --release --locked -p fw -- cache "$({{just_executable()}} exe {{native}})" \
-        "$({{just_executable()}} dir {{build}})/factorio/data" crates/runtime/src/config.ini build/out/{{build}}/cache
+    @{{fw}} cache "$({{just}} exe {{native}})" "$({{just}} dir {{build}})/factorio/data" \
+        crates/runtime/src/config.ini build/out/{{build}}/cache
 
-# Install both memory widths, or a single build with WASM_BITS=32 or 64
-site build=input: (web build) (cache build) (_link out + build)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    args=()
+# Assemble the site, with WASM_BITS=32 or 64 for one memory width
+[script]
+site build=input: (verify build) (web build) (cache build) (_link out + build)
+    game={{out}}{{build}} cache=build/out/{{build}}/cache args=()
+    nodes=(--memory{{bits}} "$game/main.js")
     if [[ ! -v WASM_BITS ]]; then
-        WASM_BITS=64 {{just_executable()}} web {{build}}
+        WASM_BITS=64 {{just}} web {{build}}
+        WASM_BITS=64 {{just}} _link build/out64/{{build}}
         args+=(--memory64 "build/out64/{{build}}/game.js")
+        nodes+=(--memory64 "build/out64/{{build}}/main.js")
     fi
-    # Run the translated audio decoder at build time with the SDK's Node.
-    EMSDK_QUIET=1 source {{emsdk}}/emsdk_env.sh
-    args+=(--decoder "{{out}}{{build}}/main.js")
-    cargo run -q --release --locked -p fw -- site web "$({{just_executable()}} dir {{build}})/factorio/data" \
-        {{out}}{{build}}/game.js build/out/{{build}}/cache build/site/{{build}} "${args[@]}"
+    {{node}}
+    {{fw}} record "$({{just}} exe {{build}})" "$cache" "${nodes[@]}"
+    {{fw}} site web "$({{just}} dir {{build}})/factorio/data" "$game/game.js" "$cache" build/site/{{build}} \
+        "${args[@]}" --decoder "$game/main.js"
 
-# Link the runtime for a stand-in that uses all of it, recording what a browser links a translated game with
+# Record how a browser links a game, with a stand-in for the game
+[script]
 kit: runtime wink sdl
-    #!/usr/bin/env bash
-    set -euo pipefail
-    {{emsdk}}/upstream/bin/llvm-nm --defined-only --format=posix {{runtime}} 2>/dev/null \
-        | cargo run -q --release --locked -p fw -- stand-in {{kit}}
+    {{emsdk}}/upstream/bin/llvm-nm --defined-only --format=posix {{runtime}} 2>/dev/null | {{fw}} stand-in {{kit}} \
+        --optimizations crates/recomp/optimizations
     {{emxx}} {{cxxflags}} -### {{kit}}/dispatch.c -o {{kit}}/dispatch.c.o 2> {{kit}}/compile.txt
     if [[ {{bits}} == 64 ]]; then
-        placement="-m{{bits}} -O1 -pthread -fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0 -I{{kit}} crates/recomp/src/placement.cpp"
+        placement="-m{{bits}} -O1 -pthread {{exceptions}} -I{{kit}} crates/recomp/src/placement.cpp"
         {{emxx}} $placement -c -### -o {{kit}}/placement.o 2> {{kit}}/placement.txt
         {{emxx}} $placement -E -P -frewrite-includes -o {{kit}}/placement.ii
     fi
-    LLD_REPRODUCE={{kit}}/link.tar {{just_executable()}} _link {{kit}} web
+    LLD_REPRODUCE={{kit}}/link.tar {{just}} _link {{kit}} web
     rm -rf {{kit}}/link && mkdir {{kit}}/link
     tar -xkf {{kit}}/link.tar -C {{kit}}/link --transform='s|.*/||'
-    # The SDK's libraries carry debug info, which names local paths.
+    # The SDK's debug info names local paths.
     find {{kit}}/link -name '*.a' -exec {{emsdk}}/upstream/bin/llvm-strip --strip-debug {} +
 
-# Assemble the page that builds the game from a visitor's archive into build/page. It holds no game file.
+# Assemble the page that builds the game from a visitor's archive
+[script]
 page: llvm
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for bits in 32 64; do WASM_BITS=$bits {{just_executable()}} kit; done
+    for bits in 32 64; do WASM_BITS=$bits {{just}} kit; done
     # Translation peaks at 2.3 GB.
-    RUSTFLAGS="{{remap}} -C link-arg=--max-memory=4294967296" \
-        cargo build -q --release --locked -p fw --lib --target wasm32-wasip1-threads
-    cargo run -q --release --locked -p fw -- page web build/llvm/bin/llvm target/wasm32-wasip1-threads/release/steps.wasm build/page \
-        --kit 32=build/kit --kit 64=build/kit64
+    RUSTFLAGS="{{remap}} -C link-arg=--max-memory=4294967296" cargo build -q --release --locked -p fw --lib --target wasm32-wasip1-threads
+    {{fw}} page web build/llvm/bin/llvm target/wasm32-wasip1-threads/release/steps.wasm build/page \
+        --kit 32=build/kit --kit 64=build/kit64 --optimizations crates/recomp/optimizations
     # The licenses of all it redistributes
     shopt -s nullglob globstar
     dawn=("${XDG_CACHE_HOME:-$HOME/.cache}"/mesa-wink/dawn/src-*/)
     texts=(LICENSE-MIT LICENSE-APACHE web/build/OFL.txt third_party/SDL/LICENSE.txt third_party/mesa-wink/docs/license.rst
         "${dawn[0]}"{LICENSE,third_party/{abseil-cpp,spirv-headers/src,spirv-tools/src}/LICENSE}
-        {{emsdk}}/upstream/emscripten/LICENSE {{emsdk}}/upstream/emscripten/system/lib/**/{LICENSE*,COPYRIGHT})
-    for crate in $(cargo tree --locked -p fw -p runtime -e normal --target wasm32-wasip1-threads --prefix none -f '{p}' | awk 'NF == 2 {print $1 "-" substr($2, 2)}' | sort -u); do
+        {{emscripten}}/LICENSE {{emscripten}}/system/lib/**/{LICENSE*,COPYRIGHT})
+    for crate in $(cargo tree --locked -p fw -p runtime -e normal --target wasm32-wasip1-threads --prefix none -f '{p}' \
+        | awk 'NF == 2 {print $1 "-" substr($2, 2)}' | sort -u); do
         texts+=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$crate"/{LICENSE,COPYING,UNLICENSE}*)
     done
     {
@@ -395,28 +427,29 @@ page: llvm
         sed 's/<[^>]*>//g' "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html"
     } > build/page/build/licenses.txt
 
-# Assemble the site of a build, then serve it on localhost as a plain static host would
+# Assemble the site and serve it on localhost
 serve build=input port="8000": (site build)
-    @cargo run -q --release --locked -p fw -- serve build/site/{{build}} --port {{port}}
+    @{{fw}} serve build/site/{{build}} --port {{port}}
 
 [private]
 relay-build:
     cargo build -q --release --locked --manifest-path third_party/epoxy-tls/Cargo.toml -p epoxy-server
 
-# Check formatting, lint and test
+# Check formatting, lint, test and verify the translation
 check: emsdk
     cargo fmt --check
     cargo clippy -q --locked --all-targets -- -D warnings
     cargo clippy -q --locked -p runtime --target wasm32-wasip1-threads -- -D warnings
-    RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zllvm-target-feature=+atomics cargo clippy -q -Zbuild-std=core,alloc --release --locked -p runtime --target wasm64-unknown-unknown -- -D warnings
-    EMSDK_QUIET=1 source {{emsdk}}/emsdk_env.sh && PATH="${EMSDK_NODE%/*}:$PATH" WASM_BITS=32 cargo test -q --locked
-    EMSDK_QUIET=1 source {{emsdk}}/emsdk_env.sh && PATH="${EMSDK_NODE%/*}:$PATH" WASM_BITS=64 cargo test -q --locked -p runtime --test diff
+    RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zllvm-target-feature=+atomics cargo clippy -q -Zbuild-std=core,alloc --release --locked \
+        -p runtime --target wasm64-unknown-unknown -- -D warnings
+    {{node}} && PATH="${EMSDK_NODE%/*}:$PATH" WASM_BITS=32 cargo test -q --locked
+    {{node}} && PATH="${EMSDK_NODE%/*}:$PATH" WASM_BITS=64 cargo test -q --locked -p runtime --test diff
+    if compgen -G 'build/game/factorio-{{input}}_*/' >/dev/null; then {{just}} verify; fi
 
-# Verify all optimization proofs, or one by module name
+# Verify the proofs, or one by module name
 [positional-arguments]
-prove module="":
-    #!/usr/bin/env bash
-    set -euo pipefail
+[script]
+prove module="": emsdk
     root=${XDG_CACHE_HOME:-"$HOME/.cache"}/factorio-web/anneal
     version=0.2.0-alpha.19
     export PATH="$root/bin:$PATH"
@@ -425,13 +458,26 @@ prove module="":
     fi
     cargo anneal setup </dev/null
     shopt -s nullglob
-    verified=0
-    for proof in crates/*/proof/*/; do
+    # a module's imports that are files here, each behind its own
+    need() { for i in $(sed -n 's/^import //p' "$1.lean"); do if [[ -f $i.lean ]]; then need "$i"; fi; done; echo "$1"; }
+    verified=0 translated=
+    for proof in crates/*/proof/*/ crates/recomp/optimizations/*/*/; do
         name=$(basename "$proof")
-        [[ -z "$1" || "$1" == "$name" ]] || continue
-        src=${proof%/proof/*}/src/proof/$name.rs
-        cargo anneal verify rustc "$src" --crate-name "$name" \
-            --spec-file "Spec=${proof}Spec.lean" --proof-file "Proof=${proof}Proof.lean"
+        [[ -f ${proof}Proof.lean && ( -z $1 || $1 == "$name" ) ]] || continue
+        dir=build/prove/$name src=${proof%/proof/*}/src/proof/$name.rs
+        rm -rf "$dir" && mkdir -p "$dir" && cp crates/recomp/lean/*.lean "$proof"*.lean "$dir"
+        if [[ -f ${proof}code ]]; then
+            if [[ -z $translated ]]; then {{just}} translate; translated=1; fi
+            cp {{out}}{{input}}/*.lean "$dir"
+            {{fw}} lean "$({{just}} exe)" {{out}}{{input}} "${proof}code" "$dir"
+            [[ -f $src ]] || src=crates/recomp/src/proof/offset.rs
+        fi
+        specs=$(cd "$dir" && need Spec | sort -u)
+        files=()
+        for m in $specs; do files+=(--spec-file "$m=$dir/$m.lean"); done
+        for m in $(cd "$dir" && need Proof | sort -u | grep -vxF "$specs"); do files+=(--proof-file "$m=$dir/$m.lean"); done
+        cargo anneal verify rustc "$src" --crate-name "${name//-/_}" "${files[@]}" --lean-memory-mb 7000
+        rm -r "$dir"
         ((++verified))
     done
     ((verified)) || { echo "no matching optimization proofs" >&2; exit 1; }

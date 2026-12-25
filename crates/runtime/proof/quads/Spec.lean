@@ -8,18 +8,17 @@ open Trusted.MirAst Trusted.MirSemantics
 noncomputable def word (x : BitVec 64) : Val :=
   .scalar ⟨.i64, false, bvZeroExtend 128 x⟩
 
--- Uploaded indices for a sprite. A partial draw or invalidated group uses the full scan.
+-- Partial draws use the full scan.
 def indices (v : Nat) : List Nat := [v, v+1, v+2, v+2, v+1, v+3]
 
 def includeIndex (r : Nat × Nat) (v : Nat) : Nat × Nat :=
   (if r.1 ≤ v then r.1 else v, if v < r.2 then r.2 else v)
 
--- Scan the first complete quad, followed by any number of consecutive groups.
 def scan (first extra : Nat) : Nat × Nat :=
   Nat.rec (List.foldl includeIndex (first * 4, first * 4) (indices (first * 4)))
     (fun i r => List.foldl includeIndex r (indices ((first+i+1) * 4))) extra
 
--- The byte range fits the host address space and the validated indices fit u32.
+-- The byte range fits the address space, and the indices fit u32.
 def exactRange (boundary : BitVec 64 → BitVec 64) : Prop :=
   ∀ first extra width : Nat, width ≤ 64 →
     (first+extra+1) * 24 < 2^width → (first+extra+1) * 4 ≤ 2^32 →
@@ -28,9 +27,7 @@ def exactRange (boundary : BitVec 64 → BitVec 64) : Prop :=
     (boundary (BitVec.ofNat 64 ((first+extra+1) * 24))).toNat = bounds.2 + 1 ∧
     bounds.2 < 2^32 ∧ bounds.2 + 1 < 2^width
 
--- Projection of the submission thread. ready summarizes the program, query,
--- VAO and buffer checks. Missing units have a zero sampler. active is the
--- destination of BindTexture and need not be the shader's sampling unit.
+-- ready: the program, query, VAO and buffer checks. active: the unit BindTexture changes.
 structure Inputs where
   unit : Nat
   verified : Nat
@@ -47,8 +44,6 @@ structure GL where
 def fresh (g : GL) : Option Inputs :=
   if g.ready = true ∧ g.sampler g.inputs.unit ≠ 0 then some g.inputs else none
 
--- Whole nonempty triangle draws with u32 indices, after the checked byte
--- arithmetic. As in exactRange, the validated groups fit the index type.
 structure Draw where
   first : Nat
   extra : Nat
@@ -62,7 +57,6 @@ def stop (d : Draw) := (d.first+d.extra+1)*24
 abbrev Hit := Inputs × Nat × Nat × Nat
 abbrev Boundary := BitVec 64 → BitVec 64
 
--- No cached state or boundary calls in the reference.
 def reference (g : GL) (d : Draw) : Option Hit :=
   let i := g.inputs
   let t := g.texture i.unit
@@ -72,7 +66,7 @@ def reference (g : GL) (d : Draw) : Option Hit :=
     then some (i,t,r.1,r.2+1) else none
   else none
 
--- A saved input exists exactly for a nonempty run.
+-- An input is saved exactly for a nonempty run.
 structure Run where
   gl : GL
   saved : Option Inputs
@@ -87,8 +81,7 @@ def cached (b : Boundary) (s : Run) (d : Draw) : Option Hit :=
     if t ≠ 0 ∧ s.gl.target t = false ∧ stop d ≤ i.verified ∧ hi ≤ i.vertices
     then some (i,t,lo,hi) else none
 
--- push and retry are arbitrary outcomes, including allocation failure.
--- A rejected draw or scratch failure flushes without saving anything.
+-- push and retry are arbitrary, allocation failure included.
 inductive Event where
   | active (unit : Nat)
   | bind (is2D : Bool) (texture : Nat)
@@ -121,7 +114,6 @@ def advanceRun (b : Boundary) (s : Run) : Event → Run
     ⟨{s.gl with inputs := i},none⟩
   | .before g => ⟨g,none⟩
 
--- Independently determine whether a run should be pending after the call.
 def pending (g : GL) (live : Bool) : Event → Bool
   | .active _ => live
   | .bind is2D t => if is2D = true ∧ t ≠ 0 ∧ g.inputs.unit = g.active then live else false
@@ -129,8 +121,7 @@ def pending (g : GL) (live : Bool) : Event → Bool
   | .draw d scratch push retry => (reference g d).isSome && scratch && (push || retry)
   | _ => false
 
--- before! flushes ahead of any other state change. Invalid/malformed draws
--- correspond to flush. Test every next draw after any finite event history.
+-- flush also stands for malformed draws.
 def cacheLaw (b : Boundary) : Prop :=
   ∀ g events d, let s := List.foldl (advanceRun b) ⟨g,none⟩ events
     cached b s d = reference s.gl d ∧

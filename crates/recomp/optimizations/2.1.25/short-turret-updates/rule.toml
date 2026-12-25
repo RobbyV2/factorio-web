@@ -1,0 +1,9 @@
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
+replace = "turrets.cpp"
+
+[functions]
+_ZN7Shooter6updateEPK16AttackParameters13IDWithQualityI2IDI13ItemPrototypetEER7Surface7ForceIDRK6VectorbRK11MapPosition = "dcc67cac3bc178e09ba3a3233a17e1e3207b9b3919ed108c54a3cb8edd72a408"
+_ZN6Turret6updateEv = "4889d0912a90d7eb7189996a3e8f9eceea17c55ab674500a942f5e2da5d23013"
+_ZNK15EntityWithOwner10getForceIDEv = "e90de5d65fc995b639c37fcda06fd3ed3dcebacfeb9b4ec6f426d90c4e553190"
+_ZN6Turret15hasAttackTargetEv = "4fd2074152c644b6a6238fae7ab7009b41a36f595599dd5bca3d4c006357a909"
+_ZN6Turret12tryFindEnemyEb = "a30562b1a83dfbb3005cbe55e1f2c026ed5bfced909bf878473575ab563c937e"

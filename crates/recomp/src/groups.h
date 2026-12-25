@@ -213,10 +213,9 @@ struct Layout {
     {
       Surface active(metadata, *s, refs);
       if (active.prepare()) {
+        Reset<Surface*> outer{current, nullptr};
         current = &active;
-        run();
-        current = nullptr;
-        return;
+        return run();
       }
     }
     // Release any partial index before the ordinary load.

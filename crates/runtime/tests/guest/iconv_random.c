@@ -1,19 +1,15 @@
-// Random iconv conversions between the encodings the runtime knows, with //TRANSLIT and //IGNORE, invalid, cut and
-// mislabelled input, converted call by call into output buffers of random sizes. Input to a //TRANSLIT conversion
-// avoids the characters glibc's locale tables transliterate (é to e, € to EUR, U+FEFF to nothing), which the runtime
-// turns into '?' like every other character the target lacks.
+// //TRANSLIT input avoids what glibc's locale tables transliterate and the runtime does not.
 #include <errno.h>
 #include <iconv.h>
 #include <stdio.h>
 #include <string.h>
 #include "rnd.h"
 
-// glibc converts WCHAR_T, its internal form, in one step instead of two, which ends some conversions differently.
+// glibc converts WCHAR_T in one step, which ends some conversions differently.
 static const char *names[] = {"UTF-8",    "UTF-16",   "UTF-16LE", "UTF-16BE", "UCS-2", "UCS-2BE",
                               "UTF-32",   "UTF-32LE", "UTF-32BE", "UCS-4",    "UCS-4LE", "ASCII"};
 #define NAMES (unsigned)(sizeof names / sizeof *names)
 
-// Code points from blocks with no transliteration in glibc's C and C.UTF-8 locales, and from blocks with some.
 static unsigned code(int translit) {
   static const unsigned plain[][2] = {{0x20, 0x7f}, {0x4e00, 0xa000}, {0xac00, 0xd7a4}, {0x1f600, 0x1f650}};
   static const unsigned other[][2] = {{0, 0x20}, {0x80, 0x800}, {0xd7f0, 0xe100}, {0xfff0, 0x10010}, {0x1d400, 0x1d800},
@@ -25,7 +21,7 @@ static unsigned code(int translit) {
 
 static unsigned char in[4096], out[4096];
 
-// Appends c in UTF-8 (fmt 0), UTF-16 (1) or UTF-32 (2), big-endian when be.
+// fmt: 0 UTF-8, 1 UTF-16, 2 UTF-32
 static unsigned put(unsigned n, unsigned c, int fmt, int be) {
   unsigned char *p = in + n;
   switch (fmt) {
@@ -58,14 +54,13 @@ int main(void) {
   static const char *flags[] = {"", "//TRANSLIT", "//IGNORE", "//TRANSLIT//IGNORE"};
   for (int round = 0; round < 10000; round++) {
     const char *from = names[rnd(NAMES)], *to = names[rnd(NAMES)];
-    // glibc's transliteration into UTF-16 or UTF-32 with a byte-order mark can report input it wrote out as unread
+    // Before a byte-order mark glibc can report transliterated input as unread.
     const char *flag = flags[!strcmp(to, "UTF-16") || !strcmp(to, "UTF-32") ? 2 * rnd(2) : rnd(4)];
     char target[40];
     snprintf(target, sizeof target, "%s%s", to, flag);
     int translit = strstr(flag, "TRANSLIT") != NULL;
     int fmt = strstr(from, "8") || !strcmp(from, "ASCII") ? 0 : strstr(from, "16") || strstr(from, "2") ? 1 : 2;
-    // glibc reads UCS-4 big-endian and the other names without an order little-endian; transliterated input keeps
-    // to that, so that no character from the tables turns up
+    // glibc reads UCS-4 big-endian and other names without an order little-endian.
     int be = translit ? strstr(from, "BE") || !strcmp(from, "UCS-4") : strstr(from, "BE") || (!strstr(from, "LE") && rnd(2));
     if (!translit && rnd(8) == 0) fmt = rnd(3), be = rnd(2);
     unsigned n = 0;

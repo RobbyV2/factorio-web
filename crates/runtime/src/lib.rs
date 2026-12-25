@@ -4,9 +4,13 @@ extern crate alloc;
 #[cfg(not(target_family = "wasm"))]
 extern crate std;
 
+#[cfg(target_family = "wasm")]
+mod bitmaps;
 #[cfg(any(test, target_family = "wasm"))]
 mod config;
 mod fmt;
+#[cfg(target_family = "wasm")]
+mod fork;
 mod fs;
 #[cfg(target_family = "wasm")]
 mod game;
@@ -56,7 +60,7 @@ pub(crate) fn memory_pages() -> usize {
     wasm::memory_size(0)
 }
 
-// The dispatcher borrows the low byte of the address for cold tail calls.
+// The dispatcher borrows the low byte of the address.
 #[repr(C, align(256))]
 pub struct Ctx {
     pub x: [u64; 31],
@@ -72,7 +76,7 @@ const _: () = {
     assert!(align_of::<Ctx>() == 256 && size_of::<Ctx>() == 1024);
 };
 
-// Per-thread runtime state sits directly below the guest thread pointer, where glibc keeps struct pthread on AArch64.
+// right below the guest's thread pointer, as glibc's struct pthread
 #[repr(C)]
 pub struct Thread {
     pub errno: i32,
@@ -88,7 +92,6 @@ pub fn thread(c: &Ctx) -> *mut Thread {
 
 pub static EXE: AtomicU64 = AtomicU64::new(0);
 
-// The guest executable as its command line named it, what dladdr reports.
 pub fn exe() -> u64 {
     EXE.load(Ordering::Relaxed)
 }
@@ -97,7 +100,6 @@ pub fn set_errno(c: &Ctx, e: i32) {
     unsafe { (*thread(c)).errno = e }
 }
 
-// A libc call's return: the value, or `fail` with errno set
 pub fn or<T>(c: &Ctx, r: Result<T, i32>, fail: T) -> T {
     r.unwrap_or_else(|e| {
         set_errno(c, e);
@@ -105,12 +107,14 @@ pub fn or<T>(c: &Ctx, r: Result<T, i32>, fail: T) -> T {
     })
 }
 
-// A libc call's return: 0, or -1 with errno set
 pub fn status(c: &Ctx, r: Result<(), i32>) -> i32 {
     or(c, r.map(|()| 0), -1)
 }
 
-// A pthread or getaddrinfo return: 0 or the error number
+fn allocated(c: &Ctx, p: u64) -> u64 {
+    or(c, if p == 0 { Err(ENOMEM) } else { Ok(p) }, 0)
+}
+
 pub fn code(r: Result<(), i32>) -> i32 {
     r.err().unwrap_or(0)
 }
@@ -161,7 +165,6 @@ pub fn errno_to_guest(e: i32) -> i32 {
     }
 }
 
-// Guest pointers are trusted exactly as C trusts them; on the host they are host pointers.
 pub fn rd<T: Copy>(a: u64) -> T {
     unsafe { (a as usize as *const T).read_unaligned() }
 }
@@ -211,7 +214,6 @@ pub fn put_str(a: u64, s: &[u8]) {
     wr(a + s.len() as u64, 0u8);
 }
 
-// A 64-bit guest pointer slot that a Rust static can initialize at compile time.
 #[repr(C, align(8))]
 pub struct GPtr<T> {
     p: *const T,
@@ -253,8 +255,13 @@ impl<T> Lock<T> {
             core::hint::spin_loop();
         }
         let r = f(unsafe { &mut *self.v.get() });
-        self.busy.store(false, Ordering::Release);
+        self.release();
         r
+    }
+
+    // Also opens a forked child's copy of a lock held during the fork.
+    pub(crate) fn release(&self) {
+        self.busy.store(false, Ordering::Release);
     }
 }
 
@@ -268,7 +275,7 @@ pub struct Pos {
     s: u64,
 }
 
-// AAPCS64: eight registers per class, then 8-byte stack slots (16 for a 128-bit value) in argument order.
+// AAPCS64: eight registers per class, then stack slots of 8 bytes, 16 for a 128-bit value
 impl Pos {
     fn int(&mut self, c: &Ctx) -> u64 {
         self.g += 1;
@@ -330,7 +337,7 @@ impl Ret for bool {
     }
 }
 
-// size_t from a 64-bit guest saturates, so an oversized request fails instead of wrapping on wasm32.
+// Saturates, so that an oversized request fails instead of wrapping on wasm32.
 impl Arg for usize {
     fn get(c: &Ctx, p: &mut Pos) -> Self {
         usize::try_from(p.int(c)).unwrap_or(usize::MAX)
@@ -393,9 +400,7 @@ impl Ret for () {
     fn put(self, _: &mut Ctx) {}
 }
 
-// An import entry decoding its arguments from Ctx; exported as its name unless #[export_name] says otherwise, and
-// as each alias after `|`. A body without `[c]` gets no reference to Ctx, as guest callbacks it reaches through
-// start::context() use the same Ctx.
+// A body without `[c]` gets no Ctx, because callbacks it reaches use the same one.
 macro_rules! imports {
     ($($(#[export_name = $export:expr])? fn $name:ident $(| $alias:ident)* $([$c:ident])? ($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)? $body:block)*) => {$(
         #[unsafe(export_name = $crate::first!($($export,)? stringify!($name)))]
@@ -409,7 +414,7 @@ macro_rules! imports {
                 (c.x[30], $(<$t as $crate::Arg>::get(c, _p),)*)
             };
             let r = body($($crate::first!(unsafe { &mut *ctx }, $c),)? $($a),*);
-            // guest code the body called left by longjmp or exception when x30 changed: x0 is the transfer's
+            // x30 changed: guest code left by longjmp or exception, and x0 is its.
             if unsafe { (*ctx).x[30] } == ret {
                 $crate::Ret::put(r, unsafe { &mut *ctx });
             }
@@ -489,8 +494,9 @@ impl VaList {
     }
 }
 
-// The host C library: Emscripten's in the browser, glibc under host tests.
 mod libc {
+    #[cfg(target_family = "wasm")]
+    use core::ffi::c_char;
     use core::ffi::c_void;
 
     #[repr(C)]
@@ -506,6 +512,8 @@ mod libc {
         pub fn emscripten_date_now() -> f64;
         pub fn nanosleep(req: *const Timespec, rem: *mut Timespec) -> i32;
         pub fn getentropy(buf: *mut c_void, len: usize) -> i32;
+        #[cfg(target_family = "wasm")]
+        pub fn getenv(name: *const c_char) -> *const c_char;
         pub fn posix_memalign(out: *mut *mut c_void, align: usize, n: usize) -> i32;
         pub fn malloc_usable_size(p: *mut c_void) -> usize;
         #[cfg(target_family = "wasm")]
@@ -527,6 +535,10 @@ unsafe extern "C" {
     fn guest_call(c: &mut Ctx, pc: u64);
     fn guest_unwind();
     fn guest_try_call(c: &mut Ctx, pc: u64) -> i32;
+    #[cfg(target_family = "wasm")]
+    fn page_stop(message: *const u8, len: usize);
+    #[cfg(target_family = "wasm")]
+    fn data_spare() -> i32;
 }
 
 pub fn write(fd: i32, mut b: &[u8]) -> Result<(), i32> {
@@ -540,15 +552,13 @@ pub fn write(fd: i32, mut b: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-// Emscripten implements only the first four Linux clocks; the coarse, raw and boot clocks read their base clock.
 pub fn clock(id: i32) -> Result<i64, i32> {
     let id = match id {
         5 => 0,
         4 | 6 | 7 => 1,
         id => id,
     };
-    // The product clock_gettime computes from this whole number of ms, without its BigInt round trip through JS: the
-    // game reads this clock around each entity type.
+    // without clock_gettime's BigInt: the game reads this clock around each entity type
     #[cfg(target_family = "wasm")]
     if id == 0 {
         return Ok((unsafe { libc::emscripten_date_now() } * 1e6) as i64);
@@ -569,7 +579,7 @@ pub fn entropy(b: &mut [u8]) {
     }
 }
 
-// The translator's guest_find reserves the top 4 GiB of the guest address space for Wasm table indices.
+// guest_find reserves the top 4 GiB for wasm table indices.
 const CALLBACK_TAG: u64 = 0xffff_ffff_0000_0000;
 
 pub fn is_guest_fn(address: u64) -> bool {
@@ -580,11 +590,9 @@ pub fn guest_fn(f: extern "C" fn(*mut Ctx)) -> u64 {
     CALLBACK_TAG | f as usize as u64
 }
 
-// What a wrap_<symbol> receives: the translated original, which takes its arguments from Ctx as the wrapper did.
 pub type Real = extern "C" fn(*mut Ctx);
 
-// The guest address of a symbol, which the translator's dispatch.c stores in the exported sym_<symbol> before main
-// when the game has that symbol.
+// set by the translator's dispatch.c before main
 #[repr(C)]
 pub struct Sym(AtomicU64, &'static str);
 
@@ -610,7 +618,6 @@ impl Sym {
     }
 }
 
-// `NAME = "mangled symbol"` entries, each a Sym static exported as sym_<symbol>.
 #[cfg(target_family = "wasm")]
 macro_rules! syms {
     ($($vis:vis $name:ident = $symbol:literal),* $(,)?) => {$(
@@ -621,13 +628,10 @@ macro_rules! syms {
 #[cfg(target_family = "wasm")]
 pub(crate) use syms;
 
-// The game's GlobalContext*, which hooks in several modules read.
 #[cfg(target_family = "wasm")]
 syms! { pub GLOBAL_CONTEXT = "global" }
 
-// None when a longjmp or exception left the guest code: the caller then returns at once, as the transfer expects.
-// Under Wasm EH, `guest_call` unwinds directly through Rust frames without locks/cleanup; use `catch_call` + `rethrow`
-// where cleanup is required.
+// None after a longjmp or exception: return at once, or use catch_call and rethrow for cleanup.
 pub fn try_call(c: &mut Ctx, pc: u64, args: &[u64]) -> Option<u64> {
     let ret = c.x[30];
     let r = call(c, pc, args);
@@ -649,14 +653,20 @@ pub fn call(c: &mut Ctx, pc: u64, args: &[u64]) -> u64 {
     c.x[0]
 }
 
-// glibc on AArch64 aligns every allocation to 16; Emscripten's malloc aligns to 8.
+// glibc on AArch64 aligns to 16, Emscripten to 8.
 const ALIGN: usize = 16;
 
 fn memalign(align: usize, n: usize) -> *mut u8 {
     let mut p = core::ptr::null_mut();
     match unsafe { libc::posix_memalign(&mut p, align, n) } {
         0 => p.cast(),
-        _ => core::ptr::null_mut(),
+        #[cfg(target_family = "wasm")]
+        _ if unsafe { data_spare() } != 0 => memalign(align, n),
+        _ => {
+            #[cfg(target_family = "wasm")]
+            start::short(n);
+            core::ptr::null_mut()
+        }
     }
 }
 
@@ -677,7 +687,7 @@ pub fn realloc(p: u64, n: usize) -> u64 {
         return 0;
     }
     let old = p as usize as *mut _;
-    // An ordinary realloc can release the original and return a misaligned block.
+    // realloc could free the block and return a misaligned one.
     #[cfg(target_family = "wasm")]
     if p.is_multiple_of(ALIGN as u64) && !unsafe { libc::realloc_in_place(old, n) }.is_null() {
         return p;
@@ -695,6 +705,12 @@ pub fn realloc(p: u64, n: usize) -> u64 {
         free(p);
     }
     q
+}
+
+#[cfg(target_family = "wasm")]
+fn variable(name: &core::ffi::CStr) -> Option<&'static [u8]> {
+    let v = unsafe { libc::getenv(name.as_ptr()) };
+    (!v.is_null()).then(|| cstr(addr(v)))
 }
 
 struct Heap;
@@ -742,7 +758,7 @@ fn env_valid(name: &[u8]) -> Result<(), i32> {
     }
 }
 
-// Replaces or drops the entry for name, then publishes a fresh array; glibc likewise never frees entry strings.
+// glibc never frees entry strings either.
 fn env_set(name: &[u8], entry: Option<u64>) -> Result<(), i32> {
     ENV_OWNED.with(|owned| {
         let mut v = env_entries().to_vec();
@@ -768,36 +784,22 @@ fn env_set(name: &[u8], entry: Option<u64>) -> Result<(), i32> {
 
 imports! {
     fn imp_malloc[c](n: usize) -> u64 {
-        match malloc(n) {
-            0 => {
-                set_errno(c, ENOMEM);
-                0
-            }
-            p => p,
-        }
+        allocated(c, malloc(n))
     }
 
     fn imp_calloc[c](n: usize, size: usize) -> u64 {
-        match n.checked_mul(size).map(|t| (malloc(t), t)) {
-            Some((p @ 1.., t)) => {
-                slice_mut::<u8>(p, t).fill(0);
-                p
-            }
-            _ => {
-                set_errno(c, ENOMEM);
-                0
-            }
+        let t = n.saturating_mul(size);
+        let p = allocated(c, malloc(t));
+        if p != 0 {
+            slice_mut::<u8>(p, t).fill(0);
         }
+        p
     }
 
     fn imp_realloc[c](p: u64, n: usize) -> u64 {
         match realloc(p, n) {
             0 if p != 0 && n == 0 => 0,
-            0 => {
-                set_errno(c, ENOMEM);
-                0
-            }
-            q => q,
+            q => allocated(c, q),
         }
     }
 
@@ -806,6 +808,8 @@ imports! {
         if samples::release(p) {
             return;
         }
+        #[cfg(target_family = "wasm")]
+        bitmaps::freed(p);
         free(p)
     }
 
@@ -825,7 +829,7 @@ imports! {
     fn imp_malloc_trim(pad: usize) -> i32 {
         #[cfg(target_arch = "wasm64")]
         {
-            // Collect free pages for reuse. Wasm linear memory cannot shrink.
+            // Wasm memory cannot shrink.
             unsafe { libc::mi_collect(pad == 0) };
             0
         }
@@ -867,17 +871,30 @@ imports! {
     }
 }
 
-// Reports on stderr and stops with a wasm trap, whose stack trace names the translated functions.
 pub fn fatal(args: core::fmt::Arguments) -> ! {
-    struct Stderr;
-    impl core::fmt::Write for Stderr {
+    // on the stack: memory may have run out
+    struct Message([u8; 256], usize);
+    impl core::fmt::Write for Message {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let rest = &mut self.0[self.1..];
+            let n = s.len().min(rest.len());
+            rest[..n].copy_from_slice(&s.as_bytes()[..n]);
+            self.1 += n;
             write(2, s.as_bytes()).map_err(|_| core::fmt::Error)
         }
     }
-    let _ = core::fmt::Write::write_fmt(&mut Stderr, format_args!("{args}\n"));
+    let mut message = Message([0; 256], 0);
+    let _ = core::fmt::Write::write_fmt(&mut message, args);
+    let _ = write(2, b"\n");
     #[cfg(target_family = "wasm")]
-    wasm::unreachable();
+    {
+        if fork::child() {
+            fork::exit(134);
+        }
+        // A trap in a worker leaves the page standing without a word.
+        unsafe { page_stop(message.0.as_ptr(), message.1) };
+        wasm::unreachable();
+    }
     #[cfg(not(target_family = "wasm"))]
     std::process::abort()
 }

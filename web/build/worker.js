@@ -1,4 +1,3 @@
-// Runs the steps of a build that build.js asks for, one call at a time. Files pass between steps through OPFS.
 importScripts('install.js');
 
 const text = new TextDecoder();
@@ -9,7 +8,7 @@ async function folder(kind, scope) {
   return all.getDirectoryHandle(encodeURIComponent(new URL(scope).pathname), { create: true });
 }
 
-// Closing the writer publishes the whole file. An interrupted one stays empty.
+// An interrupted write leaves an empty file.
 async function save(dir, name, bytes) {
   const file = await dir.getFileHandle(name, { create: true });
   await chunks(bytes).pipeTo(await file.createWritable());
@@ -28,7 +27,7 @@ async function download([size, hash, file]) {
 // Wasm passes addresses above 2 GiB as negative numbers.
 const unsigned = (call) => (...args) => call(...args.map((n) => (typeof n == 'number' ? n >>> 0 : n)));
 
-// The little of WASI that Rust's standard library calls. Bad descriptor (8) ends its search for directories.
+// what Rust's std calls of WASI. Bad descriptor (8) ends its search for directories.
 function system(memory) {
   const view = () => new DataView(memory.buffer);
   const none = (count, bytes) => (view().setUint32(count, 0, true), view().setUint32(bytes, 0, true), 0);
@@ -56,7 +55,7 @@ function system(memory) {
   return { imports: new Proxy(calls, { get: (all, name) => unsigned(all[name] ?? (() => 8)) }), message: () => message };
 }
 
-// Starts `fw` with a thread per worker, made ready beforehand: a step cannot wait for a worker to load.
+// A step cannot wait for a worker to load, so the threads start first.
 async function steps(module, threads, read, write) {
   const memory = new WebAssembly.Memory({ initial: 1024, maximum: 65536, shared: true });
   const { imports, message } = system(memory);
@@ -92,7 +91,6 @@ async function steps(module, threads, read, write) {
     },
   });
   exports._initialize();
-  // Calls an export, passing the bytes of each array, or array of parts, as an address and length.
   return async (name, ...args) => {
     const flat = args.flatMap((arg) => {
       if (typeof arg == 'number') return [arg];
@@ -131,8 +129,8 @@ function reader(file, progress) {
   };
 }
 
-// LLVM's tools keep state for one run, so each run is an instance of its own.
-async function llvmRun(module, tool, args, files, output) {
+// LLVM's tools keep state, so each run is an instance of its own.
+async function llvmRun(module, tool, args, files, output, map) {
   const log = [];
   const instance = await llvm({
     thisProgram: tool,
@@ -149,7 +147,7 @@ async function llvmRun(module, tool, args, files, output) {
     status = e.status ?? (log.push(e.message), 1);
   }
   if (status) throw new Error(log.join('\n') || `${tool}: exit status ${status}`);
-  return instance.FS.readFile(output);
+  return map ? [output, map].map((name) => instance.FS.readFile(name)) : instance.FS.readFile(output);
 }
 
 const calls = {
@@ -168,7 +166,7 @@ const calls = {
       try {
         exports.wasi_thread_start(...data);
       } catch (e) {
-        // The thread that started this one now waits for it and hears nothing.
+        // The thread that started this one waits and hears nothing.
         new BroadcastChannel('build').postMessage(message() || e.message);
       }
     };
@@ -181,7 +179,6 @@ const calls = {
     return game;
   },
 
-  // Stores the game's data in the site's pack store and what the other steps start from in the build's folder.
   async unpack(scope, module, file) {
     const [data, work] = [await folder('.data', scope), await folder('.build', scope)];
     const [packs, executable] = [[], []];
@@ -200,24 +197,25 @@ const calls = {
       packs.push([hash, bytes.length, hash, bytes.length]);
     });
     await call('unpack');
-    await save(work, 'packs.json', new TextEncoder().encode(JSON.stringify([packs.length, packs, [], packs.length])));
+    // The packs follow the archive, so none is worth reading ahead.
+    await save(work, 'packs.json', new TextEncoder().encode(JSON.stringify([packs.length, packs, [], 0])));
   },
 
-  async translate(scope, module, executable, runtime, threads) {
+  async translate(scope, module, executable, runtime, optimizations, threads) {
     const work = await folder('.build', scope);
     const files = {};
     const call = await steps(module, threads, null, async (name, bytes) => {
+      if (name == 'optimizations') return console.info(name, text.decode(bytes));
       await save(work, name, bytes);
       files[name] = bytes.length;
     });
-    await call('translate', executable, await download(runtime), threads);
+    await call('translate', executable, await download(runtime), optimizations ? await download(optimizations) : new Uint8Array(), threads);
     return files;
   },
 
-  // Loads LLVM once for the runs that follow on this worker.
   prepare(script, module) {
     importScripts(script);
-    calls.llvm = (tool, args, files, output) => llvmRun(module, tool, args, files, output);
+    calls.llvm = (...run) => llvmRun(module, ...run);
   },
 
   async compile(scope, name, flags) {
@@ -227,7 +225,6 @@ const calls = {
     await work.removeEntry(name);
   },
 
-  // Memory64 places entities with a unit made for each game.
   async place(scope, { flags, before, after }) {
     const work = await folder('.build', scope);
     const parts = [await download(before), await load(work, 'placement.h'), await download(after)];
@@ -241,16 +238,18 @@ const calls = {
       ...objects.map(async (name) => [name, await load(work, name)]),
       ...Object.entries(kit.files).map(async ([name, file]) => [name, await download(file)]),
     ]);
-    await save(work, 'game.wasm', await calls.llvm('wasm-ld', args, files, 'game.wasm'));
+    const [wasm, map] = await calls.llvm('wasm-ld', [...args, '--Map=game.map'], files, 'game.wasm', 'game.map');
+    await save(work, 'game.wasm', wasm);
+    await save(work, 'game.map', map);
   },
 
-  async glue(scope, module, template) {
+  async glue(scope, module, template, threads) {
     const work = await folder('.build', scope);
-    const call = await steps(module, 1, null, (name, bytes) => save(work, name, bytes));
+    const call = await steps(module, threads, null, (name, bytes) => save(work, name, bytes));
+    await call('settle', await load(work, 'game.wasm'), await load(work, 'game.map'), threads);
     await call('glue', await download(template), await load(work, 'game.wasm'));
   },
 
-  // Puts the game where a site's service worker would have, then commits it as an installation.
   async install(scope, shell, about) {
     const work = await folder('.build', scope);
     const entries = shell.map(([path, size, hash, type, file]) => [path, hash, type, () => download([size, hash, file.slice(5)])]);
@@ -281,7 +280,7 @@ const calls = {
   },
 };
 
-// The manifest promises 256 pixels, the size installed apps need, and the game's icon has 128.
+// Installed apps need 256 pixels, and the game's icon has 128.
 async function enlarge(bytes) {
   const bitmap = await createImageBitmap(new Blob([bytes]), { resizeWidth: 256, resizeHeight: 256, resizeQuality: 'high' });
   const canvas = new OffscreenCanvas(256, 256);

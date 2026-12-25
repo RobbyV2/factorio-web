@@ -1,4 +1,4 @@
-// The repeated first ID encodes an unoccupied second slot.
+// A repeated first ID means that the second slot is free.
 pub fn slot(first: u32, second: u32, texture: u32, cut: bool) -> u32 {
     if cut {
         2

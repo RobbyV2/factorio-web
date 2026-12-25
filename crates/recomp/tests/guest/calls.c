@@ -68,6 +68,56 @@ u64 shortcut(u64 a);
 __asm__(FN(shortcut_owner, " add x0, x0, #3\n.Lshortcut:\n lsl x0, x0, #1\n ret\n")
         FN(shortcut, " add x0, x0, #10\n b .Lshortcut\n"));
 
+// a callee that changes callee-saved registers which its caller has saved and reads after the call, as OpenSSL's Keccak
+// permutation does with d8-d15; the callee also uses the upper half of v8, which its caller never names
+u64 keeps_state(u64 a);
+__asm__(FN(keeps_state, " stp x29, x30, [sp, #-48]!\n stp x19, x20, [sp, #16]\n stp d8, d9, [sp, #32]\n mov x19, x0\n"
+                        " fmov d8, x0\n bl next_state\n bl next_state\n fmov x0, d8\n add x0, x0, x19, lsl #16\n"
+                        " ldp d8, d9, [sp, #32]\n ldp x19, x20, [sp, #16]\n ldp x29, x30, [sp], #48\n ret\n")
+        FN(next_state, " ext v8.16b, v8.16b, v8.16b, #8\n add v8.2d, v8.2d, v8.2d\n add x19, x19, #5\n ret\n"));
+
+// the same behind a jump that follows the callee's own epilogue, and after a store of the register that is no save
+u64 passes_state(u64 a, u64 *p);
+__asm__(FN(passes_state, " stp x29, x30, [sp, #-48]!\n stp x19, x20, [sp, #16]\n stp d8, d9, [sp, #32]\n"
+                         " mov x19, x0\n mov x20, #1\n fmov d8, x0\n bl jump_state\n bl store_state\n add x0, x19, x20, lsl #16\n"
+                         " ldp d8, d9, [sp, #32]\n ldp x19, x20, [sp, #16]\n ldp x29, x30, [sp], #48\n ret\n")
+        FN(jump_state, " str x19, [sp, #-16]!\n mov x19, #9\n ldr x19, [sp], #16\n b next_state\n")
+        FN(store_state, " str x20, [x1]\n add x20, x20, #7\n ret\n"));
+
+// x19 comes back changed from a function that only a jump without a frame leads to
+u64 owes_jump(u64 a);
+__asm__(FN(owes_jump, " stp x29, x30, [sp, #-32]!\n str x19, [sp, #16]\n mov x19, x0\n bl hop_state\n"
+                      " add x0, x0, x19, lsl #24\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n")
+        FN(hop_state, " b smash_state\n")
+        FN(smash_state, " mov x19, #77\n add x0, x19, #1\n ret\n"));
+
+// one return leaves x19 changed, the other as the caller had it
+u64 either_state(u64 a, u64 set);
+__asm__(FN(either_state, " stp x29, x30, [sp, #-32]!\n str x19, [sp, #16]\n mov x19, x0\n mov x0, x1\n"
+                         " bl set_state\n mov x0, x19\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n")
+        FN(set_state, " cbz x0, 1f\n mov x19, #21\n ret\n1:\n ret\n"));
+
+// x19 comes back changed through a jump to a function that keeps it, but passes its own x19 to another meanwhile
+u64 owes_state(u64 a);
+__asm__(FN(owes_state, " stp x29, x30, [sp, #-32]!\n str x19, [sp, #16]\n mov x19, x0\n bl leave_state\n"
+                       " add x0, x0, x19, lsl #16\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n")
+        FN(leave_state, " add x19, x19, #2\n b own_state\n")
+        FN(own_state, " stp x29, x30, [sp, #-32]!\n str x19, [sp, #16]\n mov x19, #77\n bl read_state\n"
+                      " ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n")
+        FN(read_state, " add x0, x19, #1\n ret\n"));
+
+// x19 and d8 come back by a way that is no restore: from a second copy, and in a 16-byte load
+u64 second_copy(u64 a);
+__asm__(FN(second_copy, ".cfi_startproc\n stp x29, x30, [sp, #-48]!\n str x19, [sp, #16]\n str d8, [sp, #32]\n mov x19, #0x77\n"
+                        " mov x9, #0x55\n fmov d8, x9\n bl copies_twice\n bl loads_wide\n add x0, x0, x19, lsl #16\n"
+                        " fmov x9, d8\n add x0, x0, x9, lsl #32\n ldr d8, [sp, #32]\n ldr x19, [sp, #16]\n"
+                        " ldp x29, x30, [sp], #48\n ret\n.cfi_endproc\n")
+        FN(copies_twice, ".cfi_startproc\n stp x29, x30, [sp, #-48]!\n str x19, [sp, #16]\n str x19, [sp, #32]\n"
+                         " mov x19, x0\n add x0, x19, #1\n ldr x19, [sp, #32]\n ldp x29, x30, [sp], #48\n ret\n"
+                         ".cfi_endproc\n")
+        FN(loads_wide, ".cfi_startproc\n stp x29, x30, [sp, #-48]!\n stp d8, d9, [sp, #16]\n fmov d8, x0\n fmov x0, d8\n"
+                       " add x0, x0, #1\n ldr q8, [sp, #16]\n ldp x29, x30, [sp], #48\n ret\n.cfi_endproc\n"));
+
 int main(void) {
   hex("many", many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12));
   struct pair p = mkpair(OPAQUE(0x1234));
@@ -85,5 +135,12 @@ int main(void) {
   u64 (*volatile via_pointer)(u64, u64, double) = leaf_sum;
   hex("leaf", leaf_caller(OPAQUE(0)) ^ leaf_caller(OPAQUE(4)) ^ via_pointer(9, 5, 3.0));
   hex("loop", loop_x19(OPAQUE(7)));
+  hex("state", keeps_state(OPAQUE(3)));
+  u64 kept;
+  hex("passed", passes_state(OPAQUE(3), &kept) + kept);
+  hex("jump", owes_jump(OPAQUE(3)));
+  hex("owed", owes_state(OPAQUE(3)));
+  hex("either", either_state(OPAQUE(3), OPAQUE(0)) | either_state(OPAQUE(3), OPAQUE(1)) << 16);
+  hex("second", second_copy(OPAQUE(3)));
   return 3;
 }

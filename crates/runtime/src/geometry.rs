@@ -3,8 +3,7 @@ use core::ops::Range;
 
 use crate::proof::{batch, quads::vertex_boundary};
 
-// Each complete group of six u32 indices spans four consecutive vertices. Check the
-// buffer once at upload. A write invalidates the prefix from its first changed byte.
+// bytes that hold whole quads, each four consecutive vertices
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Quads(usize);
 
@@ -26,7 +25,6 @@ impl Quads {
         self.0 = self.0.min(at);
     }
 
-    // Only a verified quad prefix permits concatenating the original indices.
     pub fn range(&self, at: usize, count: usize) -> Option<Range<usize>> {
         let end = count.checked_mul(4)?.checked_add(at)?;
         if count == 0 || end > self.0 || !at.is_multiple_of(24) || !count.is_multiple_of(6) {
@@ -123,7 +121,7 @@ impl SpriteRun {
         true
     }
 
-    // Tag only the upload copy. The game's shadow retains the original flags.
+    // only the uploaded copy: the shadow keeps the game's flags
     pub fn tag(&self, bytes: &mut [u8]) {
         let (quads, tail) = bytes.as_chunks_mut::<96>();
         assert!(tail.is_empty() && quads.len() == self.slots.len());
@@ -135,7 +133,6 @@ impl SpriteRun {
     }
 }
 
-// Disjoint dirty intervals. A draw may consume just the middle of a mapped buffer.
 #[derive(Default)]
 pub(crate) struct Pending(Vec<Range<usize>>);
 
@@ -162,7 +159,7 @@ impl Pending {
         }
     }
 
-    // Send all dirty bytes a draw needs in one upload. Gaps inside that span already match the shadow.
+    // Gaps inside the span already match the shadow.
     pub fn take(&mut self, range: Range<usize>) -> Option<Range<usize>> {
         let i = self.0.partition_point(|r| r.end <= range.start);
         let j = self.0.partition_point(|r| r.start < range.end);

@@ -1,0 +1,12 @@
+# Tested, not proven.
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
+[functions]
+_ZN23LogisticCellSearchLogic14findCellNearbyEP15LogisticNetworkRK11MapPosition17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjE8OptionalIS2_18OptionalEmptyValueIS2_EE = "e27bd887c7e4e61a5a1e2b36fb949b73903252cff2202980a8c494aef48797b6"
+_ZNK12LogisticCell10canStationE17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjE = "5129109019c692a959c03b13e66617759f04906116e9376c0d52ea7d7a0eaee4"
+_ZNK12LogisticCell15hasFreeSpaceForE17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjEb = "b2f0d535050c530c4cc1609d369bfa510f0ecf3941ae9e09ae9caebae4773d74"
+
+[[edit]]
+function = "_ZN23LogisticCellSearchLogic14findCellNearbyEP15LogisticNetworkRK11MapPosition17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjE8OptionalIS2_18OptionalEmptyValueIS2_EE"
+at = 0x164
+before = true
+insert = "lose.h"

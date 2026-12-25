@@ -1,4 +1,4 @@
-// Each slab has 512 prefixes, then the corresponding 512 suffixes.
+// Each slab has 512 prefixes, then their 512 suffixes.
 pub fn offset(index: u32) -> u32 {
     ((index >> 9) << 18) | ((index & 511) << 8)
 }

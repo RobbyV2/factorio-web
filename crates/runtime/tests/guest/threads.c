@@ -35,7 +35,7 @@ int main(void) {
   }
   pthread_t q;
   void *r;
-  pthread_create(&q, 0, quit, (void *)41);
+  pthread_create(&q, 0, quit, (void *)0x2900000029);
   pthread_join(q, &r);
   printf("exit value %ld, main counter %d\n", (long)(intptr_t)r, counter);
   return 0;

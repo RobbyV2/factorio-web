@@ -1,0 +1,29 @@
+# Tested, not proven.
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
+[functions]
+_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE = "3c2fa017def83bd771356c7ba95083a594c01c27d853f775507fc474aa7c6cb3"
+_ZN8Particle6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE = "ecaef550711842e7af6c52158221e6e592f7443eb722f1b39bee6d340df62906"
+
+[[edit]]
+function = "_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE"
+at = 0x70
+before = true
+insert = "rest.h"
+
+[[edit]]
+function = "_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE"
+at = 0x100
+before = true
+insert = "rest.h"
+
+[[edit]]
+function = "_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE"
+at = 0x190
+before = true
+insert = "rest.h"
+
+[[edit]]
+function = "_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE"
+at = 0x220
+before = true
+insert = "rest.h"

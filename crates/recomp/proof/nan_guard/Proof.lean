@@ -1,8 +1,10 @@
 prelude
 import Expected
+import Ties
 import Anneal.MirWp.Execution
 import Anneal.BitVecArith
 
+noncomputable section
 namespace Proof
 open Trusted.MirAst Trusted.MirSemantics Anneal.MirWp Anneal.NatBitwise Spec
 
@@ -272,7 +274,7 @@ theorem verify : Expected.claim := by
       subst h4; subst h5; subst h6
       rw [checkArgsMatch_nil_iff.mp tz]
       exact executes_safe (run w r o)
-  · refine ⟨exactExtrema, sinks, ?_, backward, fun _ _ _ _ _ h => ⟨coverage h, necessary h, equivalent h⟩⟩
+  · refine ⟨exactExtrema, Lists.hold, Group.alike ⟨by decide, by decide⟩ (by decide), Group.alike ⟨by decide, by decide⟩ (by decide), sinks, ?_, backward, fun _ _ _ _ _ h => ⟨coverage h, necessary h, equivalent h⟩⟩
     intro w r o
     refine behavior_of_returns rfl rfl ?_ (executes_returns (run w r o))
     change checkArgsMatch [word w, word r, word o] [.int .i64 false, .int .i64 false, .int .i64 false] = true

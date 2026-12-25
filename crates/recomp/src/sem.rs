@@ -11,12 +11,16 @@ use crate::lift::{
     Env, Flow, Insts, LOAD_BASE, Lifted, NZCV, Stats, Table, Tables, flow, jump_table, targets,
 };
 
+use crate::access;
 use Opcode::*;
 use Operand::*;
+use bank::BANK;
+use division::Division;
 
-mod arithmetic;
+pub(crate) mod arithmetic;
+pub(crate) mod bank;
+pub(crate) mod division;
 mod frame;
-pub(crate) mod loops;
 mod prefetch;
 
 const CALLER_SAVED_X: u32 = 0x4007_ffff;
@@ -38,9 +42,9 @@ fn certify(
     live: u64,
     successors: impl Iterator<Item = u64>,
 ) {
-    let missing = std::iter::once(0).chain(successors).fold(0, |bad, next| {
-        bad | crate::writeback::missing(read, kill, next, live)
-    });
+    let missing = std::iter::once(0)
+        .chain(successors)
+        .fold(0, |bad, next| bad | (read | next & !kill) & !live);
     assert_eq!(
         missing, 0,
         "invalid register flow in f_{entry:x} at site {site}: {missing:#x}"
@@ -55,6 +59,10 @@ struct Site {
     tail: String,
     used: u64,
     defd: u64,
+    // BANK registers a call returns changed
+    changes: u64,
+    // those read after it by the function it falls through to, or by the caller through that
+    after: u64,
     flags: Flags,
     reader: Option<Reader>,
     tail_reader: Option<Reader>,
@@ -106,10 +114,16 @@ struct F<'a> {
     insts: Insts,
     labels: BTreeSet<u64>,
     tables: Tables,
+    // by address, the register that still indexes the table and is known to lie within it
+    indexes: BTreeMap<u64, u16>,
     resume: BTreeSet<u64>,
     jumps: BTreeSet<u64>,
     loops: BTreeSet<u64>,
     excl: bool,
+    // by address, the data operands that only save a BANK register or load it back
+    elided: BTreeMap<u64, u8>,
+    // the access being lifted becomes one Wasm atomic
+    atomic: bool,
     used: u64,
     defd: u64,
     flags: Flags,
@@ -135,7 +149,18 @@ pub(crate) fn defs(env: &Env, a: u64, i: &Instruction) -> u64 {
     }
 }
 
-pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted {
+pub(crate) fn keeps_flags(env: &Env, a: u64, i: &Instruction) -> bool {
+    let mut f = F::new(env);
+    f.inst(a, i).is_some()
+        && matches!(
+            (flow(a, i), &f.flags),
+            (Flow::Next | Flow::Branch(_), Flags::Kept)
+        )
+}
+
+// `edited` marks where the C of each instruction starts, for `Optimizations::edit` to take out again, and says whether
+// all vector registers need the vector type.
+pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Lifted {
     let mut f = F::new(env);
     f.hot = hot && !env.trace;
     let end = env.entries[&entry];
@@ -234,6 +259,16 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
         }
     }
     f.labels.extend(f.tables.values().flatten().flatten());
+    f.indexes = read
+        .iter()
+        .filter(|&(&br, t)| {
+            let targets = f.tables.get(&br).into_iter().flatten().flatten().count() as u64;
+            let mut way = f.insts.range(t.at..br);
+            let keeps = |a: u64, i: &Instruction| defs(env, a, i) >> t.index & 1 == 0;
+            t.bound == Some(targets) && way.all(|(&a, i)| i.is_some_and(|i| keeps(a, &i)))
+        })
+        .map(|(&br, t)| (br, t.index))
+        .collect();
     let (lo, hi) = (
         *f.insts.keys().next().unwrap_or(&0),
         *f.insts.keys().last().unwrap_or(&0),
@@ -259,7 +294,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
     if below {
         f.labels.insert(entry);
     }
-    if f.hot && !no_scalar {
+    if f.hot && edited != Some(true) {
         let (mut d_used, mut non_d) = (0u32, 0u32);
         for i in f.insts.values().flatten() {
             for o in &i.operands {
@@ -396,6 +431,10 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
             Some(Flow::Jump(t) | Flow::Branch(t)) if t <= a && f.labels.contains(&t) => Some(t),
             _ => None,
         })
+        .chain(f.tables.iter().flat_map(|(&a, table)| {
+            let back = move |t: &u64| *t <= a;
+            table.iter().flatten().copied().filter(back)
+        }))
         .collect();
 
     // An indirect exit needs all of NZCV even if the loop only tests equality.
@@ -406,6 +445,44 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
         });
     let mut code: Vec<Site> = Vec::new();
     let addrs: Vec<u64> = f.insts.keys().copied().collect();
+    let index: BTreeMap<u64, usize> = addrs.iter().enumerate().map(|(k, &a)| (a, k)).collect();
+    let succs: Vec<Vec<usize>> = addrs
+        .iter()
+        .map(|&a| {
+            let next = index.get(&(a + 4)).copied();
+            // a call that does not return continues only to a landing pad at its return address, which a transfer
+            // reaches by returning from the call
+            let returns = |i: &Instruction| {
+                !env.calls_noreturn(a, i) || env.p.landing_pads.contains(&(a + 4))
+            };
+            let targets = match f.insts[&a].map(|i| (flow(a, &i), returns(&i))) {
+                Some((Flow::Next, _) | (Flow::Call, true)) => next.into_iter().collect(),
+                Some((Flow::Branch(t), _)) => {
+                    next.into_iter().chain(index.get(&t).copied()).collect()
+                }
+                Some((Flow::Jump(t), _)) => index.get(&t).copied().into_iter().collect(),
+                _ => Vec::new(),
+            };
+            let table = f.tables.get(&a).into_iter().flatten().flatten();
+            targets
+                .into_iter()
+                .chain(table.filter_map(|t| index.get(t).copied()))
+                .collect()
+        })
+        .collect();
+    let contract = |t: u64| env.bank.get(&t).copied().unwrap_or_default();
+    let bank = if env.trace {
+        bank::Bank::default()
+    } else {
+        f.bank(&addrs, &index, &succs, entry)
+    };
+    f.elided = bank.elided.iter().map(|(&k, &m)| (addrs[k], m)).collect();
+    // a callee may leave, and a caller may pass, an upper half that a local of the lower half alone would lose
+    let insts = f.insts.iter().filter_map(|(&a, i)| Some((a, (*i)?)));
+    let whole = insts.fold(bank.contract.reads, |m, (a, i)| m | f.bank_changes(a, &i));
+    f.scalar_d &= !((whole >> 32) as u32);
+    let insts = f.insts.iter().filter_map(|(&a, i)| Some((a, (*i)?)));
+    let gives = insts.fold(bank.contract.changes, |m, (a, i)| m | f.bank_reads(a, &i));
     let mut prefetch = false;
     let mut multiply_high = false;
     for &a in &addrs {
@@ -461,9 +538,10 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
             true => Some(Reader::Any),
             false => r,
         };
-        let (used, defd, flags, reader) = (f.used, f.defd, f.flags, any(f.reader, &main));
+        let (mut used, defd, flags, mut reader) = (f.used, f.defd, f.flags, any(f.reader, &main));
         f.reader = None;
         let tail = match i {
+            Some(i) if f.last_call(a, &i) && !env.calls_noreturn(a, &i) => f.trap(a + 4),
             Some(i)
                 if matches!(flow(a, &i), Flow::Next | Flow::Branch(_))
                     && !f.insts.contains_key(&(a + 4))
@@ -476,7 +554,27 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
             _ => String::new(),
         };
         let tail_reader = any(f.reader, &tail);
+        let (mut changes, mut after) = (0, 0);
+        if !env.trace {
+            let i = i.as_ref();
+            used |= i.map_or(0, |i| f.bank_reads(a, i));
+            changes = i.map_or(0, |i| f.bank_changes(a, i));
+            if bank.transfers.contains(&index[&a])
+                && let Some(Reader::Tail(Target::Indirect)) = reader
+            {
+                reader = Some(Reader::Tail(Target::Import(ARGUMENTS | BANK)));
+            }
+            // what the function returns changed is read where it leaves
+            if matches!(reader, Some(Reader::Ret | Reader::Tail(_) | Reader::Tails)) {
+                used |= bank.contract.changes;
+            }
+            if tail_reader.is_some() {
+                after = bank.contract.changes | i.map_or(0, |i| f.bank_reads(a, i));
+            }
+        }
         code.push(Site {
+            changes,
+            after,
             main,
             tail,
             used,
@@ -495,31 +593,6 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
     if prefetch && !env.trace {
         prefetch::lower(&f, &addrs, &mut code);
     }
-    let index: BTreeMap<u64, usize> = addrs.iter().enumerate().map(|(k, &a)| (a, k)).collect();
-    let succs: Vec<Vec<usize>> = addrs
-        .iter()
-        .map(|&a| {
-            let next = index.get(&(a + 4)).copied();
-            // a call that does not return continues only to a landing pad at its return address, which a transfer
-            // reaches by returning from the call
-            let returns = |i: &Instruction| {
-                !env.calls_noreturn(a, i) || env.p.landing_pads.contains(&(a + 4))
-            };
-            let targets = match f.insts[&a].map(|i| (flow(a, &i), returns(&i))) {
-                Some((Flow::Next, _) | (Flow::Call, true)) => next.into_iter().collect(),
-                Some((Flow::Branch(t), _)) => {
-                    next.into_iter().chain(index.get(&t).copied()).collect()
-                }
-                Some((Flow::Jump(t), _)) => index.get(&t).copied().into_iter().collect(),
-                _ => Vec::new(),
-            };
-            let table = f.tables.get(&a).into_iter().flatten().flatten();
-            targets
-                .into_iter()
-                .chain(table.filter_map(|t| index.get(t).copied()))
-                .collect()
-        })
-        .collect();
     let calls: Vec<bool> = code.iter().map(|c| c.main.contains("SI;")).collect();
     let falls = |k: usize| {
         matches!(
@@ -527,7 +600,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
             Some(Flow::Next | Flow::Branch(_) | Flow::Call)
         ) && addrs.get(k + 1) == Some(&(addrs[k] + 4))
     };
-    let written = code.iter().fold(0, |m, s| m | s.defd);
+    let written = code.iter().fold(bank.contract.changes, |m, s| m | s.defd);
     let used = code.iter().fold(written, |m, s| m | s.used);
     // with --trace every register is loaded at entry and after calls, so no local copy is ever out of date
     let all = if env.trace { used } else { 0 };
@@ -535,42 +608,66 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
     // registers read before they are written; a call ends the reads of what it may change
     let mut live = vec![0u64; addrs.len()];
     let mut live_out = vec![0u64; addrs.len()];
-    let kill = |k: usize| code[k].defd | if calls[k] { CALLER_SAVED } else { 0 };
+    // what a call may change
+    let lost: Vec<u64> = code.iter().map(|c| CALLER_SAVED | c.changes).collect();
+    let kill = |k: usize| code[k].defd | if calls[k] { lost[k] } else { 0 };
     let mut changed = true;
     while changed {
         changed = false;
         for k in (0..addrs.len()).rev() {
-            let out = succs[k].iter().fold(0, |m, &s| m | live[s]);
+            let out = succs[k].iter().fold(code[k].after, |m, &s| m | live[s]);
             let inn = code[k].used | (out & !kill(k));
             if inn != live[k] || out != live_out[k] {
                 (live[k], live_out[k], changed) = (inn, out, true);
             }
         }
     }
-    let reload = |k: usize| (live_out[k] | all) & CALLER_SAVED & used;
+    let reload = |k: usize| (live_out[k] | all) & lost[k] & used;
     for (k, edges) in succs.iter().enumerate() {
         let next = edges.iter().map(|&t| live[t]);
         certify(entry, k, code[k].used, kill(k), live[k], next.clone());
         if calls[k] {
-            certify(entry, k, 0, !CALLER_SAVED, reload(k), next);
+            certify(entry, k, 0, !lost[k], reload(k), next);
         }
     }
     let first = index[&entry];
-    let loaded = (live[first] | all) & used;
+    let reloaded = (0..code.len())
+        .filter(|&k| calls[k])
+        .fold(0, |m, k| m | reload(k));
+    // a register no caller passes on starts as 0
+    let passed = match f.entered(entry) {
+        _ if env.trace => ALL,
+        // unless a call may hand it back, where the entry has to agree with it
+        bank::Entered::Function => {
+            !(BANK | bank::STRAY) | bank.contract.reads | reloaded & bank::STRAY
+        }
+        _ => !BANK | bank.contract.reads,
+    };
+    let loaded = (live[first] | all) & used & passed;
+    let stray = live[first] & used & !passed & bank::STRAY;
+    if env.parts.contains(&entry) {
+        assert_eq!(
+            live[first] & used & !passed,
+            0,
+            "f_{entry:x} reads registers no jump passes on"
+        );
+    }
 
     // Registers whose local copy is newer than Ctx on every path (dirty). Ctx takes them where it is read. A path that
     // leaves a register dirty stores it where it meets a path that does not, so a store in a loop body is made once on
     // the way in. Nothing is dirty at entry, after a call or at a resume point: each register there matches Ctx or
     // holds a value no later code reads.
+    // A BANK register is in its local wherever it is read, and any call may leave its slot in Ctx changed.
+    let banked = if env.trace { 0 } else { BANK & used };
     let n = addrs.len();
     let starts: Vec<usize> = [entry].iter().chain(&f.resume).map(|a| index[a]).collect();
     let (mut dirty, mut seen) = (vec![0u64; n], vec![false; n]);
     let mut work = starts.clone();
     for &k in &work {
-        seen[k] = true;
+        (seen[k], dirty[k]) = (true, banked);
     }
     let out = |k: usize, dirty: &[u64], writes| match calls[k] {
-        true => 0,
+        true => banked,
         false => dirty[k] | writes,
     };
     while let Some(k) = work.pop() {
@@ -587,19 +684,24 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
 
     // Dual to liveness: a dirty successor needs a write here or an already dirty predecessor.
     for &k in &starts {
-        assert_eq!(dirty[k], 0, "dirty entry in f_{entry:x} at site {k}");
+        assert_eq!(
+            dirty[k] & !banked,
+            0,
+            "dirty entry in f_{entry:x} at site {k}"
+        );
     }
     for (k, edges) in succs.iter().enumerate().filter(|(k, _)| seen[*k]) {
         let (writes, before) = match calls[k] {
-            true => (0, 0),
+            true => (0, banked),
             false => (code[k].defd, dirty[k]),
         };
         certify(entry, k, 0, writes, before, edges.iter().map(|&t| dirty[t]));
     }
 
-    if f.hot {
-        arithmetic::fuse(&f, &addrs, &mut code, &succs, &dirty);
-    }
+    let groups = match f.hot {
+        true => arithmetic::fuse(&f, &addrs, &mut code, &succs, &dirty),
+        false => Vec::new(),
+    };
 
     // the flags each instruction finds, where every path sets them the same way
     let mut found: Vec<Option<Flags>> = vec![None; n];
@@ -646,6 +748,8 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
             tail,
             used: _,
             defd,
+            changes: _,
+            after: _,
             flags: _,
             reader,
             tail_reader: _,
@@ -707,7 +811,13 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
         } else {
             tail.replace("SO;", &point(k, d, At::Tail))
         };
+        if edited.is_some() {
+            write!(body, "\0{:x}\0", addrs[k]).unwrap();
+        }
         writeln!(body, "{main}{fall}{tail}").unwrap();
+    }
+    if edited.is_some() {
+        write!(body, "\0{:x}\0", u64::MAX).unwrap();
     }
 
     if !f.unwind_cases.is_empty() {
@@ -728,19 +838,25 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
         writeln!(body, " }} UNWIND_END").unwrap();
     }
     for t in &f.resume {
-        writeln!(body, "R_{t:x}: RA; goto L_{t:x};").unwrap();
+        // a longjmp brings back the registers of its setjmp; at a landing pad the locals still hold those of the call
+        let all = if f.jumps.contains(t) { "RA" } else { "RP" };
+        writeln!(body, "R_{t:x}: {all}; goto L_{t:x};").unwrap();
     }
     for t in &f.pad_tails {
-        writeln!(body, "T_{t:x}: TAIL(f_{t:x});").unwrap();
+        let put = match contract(*t).reads & banked {
+            0 => String::new(),
+            m => regs(m, &|n| put_reg(n, f.scalar_d)) + "; ",
+        };
+        writeln!(body, "T_{t:x}: {put}TAIL(f_{t:x});").unwrap();
     }
     let mut c = String::new();
     if !nums.is_empty() {
         write!(c, "u64 ").unwrap();
-        for (i, p) in nums.iter().enumerate() {
+        for (i, Division { number, .. }) in nums.iter().enumerate() {
             if i > 0 {
                 c.push_str(", ");
             }
-            write!(c, "num_{p} = 0").unwrap();
+            write!(c, "num_{number} = 0").unwrap();
         }
         c.push_str(";\n");
     }
@@ -771,7 +887,11 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
         c.push_str("u64 ea = -1, ev = 0, ev2 = 0;\n");
     }
     c.push_str(&body);
-    c.push_str("}\n#undef RA\n");
+    c.push_str(if c.contains(": RP;") {
+        "}\n#undef RP\n#undef RA\n"
+    } else {
+        "}\n#undef RA\n"
+    });
     f.stats.functions = 1;
     let mut start = Vec::with_capacity(n + 1);
     let mut succ = Vec::new();
@@ -791,6 +911,27 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
             reload: reload(k),
         })
         .collect();
+    let mut jumps = Vec::new();
+    for &k in &bank.exits {
+        for r in [code[k].reader, code[k].tail_reader].into_iter().flatten() {
+            match r {
+                Reader::Tail(Target::Entry(a) | Target::Wrap(a)) => jumps.push(Some(a)),
+                Reader::Tail(Target::Indirect) => jumps.push(None),
+                Reader::Tails => jumps.extend(f.tails.iter().map(|&a| Some(a))),
+                _ => {}
+            }
+        }
+    }
+    let mut readers = code
+        .iter()
+        .flat_map(|s| [s.reader, s.tail_reader])
+        .flatten();
+    let by_pointer = readers.any(|r| {
+        matches!(
+            r,
+            Reader::Call(Target::Indirect) | Reader::Tail(Target::Indirect)
+        )
+    });
     // A typed leaf must return through x30 unchanged, without touching callee-saved registers.
     let leaf = if !env.trace
         && f.resume.is_empty()
@@ -817,17 +958,26 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
         c,
         callees: f.callees,
         promotions: f.promotions,
+        tables: read.values().map(|t| t.base).collect(),
+        divisions: nums,
         imports: f.imports,
         stats: f.stats,
+        groups,
         stores: Stores {
             entry,
             hot: f.hot,
             scalar_d: f.scalar_d,
             used,
             leaf,
+            banked,
+            contract: bank.contract,
+            gives,
+            by_pointer,
+            jumps,
             ordinary,
             first: first as u32,
             loaded,
+            stray,
             tails: f.tails.into_iter().collect(),
             defd: code.iter().map(|s| s.defd).collect(),
             start,
@@ -841,10 +991,11 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, no_scalar: bool) -> Lifted 
 const ALL: u64 = u64::MAX;
 const CALLEE_SAVED: u64 = !CALLER_SAVED;
 const X30: u64 = 1 << 30;
-// By the AAPCS64, what a caller reads after a call (x0-x1, v0-v3, callee-saved registers and x30) and what a callee
-// reads at entry (x0-x8, v0-v7, callee-saved registers and x30)
-const RESULTS: u64 = 0x3 | 0xf << 32 | CALLEE_SAVED | X30;
-const ARGUMENTS: u64 = 0x1ff | 0xff << 32 | CALLEE_SAVED | X30;
+// By the AAPCS64, what a caller reads after a call (x0-x1, v0-v3, sp, x29 and x30) and what a callee reads at entry
+// (x0-x8, v0-v7, sp, x29 and x30). The other callee-saved registers stay in the caller's locals.
+const FRAME: u64 = CALLEE_SAVED & !BANK;
+const RESULTS: u64 = 0x3 | 0xf << 32 | FRAME | X30;
+const ARGUMENTS: u64 = 0x1ff | 0xff << 32 | FRAME | X30;
 
 #[derive(Clone, Copy)]
 enum At {
@@ -878,9 +1029,20 @@ pub(crate) struct Stores {
     scalar_d: u32,
     used: u64,
     leaf: LeafKind,
+    // the BANK registers among them, kept in locals only
+    banked: u64,
+    pub contract: bank::Contract,
+    // BANK registers it stores to Ctx for others, and whether it calls or jumps through a pointer
+    gives: u64,
+    by_pointer: bool,
+    // the functions it jumps to, none for one a register holds
+    jumps: Vec<Option<u64>>,
     ordinary: Vec<String>,
     first: u32,
     loaded: u64,
+    // registers named before they are set though no caller passes them: loaded if one is read after the return, which this
+    // function may leave as it was
+    stray: u64,
     // functions that return to this function's caller from a site with no reader of its own: landing pads in other
     // pieces, and jump-table cases that leave the function
     tails: Vec<u64>,
@@ -906,19 +1068,25 @@ struct Sync {
 // convention the code has, as hand-written assembly passing values in other registers does; calls and returns across
 // code the translation cannot see (imports, the runtime, calls and jumps through a register) follow the AAPCS64.
 pub(crate) struct Needs {
-    index: BTreeMap<u64, usize>,
+    pub index: BTreeMap<u64, usize>,
     inn: Vec<u64>,
     out: Vec<u64>,
     leaves: Vec<Option<Leaf>>,
+    shared: bank::Contract,
 }
 
 impl Needs {
+    // Whether a function reads registers that AAPCS64 does not make its arguments
+    pub fn unusual(&self, a: u64) -> bool {
+        self.inn[self.index[&a]] & !ARGUMENTS != 0
+    }
+
     fn inn(&self, t: Target) -> u64 {
         match t {
             Target::Entry(a) => self.inn[self.index[&a]],
             Target::Wrap(a) => self.inn[self.index[&a]] | ARGUMENTS,
             Target::Import(m) => m,
-            Target::Indirect => ARGUMENTS,
+            Target::Indirect => ARGUMENTS | self.shared.reads,
         }
     }
 }
@@ -1038,20 +1206,22 @@ impl Stores {
         out: u64,
         nothrow: &BTreeSet<u64>,
     ) -> (Vec<u64>, Vec<(u64, u64)>) {
+        // what a caller reads of the bank though this function does not return it changed was in Ctx at entry
+        let out = out & (!BANK | self.contract.changes);
         let read = |r: Option<Reader>, reload: u64, after: u64| match r {
             None => 0,
             Some(Reader::Call(t)) => {
                 let saved = match t {
                     Target::Entry(a) if nothrow.contains(&a) => 0,
-                    _ => CALLEE_SAVED,
+                    _ => FRAME,
                 };
                 saved | X30 | needs.inn(t) | reload | after
             }
-            Some(Reader::Tail(t)) => CALLEE_SAVED | X30 | needs.inn(t) | out,
+            Some(Reader::Tail(t)) => FRAME | X30 | needs.inn(t) | out,
             Some(Reader::Tails) => self
                 .tails
                 .iter()
-                .fold(CALLEE_SAVED | X30 | ARGUMENTS | out, |m, &a| {
+                .fold(FRAME | X30 | needs.inn(Target::Indirect) | out, |m, &a| {
                     m | needs.inn[needs.index[&a]]
                 }),
             Some(Reader::Ret) => out,
@@ -1066,7 +1236,8 @@ impl Stores {
             // after a call whose fallthrough leaves the function, the next function reads Ctx
             let t = read(tail, 0, 0);
             masks[i] = (read(main, reload, a | t), t);
-            masks[i]
+            // the site itself stores its locals
+            (masks[i].0 & !self.banked, t & !self.banked)
         });
         let mut syncs = self.syncs.iter().zip(&masks).peekable();
         for (k, &live) in cl.iter().enumerate() {
@@ -1080,9 +1251,30 @@ impl Stores {
                 }
                 None => 0,
             };
-            certify(self.entry, k, observed, self.defd[k], live, next());
+            certify(
+                self.entry,
+                k,
+                observed & !self.banked,
+                self.defd[k],
+                live,
+                next(),
+            );
         }
         (cl, masks)
+    }
+
+    // The function's C without stores, the same whoever calls it
+    pub(crate) fn plain(&self, c: &str) -> String {
+        let marker = |part: &str| match self.points[part.parse::<usize>().expect("store marker")].at
+        {
+            At::Direct(_, call) => self.ordinary[call].as_str(),
+            At::Return | At::FrameExit(_) => "return;",
+            _ => "",
+        };
+        let parts = c.split('@').enumerate();
+        parts
+            .map(|(i, part)| if i % 2 == 0 { part } else { marker(part) })
+            .collect()
     }
 
     // what this function reads from Ctx at entry, and what each translated callee's caller reads after it returns
@@ -1111,7 +1303,11 @@ impl Stores {
                 }
             }
         }
-        (own[self.first as usize] | self.loaded, outs)
+        (
+            (own[self.first as usize] | self.loaded | self.stray & out) & !BANK
+                | self.contract.reads,
+            outs,
+        )
     }
 
     // The function's C with each store keeping the registers that may be read from Ctx after it. A path that leaves
@@ -1126,13 +1322,10 @@ impl Stores {
         let mut text = String::with_capacity(c.len());
         let entry = self.entry;
         // Callers publish arguments as separate words. A vector load spanning
-        // two such stores stalls forwarding. Pair only the saved-register bank.
-        let pairs = |mask| {
-            if self.hot {
-                crate::pairs::pairs(mask, CALLEE_SAVED)
-            } else {
-                0
-            }
+        // two such stores stalls forwarding. Pair only the saved-register bank: x19 with x20 up to x27 with x28.
+        let pairs = |mask: u64| match self.hot {
+            true => mask & mask >> 1 & CALLEE_SAVED & CALLEE_SAVED >> 1 & 0x2aa9_5555,
+            false => 0,
         };
         let scalar_d = self.scalar_d;
         let put_r = |n: u64| put_reg(n, scalar_d);
@@ -1148,10 +1341,16 @@ impl Stores {
             })
         };
         let leaf = needs.leaves[k];
+        let loaded = self.loaded | self.stray & needs.out[k];
         let args = leaf.map_or(0, |l| l.args);
         let header = leaf.map_or_else(|| format!("void f_{entry:x}(Ctx *c)"), Leaf::signature);
-        writeln!(text, "#define RA {}\n{header} {{", regs(self.used, &get_r)).unwrap();
-        let first = pairs(self.loaded & !args);
+        writeln!(text, "#define RA {}", regs(self.used, &get_r)).unwrap();
+        if c.contains(": RP;") {
+            let pads = regs(self.used & (!self.banked | needs.shared.changes), &get_r);
+            writeln!(text, "#define RP {pads}").unwrap();
+        }
+        writeln!(text, "{header} {{").unwrap();
+        let first = pairs(loaded & !args);
         for n in bits(first) {
             // Keep LLVM from splitting a single checked load into two Memory64 accesses.
             writeln!(
@@ -1173,7 +1372,7 @@ impl Stores {
                         format!("pair_{n}[0]")
                     } else if (first << 1) >> n & 1 != 0 {
                         format!("pair_{}[1]", n - 1)
-                    } else if self.loaded >> n & 1 != 0 {
+                    } else if loaded >> n & 1 != 0 {
                         slot(n, scalar_d)
                     } else {
                         zero.to_string()
@@ -1195,9 +1394,8 @@ impl Stores {
                 }
                 At::Tail => p.cand & sync(p.site).map_or(ALL, |i| masks[i].1),
                 At::Edge(t) => p.cand & kept[t],
-                At::FrameExit(restored) => {
-                    crate::fast_exit::residual(p.cand, restored, needs.out[k])
-                }
+                // what the skipped epilogue would restore is still in Ctx
+                At::FrameExit(restored) => p.cand & !restored & needs.out[k],
             };
             // The typed entry returns x0 itself, including at joins with a clean predecessor.
             let keep = if leaf.is_some_and(|l| !l.void) {
@@ -1227,7 +1425,7 @@ impl Stores {
                                 self.successors(p.site).map(|t| kept[t]),
                             );
                             // Arguments pass directly and the leaf never reads the link register.
-                            let stores = crate::writeback::leaf_stores(keep, l.args | X30, later);
+                            let stores = keep & (!(l.args | X30) | later);
                             let dst = if !l.void && reload & 1 != 0 {
                                 "x0 = "
                             } else {
@@ -1281,7 +1479,8 @@ impl Stores {
 
 // The fixpoint over all functions of what their stores keep: inn grows from callees to callers, out from callers to
 // callees, each function summarized again when what it depends on grew
-pub(crate) fn needs(lifted: &BTreeMap<u64, Lifted>, nothrow: &BTreeSet<u64>) -> Needs {
+pub(crate) fn needs(lifted: &BTreeMap<u64, Lifted>, env: &Env) -> Needs {
+    let nothrow = &env.nothrow;
     let index: BTreeMap<u64, usize> = lifted.keys().enumerate().map(|(k, &a)| (a, k)).collect();
     let funcs: Vec<&Lifted> = lifted.values().collect();
     let mut callers = vec![Vec::new(); funcs.len()];
@@ -1316,7 +1515,8 @@ pub(crate) fn needs(lifted: &BTreeMap<u64, Lifted>, nothrow: &BTreeSet<u64>) -> 
         index,
         leaves,
         inn: vec![0; funcs.len()],
-        out: vec![RESULTS; funcs.len()],
+        out: vec![RESULTS | env.shared.changes; funcs.len()],
+        shared: env.shared,
     };
     let mut todo: Vec<usize> = (0..funcs.len()).collect();
     while !todo.is_empty() {
@@ -1456,7 +1656,7 @@ fn sext(ty: &str, wide: bool, v: String) -> String {
     }
 }
 
-fn imm(o: &Operand) -> Option<u64> {
+pub(crate) fn imm(o: &Operand) -> Option<u64> {
     match *o {
         Immediate(v) => Some(v as u64),
         Imm16(v) => Some(v as u64),
@@ -1518,10 +1718,13 @@ impl<'a> F<'a> {
             insts: BTreeMap::new(),
             labels: BTreeSet::new(),
             tables: BTreeMap::new(),
+            indexes: BTreeMap::new(),
             resume: BTreeSet::new(),
             jumps: BTreeSet::new(),
             loops: BTreeSet::new(),
             excl: false,
+            elided: BTreeMap::new(),
+            atomic: false,
             used: 0,
             defd: 0,
             flags: Flags::Kept,
@@ -1533,6 +1736,151 @@ impl<'a> F<'a> {
             promotions: Vec::new(),
             imports: BTreeSet::new(),
             stats: Stats::default(),
+        }
+    }
+
+    // Where `a` calls or jumps out of this function, the landing pad of a call in another part of it included.
+    fn targets(&self, a: u64, i: &Instruction) -> Vec<u64> {
+        let table = self.tables.get(&a).into_iter().flatten().flatten().copied();
+        let mut jumps: Vec<u64> = match flow(a, i) {
+            Flow::Jump(t) => vec![t],
+            Flow::Branch(t) => vec![t, a + 4],
+            Flow::Call if self.env.calls_noreturn(a, i) || self.last_call(a, i) => Vec::new(),
+            Flow::Next | Flow::Call => vec![a + 4],
+            Flow::Stop => table.collect(),
+        };
+        if matches!(i.opcode, BL | BLR) {
+            jumps.extend(self.pad(a));
+        }
+        jumps.retain(|t| !self.insts.contains_key(t));
+        if let (BL, PCOffset(off)) = (i.opcode, i.operands[0]) {
+            jumps.push(a.wrapping_add_signed(off));
+        }
+        jumps
+    }
+
+    // A compiler ends a function with a call that can return only where the code after it cannot run.
+    fn last_call(&self, a: u64, i: &Instruction) -> bool {
+        let ends = self.env.p.symbols.range(..=a).next_back();
+        matches!(flow(a, i), Flow::Call) && ends.is_some_and(|(_, &end)| end == a + 4)
+    }
+
+    fn pad(&self, a: u64) -> Option<u64> {
+        let (_, &(end, pad)) = self.env.p.call_sites.range(..=a).next_back()?;
+        (a < end).then_some(pad)
+    }
+
+    // BANK registers read by the functions that `a` calls or jumps to. A setjmp saves whatever its caller holds.
+    fn bank_reads(&self, a: u64, i: &Instruction) -> u64 {
+        let targets = self.targets(a, i);
+        let reads = |t: &u64| self.env.bank.get(t).map_or(0, |c| c.reads);
+        let known = targets.iter().filter(|t| !self.env.p.setjmp.contains(t));
+        known.fold(self.by_pointer(a, i).reads, |m, t| m | reads(t))
+    }
+
+    fn bank_changes(&self, a: u64, i: &Instruction) -> u64 {
+        match (i.opcode, i.operands[0]) {
+            (BL, PCOffset(off)) => {
+                let t = a.wrapping_add_signed(off);
+                self.env.bank.get(&t).map_or(0, |c| c.changes)
+            }
+            (BLR, _) => self.env.shared.changes,
+            _ => 0,
+        }
+    }
+
+    // what a call or jump whose target only a register holds passes on and gets back
+    fn by_pointer(&self, a: u64, i: &Instruction) -> bank::Contract {
+        match (i.opcode, i.operands[0]) {
+            (RET, Register(_, 30)) => bank::Contract::default(),
+            (BLR, _) => self.env.shared,
+            (BR | RET, _) if !matches!(self.tables.get(&a), Some(Some(_))) => self.env.shared,
+            _ => bank::Contract::default(),
+        }
+    }
+
+    fn bank(
+        &self,
+        addrs: &[u64],
+        index: &BTreeMap<u64, usize>,
+        succs: &[Vec<usize>],
+        entry: u64,
+    ) -> bank::Bank {
+        use bank::Exit;
+        let steps: Vec<bank::Step> = addrs
+            .iter()
+            .map(|&a| {
+                let i = self.insts[&a];
+                let mut f = F::new(self.env);
+                let c = i.and_then(|i| f.inst(a, &i));
+                let (known, call) = (c.is_some(), c.is_some_and(|c| c.contains("SI;")));
+                let (reads, changes) = i.map_or((0, 0), |i| {
+                    (self.bank_reads(a, &i), self.bank_changes(a, &i))
+                });
+                let exit = match i.map(|i| (i.opcode, i.operands[0])) {
+                    Some((RET, Register(_, 30))) => Exit::Return,
+                    // the cases of a recovered jump table within the function are no exit
+                    Some((RET | BR, _)) if !matches!(self.tables.get(&a), Some(Some(_))) => {
+                        Exit::Tail
+                    }
+                    Some((op, _)) if self.targets(a, &i.unwrap()).len() > usize::from(op == BL) => {
+                        Exit::Tail
+                    }
+                    _ => Exit::None,
+                };
+                let (gone, pointer) = match (exit, i) {
+                    (Exit::Tail, Some(i)) => (self.targets(a, &i), self.by_pointer(a, &i)),
+                    _ => Default::default(),
+                };
+                let gone = gone.iter().filter_map(|t| self.env.bank.get(t));
+                bank::Step {
+                    gone: gone.fold(pointer.changes, |m, c| m | c.changes),
+                    i: i.filter(|_| known),
+                    used: f.used,
+                    passed: reads,
+                    defd: f.defd | changes,
+                    call,
+                    exit,
+                }
+            })
+            .collect();
+        let entered = self.entered(entry);
+        let edges: Vec<Vec<usize>> = succs
+            .iter()
+            .zip(addrs)
+            .zip(&steps)
+            .map(|((s, &a), step)| {
+                let quiet = |i: Instruction| match i.operands[0] {
+                    PCOffset(off) => self.env.is_quiet(a.wrapping_add_signed(off)),
+                    _ => false,
+                };
+                let quiet = self.insts[&a].is_some_and(quiet);
+                let pad = self.pad(a).filter(|_| step.call && !quiet);
+                // C goes on behind such a call where a landing pad follows it, which no transfer reaches
+                let never = entered != bank::Entered::Part
+                    && self.insts[&a].is_some_and(|i| self.env.calls_noreturn(a, &i));
+                let next = if never { &[][..] } else { &s[..] };
+                next.iter()
+                    .copied()
+                    .chain(pad.and_then(|t| index.get(&t).copied()))
+                    .collect()
+            })
+            .collect();
+        let own = self.env.bank.get(&entry).copied().unwrap_or_default();
+        let known = match entered {
+            bank::Entered::Part => own,
+            _ => own.join(self.env.shared),
+        };
+        bank::saves(&steps, index[&entry], &edges, entered, known)
+    }
+
+    fn entered(&self, entry: u64) -> bank::Entered {
+        if self.env.parts.contains(&entry) {
+            bank::Entered::Part
+        } else if self.env.p.unwind.contains_key(&entry) {
+            bank::Entered::Function
+        } else {
+            bank::Entered::Assembly
         }
     }
 
@@ -1703,7 +2051,12 @@ impl<'a> F<'a> {
             Some("imp_pow" | "imp_atan2" | "imp_fmod" | "imp_powf" | "imp_atan2f") => 0x3 << 32,
             _ => ARGUMENTS,
         };
-        Target::Import(m | CALLEE_SAVED | X30)
+        let saved = if self.env.p.setjmp.contains(&t) {
+            CALLEE_SAVED
+        } else {
+            FRAME
+        };
+        Target::Import(m | saved | X30)
     }
 
     // One reader per site; jump-table cases into other functions make the site's stores keep everything
@@ -1877,12 +2230,21 @@ impl<'a> F<'a> {
     }
 
     fn ld(&mut self, d: &Operand, ty: &str, at: &str) -> Option<String> {
-        let v = format!("MEM({ty}, {at})");
+        let v = match self.atomic {
+            true => format!(
+                "__atomic_load_n(&MEM({}, {at}), __ATOMIC_SEQ_CST)",
+                ty.to_lowercase()
+            ),
+            false => format!("MEM({ty}, {at})"),
+        };
         match *d {
             SIMDRegister(sz, n) => {
                 let d = self.vd(n);
                 Some(match sz {
                     SIMDSizeCode::Q => format!("{d} = {v};"),
+                    SIMDSizeCode::D if self.is_scalar_d(n) && self.atomic => {
+                        format!("{d} = __builtin_bit_cast(f64, {v});")
+                    }
                     SIMDSizeCode::D if self.is_scalar_d(n) => {
                         format!("{d} = MEM(F64, {at});")
                     }
@@ -1904,7 +2266,12 @@ impl<'a> F<'a> {
             && self.is_scalar_d(n)
         {
             let v = self.v(n);
-            return Some(format!("MEM(F64, {at}) = {v};"));
+            return Some(match self.atomic {
+                true => format!(
+                    "__atomic_store_n(&MEM(u64, {at}), __builtin_bit_cast(u64, {v}), __ATOMIC_SEQ_CST);"
+                ),
+                false => format!("MEM(F64, {at}) = {v};"),
+            });
         }
         let v = match *s {
             SIMDRegister(sz, n) => {
@@ -1917,7 +2284,13 @@ impl<'a> F<'a> {
             }
             _ => self.r(s)?,
         };
-        Some(format!("MEM({ty}, {at}) = {v};"))
+        Some(match self.atomic {
+            true => format!(
+                "__atomic_store_n(&MEM({}, {at}), {v}, __ATOMIC_SEQ_CST);",
+                ty.to_lowercase()
+            ),
+            false => format!("MEM({ty}, {at}) = {v};"),
+        })
     }
 
     fn reg_ty(o: &Operand) -> Option<(&'static str, u64)> {
@@ -1979,8 +2352,10 @@ impl<'a> F<'a> {
                 Some(format!("(({}){})", vty(ebits(es), k), self.v(n)))
             }
             SIMDRegisterElementsLane(_, n, es, lane) => {
-                let t = vty(ebits(es), k);
-                Some(format!("(({t}){{}} + (({t}){})[{lane}])", self.v(n)))
+                let bits = ebits(es);
+                let v = format!("(({}){})", vty(bits, k), self.v(n));
+                let lanes = vec![lane.to_string(); 128 / bits as usize].join(", ");
+                Some(format!("__builtin_shufflevector({v}, {v}, {lanes})"))
             }
             _ => None,
         }
@@ -2058,13 +2433,22 @@ impl<'a> F<'a> {
                 match self.tables.get(&a).cloned() {
                     Some(Some(targets)) => {
                         self.stats.tables += 1;
+                        let index = self.indexes.get(&a).copied();
                         let mut cases = String::new();
                         for t in targets.iter().collect::<BTreeSet<_>>() {
-                            let j = self.jump(*t);
-                            write!(cases, "case {:#x}: {j} ", LOAD_BASE + t).unwrap();
+                            match index {
+                                Some(_) => {
+                                    for k in (0..targets.len()).filter(|&k| targets[k] == *t) {
+                                        write!(cases, "case {k}: ").unwrap();
+                                    }
+                                }
+                                None => write!(cases, "case {:#x}: ", LOAD_BASE + t).unwrap(),
+                            }
+                            write!(cases, "{} ", self.jump(*t)).unwrap();
                         }
+                        let on = index.map_or_else(|| r.clone(), |n| format!("(u32){}", self.x(n)));
                         let fallback = self.indirect_jump(&r);
-                        format!("switch ({r}) {{ {cases}default: {fallback} }}")
+                        format!("switch ({on}) {{ {cases}default: {fallback} }}")
                     }
                     Some(None) => {
                         self.stats.unrecovered += 1;
@@ -2315,7 +2699,9 @@ impl<'a> F<'a> {
                 self.excl = true;
                 "ea = -1;".into()
             }
-            DMB(_) | DSB(_) => "__atomic_thread_fence(__ATOMIC_SEQ_CST);".into(),
+            DMB(_) | DSB(_) if access::fence(self.env.p.word(a)?.into()) => {
+                "__atomic_thread_fence(__ATOMIC_SEQ_CST);".into()
+            }
             MRS => {
                 let e = match o[1] {
                     SystemReg(0x5e82) => "c->tpidr",
@@ -2368,6 +2754,67 @@ impl<'a> F<'a> {
         })
     }
 
+    // WebAssembly orders no accesses of different width, but libstdc++ loads 8 bytes where other threads write fewer:
+    // - the guard of a static, whose first byte the runtime writes: GCC tests bit 0 and calls __cxa_guard_acquire;
+    // - both 4-byte counts of a shared_ptr, to release a sole owner without a read-modify-write. Loading only the first
+    //   always takes the other side, which counts down 4 bytes at a time and may reuse the loaded count.
+    fn narrow(&self, load: u64) -> Option<&'static str> {
+        if self.env.trace {
+            return None;
+        }
+        let at = |a| self.insts.get(&a)?.as_ref();
+        let Register(SizeCode::X, value) = at(load)?.operands[0] else {
+            return None;
+        };
+        let acquire = self.env.p.names.get("__cxa_guard_acquire");
+        let acquires = |a: u64| match at(a).map(|i| (i.opcode, i.operands[0])) {
+            Some((BL, PCOffset(off))) => {
+                acquire.is_some_and(|f| f.contains(&a.wrapping_add_signed(off)))
+            }
+            _ => false,
+        };
+        let guard = |a: u64| match at(a).map(|i| (i.opcode, i.operands, flow(a, i))) {
+            Some((TBZ, [Register(_, n), bit, ..], Flow::Branch(clear))) => {
+                n == value && imm(&bit) == Some(0) && (clear..clear + 12).step_by(4).any(acquires)
+            }
+            _ => false,
+        };
+        if (load + 4..load + 12).step_by(4).any(guard) {
+            return Some("U8");
+        }
+        let (cmp, ones) = (load + 4..load + 20).step_by(4).find_map(|a| {
+            match at(a).map(|i| (i.opcode, i.operands))? {
+                (
+                    SUBS,
+                    [
+                        Register(_, 31),
+                        Register(_, n),
+                        RegShift(_, 0, SizeCode::X, m),
+                        _,
+                    ],
+                ) if n == value => Some((a, m)),
+                _ => None,
+            }
+        })?;
+        let branch = at(cmp + 4)?;
+        let sole = match (branch.opcode, flow(cmp + 4, branch)) {
+            (Bcc(0), Flow::Branch(equal)) => equal,
+            (Bcc(1), _) => cmp + 8,
+            _ => return None,
+        };
+        let (_, set) = self
+            .insts
+            .range(..cmp)
+            .rev()
+            .find(|&(&a, i)| i.is_none_or(|i| defs(self.env, a, &i) >> ones & 1 == 1))?;
+        let (set, zero) = (set.as_ref()?, at(sole + 4)?);
+        (set.opcode == ORR
+            && set.operands[1..3] == [Register(SizeCode::X, 31), Imm64(0x1_0000_0001)]
+            && zero.opcode == STR
+            && zero.operands[0] == Register(SizeCode::X, 31))
+        .then_some("U32")
+    }
+
     fn memory(&mut self, a: u64, i: &Instruction) -> Option<String> {
         let o = &i.operands;
         let gty = |o: &Operand| Self::reg_ty(o).map(|t| t.0);
@@ -2385,6 +2832,29 @@ impl<'a> F<'a> {
             _ => "",
         };
         let plain = |t: &str| t.to_lowercase();
+        let named = self.env.p.atomics.contains(&a);
+        let ordered = access::atomic(self.env.p.word(a)?.into(), named);
+        if ordered && ty == "V128" {
+            return None;
+        }
+        self.atomic = ordered;
+        if let Some(&m) = self.elided.get(&a) {
+            let k = o
+                .iter()
+                .position(|o| matches!(o, RegPreIndex(..) | RegPostIndex(..)))?;
+            return self.mem(a, &o[k], true, |f, at| {
+                let mut kept = String::new();
+                for (j, o) in o[..k].iter().enumerate().filter(|(j, _)| m >> j & 1 == 0) {
+                    let (ty, size) = Self::reg_ty(o)?;
+                    let at = format!("a_, {}", at + j as u64 * size);
+                    kept += &match i.opcode {
+                        LDP | LDR | LDUR => f.ld(o, ty, &at)?,
+                        _ => f.st(o, ty, &at)?,
+                    };
+                }
+                Some(kept)
+            });
+        }
         Some(match i.opcode {
             LDR | LDUR | LDTR | LDRB | LDURB | LDTRB | LDRH | LDURH | LDTRH | LDRSB | LDURSB
             | LDTRSB | LDRSH | LDURSH | LDTRSH | LDRSW | LDURSW | LDTRSW => {
@@ -2434,12 +2904,21 @@ impl<'a> F<'a> {
                 })?
             }
             LDAR | LDAPR | LDLAR | LDAPUR | LDARB | LDAPRB | LDLARB | LDAPURB | LDARH | LDAPRH
-            | LDLARH | LDAPURH | LDAPURSB | LDAPURSH | LDAPURSW => {
+            | LDLARH | LDAPURH | LDAPURSB | LDAPURSH | LDAPURSW
+                if ordered =>
+            {
+                let ty = match self.narrow(a) {
+                    Some(narrow) => {
+                        self.stats.narrowed += 1;
+                        narrow
+                    }
+                    None => ty,
+                };
                 let v = format!("__atomic_load_n(AT({}, a_), __ATOMIC_SEQ_CST)", plain(ty));
                 let v = sext(ty, wide(&o[0]), v);
                 self.mem(a, &o[1], false, |f, _| f.wk(&o[0], &v, true))?
             }
-            STLR | STLLR | STLUR | STLRB | STLLRB | STLURB | STLRH | STLLRH | STLURH => {
+            STLR | STLLR | STLUR | STLRB | STLLRB | STLURB | STLRH | STLLRH | STLURH if ordered => {
                 let v = self.r(&o[0])?;
                 self.mem(a, &o[1], false, |_, _| {
                     Some(format!(
@@ -2448,7 +2927,7 @@ impl<'a> F<'a> {
                     ))
                 })?
             }
-            LDXR | LDAXR | LDXRB | LDAXRB | LDXRH | LDAXRH => {
+            LDXR | LDAXR | LDXRB | LDAXRB | LDXRH | LDAXRH if ordered => {
                 self.mem(a, &o[1], false, |f, _| {
                     f.excl = true;
                     Some(format!(
@@ -2458,7 +2937,7 @@ impl<'a> F<'a> {
                     ))
                 })?
             }
-            STXR | STLXR | STXRB | STLXRB | STXRH | STLXRH => {
+            STXR | STLXR | STXRB | STLXRB | STXRH | STLXRH if ordered => {
                 let v = self.r(&o[1])?;
                 let n = &ty[1..];
                 self.excl = true;
@@ -2469,7 +2948,7 @@ impl<'a> F<'a> {
                     ))
                 })?
             }
-            LDXP | LDAXP => {
+            LDXP | LDAXP if ordered => {
                 let w = wide(&o[0]);
                 self.excl = true;
                 self.mem(a, &o[2], false, |f, _| {
@@ -2488,7 +2967,7 @@ impl<'a> F<'a> {
                     })
                 })?
             }
-            STXP | STLXP => {
+            STXP | STLXP if ordered => {
                 let (x, y) = (self.r(&o[1])?, self.r(&o[2])?);
                 self.excl = true;
                 let e = if wide(&o[1]) {
@@ -2500,7 +2979,7 @@ impl<'a> F<'a> {
                     Some(format!("{} ea = -1;", f.wk(&o[0], &e, true)?))
                 })?
             }
-            CAS(_) | CASB(_) | CASH(_) => {
+            CAS(_) | CASB(_) | CASH(_) if ordered => {
                 let t = match i.opcode {
                     CASB(_) => "u8",
                     CASH(_) => "u16",
@@ -2519,7 +2998,9 @@ impl<'a> F<'a> {
             | LDCLRB(_) | LDCLRH(_) | LDEOR(_) | LDEORB(_) | LDEORH(_) | LDSET(_) | LDSETB(_)
             | LDSETH(_) | LDSMAX(_) | LDSMAXB(_) | LDSMAXH(_) | LDSMIN(_) | LDSMINB(_)
             | LDSMINH(_) | LDUMAX(_) | LDUMAXB(_) | LDUMAXH(_) | LDUMIN(_) | LDUMINB(_)
-            | LDUMINH(_) => {
+            | LDUMINH(_)
+                if ordered =>
+            {
                 let name = format!("{:?}", i.opcode);
                 let base = name.split('(').next()?;
                 let (op, size) = match (base.strip_suffix('B'), base.strip_suffix('H')) {
@@ -2581,15 +3062,18 @@ impl<'a> F<'a> {
                 let b = fb?;
                 let x = self.fr(&o[1])?;
                 let sf = suffix(b);
+                let round = match op {
+                    FRINTN | FRINTX | FRINTI => format!("__builtin_rint{sf}"),
+                    FRINTM => format!("__builtin_floor{sf}"),
+                    FRINTP => format!("__builtin_ceil{sf}"),
+                    FRINTZ => format!("__builtin_trunc{sf}"),
+                    _ => format!("rnda{b}"),
+                };
                 let e = match op {
                     FABS => format!("__builtin_fabs{sf}({x})"),
                     FNEG => format!("-{x}"),
                     FSQRT => format!("fsqrt{b}({x})"),
-                    FRINTN | FRINTX | FRINTI => format!("__builtin_rint{sf}({x})"),
-                    FRINTM => format!("__builtin_floor{sf}({x})"),
-                    FRINTP => format!("__builtin_ceil{sf}({x})"),
-                    FRINTZ => format!("__builtin_trunc{sf}({x})"),
-                    _ => format!("rnda{b}({x})"),
+                    _ => format!("round{b}({round}({x}), {x})"),
                 };
                 self.fw(&o[0], &e)?
             }
@@ -2597,7 +3081,7 @@ impl<'a> F<'a> {
                 let b = fb?;
                 Self::fbits(&o[1])?;
                 let x = self.fr(&o[1])?;
-                self.fw(&o[0], &format!("({}){x}", ft(b)))?
+                self.fw(&o[0], &format!("fcvt{b}({x})"))?
             }
             FCMP | FCMPE | FCCMP | FCCMPE => {
                 let b = Self::fbits(&o[0])?;
@@ -2836,14 +3320,14 @@ impl<'a> F<'a> {
                 ABS => ('i', "__builtin_elementwise_abs({a})"),
                 FNEG => ('f', "-{a}"),
                 FABS => ('f', "__builtin_elementwise_abs({a})"),
-                FSQRT => ('f', "FV(vfsqrt, {a}, {a})"),
+                FSQRT => ('f', "FV(vfsqrt, {a})"),
                 CNT => ('u', "__builtin_elementwise_popcount({a})"),
                 RBIT => ('u', "__builtin_elementwise_bitreverse({a})"),
                 CLZ => ('u', "vclz({a})"),
-                FRINTM => ('f', "__builtin_elementwise_floor({a})"),
-                FRINTP => ('f', "__builtin_elementwise_ceil({a})"),
-                FRINTZ => ('f', "__builtin_elementwise_trunc({a})"),
-                FRINTN | FRINTX | FRINTI => ('f', "__builtin_elementwise_roundeven({a})"),
+                FRINTM => ('f', "FV(vfloor, {a})"),
+                FRINTP => ('f', "FV(vceil, {a})"),
+                FRINTZ => ('f', "FV(vtrunc, {a})"),
+                FRINTN | FRINTX | FRINTI => ('f', "FV(vrint, {a})"),
                 FRINTA => ('f', "FV(vrnda, {a})"),
                 _ => return None,
             })
@@ -3079,7 +3563,7 @@ impl<'a> F<'a> {
                 if matches!(op, FCVTL | FCVTL2) {
                     let lo = if op == FCVTL2 { 2 } else { 0 };
                     let low = shuffle(&src, &src, &range(lo, 2));
-                    return self.vwr(&o[0], &format!("__builtin_convertvector({low}, f64x2)"));
+                    return self.vwr(&o[0], &format!("vfcvt64({low})"));
                 }
                 let src = match op {
                     SHRN | SHRN2 | SQSHRN | SQSHRN2 | UQSHRN | UQSHRN2 | SQSHRUN | SQSHRUN2 => {
@@ -3113,7 +3597,10 @@ impl<'a> F<'a> {
                     _ => src,
                 };
                 let nt = half(es, k);
-                let narrow = format!("__builtin_convertvector({src}, {nt})");
+                let narrow = match k {
+                    'f' => format!("vfcvt32({src})"),
+                    _ => format!("__builtin_convertvector({src}, {nt})"),
+                };
                 let idx = range(0, 128 / es);
                 let e = if format!("{op:?}").ends_with('2') {
                     shuffle(
@@ -3311,13 +3798,17 @@ impl<'a> F<'a> {
                 let e = match op {
                     SCVTF | UCVTF => {
                         let x = self.vr(&o[1], if op == SCVTF { 'i' } else { 'u' })?;
-                        let c = format!("__builtin_convertvector({x}, {})", vty(es, 'f'));
+                        let c = if es == 64 {
+                            format!("(f64x2){{(f64){x}[0], (f64){x}[1]}}")
+                        } else {
+                            format!("__builtin_convertvector({x}, {})", vty(es, 'f'))
+                        };
                         if f > 0 { format!("{c} / {scale:?}") } else { c }
                     }
                     _ => {
                         let mut x = self.vr(&o[1], 'f')?;
                         if f > 0 {
-                            x = format!("({x} * {scale:?})");
+                            x = format!("FV(vfmul, {x}, ({}){{}} + {scale:?})", vty(es, 'f'));
                         }
                         let sign = if op == FCVTZS { 's' } else { 'u' };
                         if es == 32 {
@@ -3478,22 +3969,6 @@ impl<'a> F<'a> {
 #[cfg(test)]
 mod tests {
     use super::certify;
-
-    #[test]
-    fn tile_walk_stays_in_the_chunk_and_inclusive_query() {
-        let bias = |x: i32| u64::from(x as u32 ^ 0x8000_0000);
-        for start in [i32::MIN, -64, -32, 0, 32, i32::MAX - 31] {
-            for x in start..=start + 31 {
-                for right in [i32::MIN, -1, 0, x, x.saturating_add(1), i32::MAX] {
-                    let next = x.checked_add(1);
-                    assert_eq!(
-                        crate::tiles::advance(bias(x), bias(right)),
-                        next.is_some_and(|n| n <= right && n.div_euclid(32) == x.div_euclid(32))
-                    );
-                }
-            }
-        }
-    }
 
     #[test]
     fn check_join_and_kill() {

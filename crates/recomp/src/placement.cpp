@@ -26,6 +26,7 @@ void __real_imp_free(Ctx*);
 namespace {
 using Word = uint64_t;
 using groups::arg;
+using groups::Reset;
 
 #ifndef RECORD
 // The allocation result goes in x0, the first word of the guest context.
@@ -75,12 +76,6 @@ struct History {
 // Only the loader thread predicts. A cross-thread release during recording
 // leaves a conservative survivor. Repeated addresses never name old objects.
 thread_local History* history;
-template <class T>
-struct Reset {
-  T& slot;
-  T old;
-  ~Reset() { slot = old; }
-};
 } // namespace
 
 extern "C" void wrap_load(Ctx* c) {

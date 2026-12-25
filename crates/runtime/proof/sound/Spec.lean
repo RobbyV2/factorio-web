@@ -29,8 +29,7 @@ structure Output where
 abbrev Index := Nat → Option Entry
 abbrev Decoder := Nat → Bytes → Output
 
--- The pack is immutable and was produced by the same decoder. Only
--- complete reads may publish the two stream cursors and returned buffer.
+-- The same decoder made the pack. Only complete reads move the cursors.
 def faithful (pack : Index) (decode : Decoder) : Prop :=
   ∀ n e, pack n = some e → ∀ base,
     decode base e.source =
