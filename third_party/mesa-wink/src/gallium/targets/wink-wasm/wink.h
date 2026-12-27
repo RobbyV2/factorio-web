@@ -49,6 +49,7 @@ typedef struct wink_image wink_image;
 
 enum wink_status {
    WINK_OK = 0,
+   WINK_NO_FRAME = 1,               /* nobody sees the canvas: not shown */
    WINK_ERROR_NO_WEBGPU = -1,       /* no navigator.gpu, adapter or device */
    WINK_ERROR_NO_JSPI = -2,         /* WebAssembly.Suspending/promising absent */
    WINK_ERROR_WRONG_THREAD = -3,
@@ -186,7 +187,8 @@ WINK_EXPORT void *wink_get_proc_address(const char *name);
  * this never suspends and pacing is the caller's (requestAnimationFrame).
  * With WINK_INIT_GL_ON_MAIN_THREAD the swap is queued behind the frame and
  * paced on the main thread instead, and this waits for the frame before it:
- * at most two in flight. */
+ * at most two in flight. Without an animation frame for 100 ms it returns
+ * WINK_NO_FRAME. */
 WINK_EXPORT int wink_swap_buffers(wink_surface *surface);
 
 /* How each swap of this surface waits: for `interval` animation frames, or

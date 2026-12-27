@@ -33,6 +33,25 @@ struct Frame {
     url: String,
 }
 
+impl Frame {
+    fn wasm(&self) -> bool {
+        self.url.starts_with("wasm://")
+            || self
+                .url
+                .split(['?', '#'])
+                .next()
+                .is_some_and(|p| p.ends_with(".wasm"))
+    }
+
+    fn entry(&self) -> Option<u64> {
+        self.function_name
+            .strip_prefix("f_")
+            .or_else(|| self.function_name.strip_prefix("leaf_"))
+            .filter(|_| self.wasm())
+            .and_then(|name| u64::from_str_radix(name, 16).ok())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Inline<'a> {
     pub body: &'a str,
@@ -84,6 +103,8 @@ pub(crate) struct Profile {
     simulation: BTreeMap<u64, u64>,
     hits: BTreeMap<u64, u64>,
     calls: BTreeMap<u64, BTreeMap<u64, u64>>,
+    indirect: BTreeMap<u64, BTreeMap<u64, u64>>,
+    local: BTreeMap<(u64, u64), u64>,
     lookups: BTreeMap<(u64, u64), u64>,
 }
 
@@ -184,53 +205,52 @@ impl Profile {
         let CpuProfile { mut nodes } = serde_json::from_slice(bytes)?;
         nodes.sort_unstable_by_key(|n| Reverse(n.id));
         let mut active = BTreeSet::<usize>::new();
-        if !self.roots.is_empty() {
-            // Instrumented entries can have a different prefix.
-            let suffixes: Vec<String> = self.roots.iter().map(|r| format!("_{r:x}")).collect();
-            for n in nodes.iter().rev() {
-                if suffixes
-                    .iter()
-                    .any(|s| n.call_frame.function_name.ends_with(s))
-                    || active.contains(&n.id)
-                {
-                    active.extend(&n.children);
+        let mut callers = BTreeMap::new();
+        let suffixes: Vec<String> = self.roots.iter().map(|r| format!("_{r:x}")).collect();
+        for n in nodes.iter().rev() {
+            let frame = &n.call_frame;
+            if active.contains(&n.id) || suffixes.iter().any(|s| frame.function_name.ends_with(s)) {
+                active.extend(&n.children);
+            }
+            // The recorder wraps guest_call. Wasm can tail-call through either frame.
+            let caller = match frame.function_name.as_str() {
+                "__wrap_guest_call" | "guest_call" if frame.wasm() => {
+                    callers.get(&n.id).map(|&(a, _)| (a, true))
                 }
+                _ => frame.entry().map(|a| (a, false)),
+            };
+            if let Some(caller) = caller {
+                callers.extend(n.children.iter().map(|&id| (id, caller)));
             }
         }
         let mut pending = BTreeMap::new();
         for n in nodes {
-            let Frame { function_name, url } = n.call_frame;
-            // compileStreaming retains the response URL in browser profiles.
-            let wasm = url.starts_with("wasm://")
-                || url
-                    .split(['?', '#'])
-                    .next()
-                    .is_some_and(|p| p.ends_with(".wasm"));
-            let addr = function_name
-                .strip_prefix("f_")
-                .or_else(|| function_name.strip_prefix("leaf_"))
-                .filter(|_| wasm)
-                .and_then(|name| u64::from_str_radix(name, 16).ok());
             let mut inclusive = 0;
-            if let Some(a) = addr {
-                inclusive = u64::from(n.hit_count);
-                self.samples += inclusive;
-                *self.hits.entry(a).or_default() += inclusive;
-                if active.contains(&n.id) {
-                    *self.simulation.entry(a).or_default() += inclusive;
-                }
-            }
             for id in n.children {
-                let (callee, count) = pending.remove(&id).context("invalid CPU profile tree")?;
-                inclusive += count;
-                if let (Some(a), Some(t)) = (addr, callee)
-                    && a != t
+                inclusive += pending.remove(&id).context("invalid CPU profile tree")?;
+            }
+            if let Some(a) = n.call_frame.entry() {
+                let own = u64::from(n.hit_count);
+                inclusive += own;
+                self.samples += own;
+                *self.hits.entry(a).or_default() += own;
+                if active.contains(&n.id) {
+                    *self.simulation.entry(a).or_default() += own;
+                }
+                if let Some(&(from, indirect)) = callers.get(&n.id)
+                    && from != a
                 {
-                    *self.calls.entry(a).or_default().entry(t).or_default() += count;
+                    let edges = if indirect {
+                        &mut self.indirect
+                    } else {
+                        &mut self.calls
+                    };
+                    *edges.entry(from).or_default().entry(a).or_default() += inclusive;
+                    *self.local.entry((from, a)).or_default() += own;
                 }
             }
             ensure!(
-                pending.insert(n.id, (addr, inclusive)).is_none(),
+                pending.insert(n.id, inclusive).is_none(),
                 "duplicate CPU profile node"
             );
         }
@@ -279,10 +299,21 @@ impl Profile {
         (self.samples / 2000).max(8)
     }
 
+    fn edge_threshold(&self) -> u64 {
+        (self.threshold() / 8).max(8)
+    }
+
     pub fn hot(&self, entry: u64) -> bool {
         self.hits
             .get(&entry)
             .is_some_and(|&hits| hits >= self.threshold())
+    }
+
+    pub fn frequent_calls(&self) -> impl Iterator<Item = (u64, u64)> {
+        let minimum = self.edge_threshold();
+        self.local
+            .iter()
+            .filter_map(move |(&edge, &hits)| (hits >= minimum).then_some(edge))
     }
 
     // Specialize the busiest register users reached from the tick. Keep
@@ -315,59 +346,84 @@ impl Profile {
     pub fn inlines<'a>(
         &self,
         bodies: impl Iterator<Item = (u64, &'a str)>,
-        counted: impl Iterator<Item = (u64, u64)>,
+        counted: impl Iterator<Item = (u64, u64, u64)>,
+        specialized: &BTreeSet<u64>,
     ) -> BTreeMap<u64, Vec<(u64, Inline<'a>)>> {
-        let mut counted: BTreeSet<_> = counted.collect();
-        let reachable: BTreeSet<_> = counted.iter().flat_map(|&(a, b)| [a, b]).collect();
-        let hot: BTreeMap<_, _> = bodies
-            .filter(|(a, _)| self.hot(*a) || reachable.contains(a))
-            .filter_map(|(a, body)| Some((a, Inline::parse(a, body)?)))
-            .collect();
-        let mut edges = Vec::new();
+        let mut pairs = BTreeMap::<_, u64>::new();
+        for (a, site, b) in counted {
+            if let Some(&rate) = self.lookups.get(&(site, b)) {
+                let peak = pairs.entry((a, b)).or_default();
+                *peak = (*peak).max(rate);
+            }
+        }
+        for edge in self.frequent_calls() {
+            pairs.entry(edge).or_default();
+        }
         for (&a, targets) in &self.calls {
             for (&b, &hits) in targets {
-                let Some(callee) = hot.get(&b) else { continue };
-                // Small typed helpers can run many times per sample.
-                let minimum = if callee.signature.is_some() {
-                    self.threshold()
-                } else {
-                    (self.samples / 100).max(8)
-                };
-                if hits >= minimum && self.hot(a) && self.hot(b) && hot.contains_key(&a) {
-                    edges.push((Reverse(hits), a, b));
-                    counted.remove(&(a, b));
+                if hits >= self.threshold() && self.hot(a) && self.hot(b) {
+                    pairs.entry((a, b)).or_default();
                 }
             }
         }
-        for (a, b) in counted {
-            if hot.contains_key(&a)
-                && hot
-                    .get(&b)
-                    .is_some_and(|f| f.signature.is_none() && f.body.len() <= 1024)
-            {
-                edges.push((Reverse(0), a, b));
+        let reachable: BTreeSet<_> = pairs.keys().flat_map(|&(a, b)| [a, b]).collect();
+        let hot: BTreeMap<_, _> = bodies
+            .filter(|(a, _)| reachable.contains(a))
+            .filter_map(|(a, body)| Some((a, Inline::parse(a, body)?)))
+            .collect();
+        let mut edges = Vec::new();
+        for ((a, b), rate) in pairs {
+            let (Some(caller), Some(callee)) = (hot.get(&a), hot.get(&b)) else {
+                continue;
+            };
+            if a == b || caller.signature.is_some() || caller.body.len() > 128 << 10 {
+                continue;
             }
+            let own = self.local.get(&(a, b)).copied().unwrap_or(0);
+            let hits = |edges: &BTreeMap<u64, BTreeMap<u64, u64>>| {
+                edges.get(&a).and_then(|t| t.get(&b)).copied().unwrap_or(0)
+            };
+            let direct = hits(&self.calls);
+            let minimum = if callee.signature.is_some() {
+                self.threshold()
+            } else {
+                (self.samples / 100).max(8)
+            };
+            // A rarely taken nested call needn't prevent forwarding Ctx
+            // stores on the common path. Charge each copy, including plain_.
+            let small = callee.body.len() <= 8192;
+            let local = own >= self.edge_threshold() && own * 2 >= direct + hits(&self.indirect);
+            let counted = rate >= 64 || rate > 0 && callee.body.len() <= 1024;
+            let sampled = direct >= minimum && self.hot(a) && self.hot(b);
+            if !(sampled || small && (counted || local)) {
+                continue;
+            }
+            let sites = callee.sites(caller.body, b);
+            if sites == 0 {
+                continue;
+            }
+            let cost = sites * (callee.body.len() + 64);
+            let copies = 1 + usize::from(specialized.contains(&a));
+            // Rank by multiples of the respective thresholds per byte.
+            let weight = (rate * 1024 / 64)
+                .max(own * 1024 / self.edge_threshold())
+                .max(direct * 1024 / minimum);
+            let priority = weight * 1024 / (cost * copies) as u64;
+            edges.push((Reverse(priority), a, b, cost, copies));
         }
         edges.sort_unstable();
         let mut plan = BTreeMap::new();
         let mut added = BTreeMap::new();
-        let mut budget = 192 << 10;
-        for (_, a, b) in edges {
-            if a == b || hot[&a].signature.is_some() {
-                continue;
-            }
-            let sites = hot[&b].sites(hot[&a].body, b);
-            // Include the private definition's attributes and longer call name.
-            let cost = sites * (hot[&b].body.len() + 64);
+        let mut budget = 768 << 10;
+        for (_, a, b, cost, copies) in edges {
             let used = added.entry(a).or_insert(0);
-            if cost > 0
-                && cost <= budget
+            if cost * copies <= budget
                 && *used + cost <= 24 << 10
-                && hot[&a].body.len() + *used + cost <= 64 << 10
+                && hot[&a].body.len() + *used + cost <= 128 << 10
             {
                 plan.entry(a).or_insert_with(Vec::new).push((b, hot[&b]));
                 *used += cost;
-                budget -= cost;
+                budget -= cost * copies;
             }
         }
         plan
@@ -426,16 +482,23 @@ impl Profile {
     // distinguish virtual calls by the slot offset in the ELF's Itanium ABI vtables.
     pub fn promotions(&self, env: &Env) -> BTreeMap<u64, u64> {
         let mut guards = BTreeMap::new();
-        if self.calls.is_empty() {
+        if self.calls.is_empty() && self.indirect.is_empty() {
             return guards;
         }
         let tails = self.tails(env);
         let slots = self.slots(env, &tails);
-        for (&start, targets) in &self.calls {
+        let direct = self.calls.iter().map(|e| (e, false));
+        let dispatched = self.indirect.iter().map(|e| (e, true));
+        for ((&start, targets), indirect) in direct.chain(dispatched) {
             let Some(&end) = env.entries.get(&start) else {
                 continue;
             };
-            if targets.values().sum::<u64>() < self.threshold() {
+            let minimum = if indirect {
+                self.edge_threshold()
+            } else {
+                self.threshold()
+            };
+            if targets.values().sum::<u64>() < minimum {
                 continue;
             }
             let mut candidates = targets.clone();
@@ -444,7 +507,7 @@ impl Profile {
             for a in (start..end).step_by(4) {
                 let Some(i) = env.decode(a) else { continue };
                 match (i.opcode, i.operands[0]) {
-                    (Opcode::BL, Operand::PCOffset(off)) => {
+                    (Opcode::BL, Operand::PCOffset(off)) if !indirect => {
                         let direct = a.wrapping_add_signed(off);
                         candidates.remove(&direct);
                         if let Some(to) = tails.get(&direct) {
@@ -460,7 +523,18 @@ impl Profile {
                 }
             }
             for &(site, offset) in &sites {
-                if occurrences[&offset] != 1 {
+                // An observed BLR already has more precise counts. An unseen pair of
+                // calls to the same slot can share a prediction, never the decision.
+                let repeats = occurrences[&offset];
+                if guards.contains_key(&site)
+                    || indirect
+                        && self
+                            .lookups
+                            .range((site, 0)..=(site, u64::MAX))
+                            .next()
+                            .is_some()
+                    || repeats != 1 && (!indirect || offset.is_none() || repeats > 4)
+                {
                     continue;
                 }
                 let mut total = 0;
@@ -482,8 +556,9 @@ impl Profile {
                     }
                 }
                 if let Some((hits, entry)) = weights.into_iter().map(|(t, n)| (n, t)).max()
-                    && hits >= self.threshold()
+                    && hits >= minimum * repeats
                     && hits * 4 >= total * 3
+                    && (repeats == 1 || hits == total)
                 {
                     guards.insert(site, entry);
                 }
@@ -556,9 +631,38 @@ mod tests {
         let cold = "#define RA\nvoid f_4(Ctx *c) {}";
         let bodies = [(1, caller), (2, large.as_str()), (3, small), (4, cold)];
         assert_eq!(
-            profile.inlines(bodies.into_iter(), std::iter::empty())[&1],
+            profile.inlines(bodies.into_iter(), std::iter::empty(), &BTreeSet::new())[&1],
             [(3, Inline::parse(3, small).unwrap())]
         );
+    }
+
+    #[test]
+    fn follows_only_wasm_dispatch_and_ranks_the_callers_own_samples() {
+        let mut p = Profile::default();
+        p.add(br#"{"nodes":[
+            {"id":1,"callFrame":{"functionName":"f_1","url":"wasm://game"},"hitCount":0,"children":[2,5,7,9]},
+            {"id":2,"callFrame":{"functionName":"__wrap_guest_call","url":"wasm://game"},"hitCount":200,"children":[3]},
+            {"id":3,"callFrame":{"functionName":"guest_call","url":"wasm://game"},"hitCount":50,"children":[4]},
+            {"id":4,"callFrame":{"functionName":"f_2","url":"wasm://game"},"hitCount":16},
+            {"id":5,"callFrame":{"functionName":"guest_call","url":"file:///game.js"},"hitCount":50,"children":[6]},
+            {"id":6,"callFrame":{"functionName":"f_3","url":"wasm://game"},"hitCount":100},
+            {"id":7,"callFrame":{"functionName":"f_4","url":"wasm://game"},"hitCount":1,"children":[8]},
+            {"id":8,"callFrame":{"functionName":"f_3","url":"wasm://game"},"hitCount":500},
+            {"id":9,"callFrame":{"functionName":"f_5","url":"wasm://game"},"hitCount":12}
+        ]}"#).unwrap();
+        assert_eq!(p.samples, 629);
+        assert_eq!(p.indirect, [(1, [(2, 16)].into())].into());
+        assert_eq!(p.calls[&1], [(4, 501), (5, 12)].into());
+        let bodies = [
+            (1, "void f_1(Ctx *c) { f_2(c); f_3(c); f_4(c); f_5(c); }"),
+            (2, "void f_2(Ctx *c) {}"),
+            (3, "void f_3(Ctx *c) {}"),
+            (4, "void f_4(Ctx *c) { f_3(c); }"),
+            (5, "void f_5(Ctx *c) {}"),
+        ];
+        let plan = p.inlines(bodies.into_iter(), std::iter::empty(), &BTreeSet::new());
+        let selected: Vec<_> = plan[&1].iter().map(|e| e.0).collect();
+        assert_eq!(selected, [2, 5]);
     }
 
     #[test]

@@ -1,0 +1,7 @@
+tags = ["tested-by-planted-mistakes", "drawing", "several-threads", "unsafe-relaxed", "differs-in-draw-times"]
+replace = "windows.cpp"
+needs = "frame-beside-last-stage"
+
+[functions]
+_ZN7Surface6updateEv = "37c0921f6c72df122d90a7ae2003ed383be668313d4ea69af77e79c0a19b03e9"
+_ZN18InputActionHandler15actionPerformedERK11InputAction = "f6788d9e7f059fe2222e3a919e207216e71fddba337a18043b5e710c765cf91a"

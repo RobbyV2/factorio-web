@@ -8,7 +8,8 @@ use yaxpeax_arm::armv8::a64::{Instruction, Opcode, Operand, SIMDSizeCode, ShiftS
 use rayon::prelude::*;
 
 use crate::lift::{
-    Env, Flow, Insts, LOAD_BASE, Lifted, NZCV, Stats, Table, Tables, flow, jump_table, targets,
+    Env, Flow, Insts, LOAD_BASE, Lifted, NZCV, Passes, Stats, Table, Tables, flow, jump_table,
+    targets,
 };
 
 use crate::access;
@@ -21,6 +22,7 @@ pub(crate) mod arithmetic;
 pub(crate) mod bank;
 pub(crate) mod division;
 mod frame;
+mod memory;
 mod prefetch;
 
 const CALLER_SAVED_X: u32 = 0x4007_ffff;
@@ -108,6 +110,7 @@ impl Flags {
 
 struct F<'a> {
     env: &'a Env<'a>,
+    on: Passes,
     hot: bool,
     defer_flags: bool,
     scalar_d: u32,
@@ -122,6 +125,7 @@ struct F<'a> {
     excl: bool,
     // by address, the data operands that only save a BANK register or load it back
     elided: BTreeMap<u64, u8>,
+    restored: BTreeMap<u64, u64>,
     // the access being lifted becomes one Wasm atomic
     atomic: bool,
     used: u64,
@@ -163,6 +167,10 @@ pub(crate) fn keeps_flags(env: &Env, a: u64, i: &Instruction) -> bool {
 pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Lifted {
     let mut f = F::new(env);
     f.hot = hot && !env.trace;
+    // Rules are written against the text with all passes.
+    if edited.is_some() {
+        f.on = Passes::ALL;
+    }
     let end = env.entries[&entry];
     let reach = |insts: &Insts, t: u64, regions: &mut Vec<(u64, u64)>| {
         if env.p.code_end(t).is_some()
@@ -262,6 +270,9 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     f.indexes = read
         .iter()
         .filter(|&(&br, t)| {
+            if !f.on.jumps_by_table_index {
+                return false;
+            }
             let targets = f.tables.get(&br).into_iter().flatten().flatten().count() as u64;
             let mut way = f.insts.range(t.at..br);
             let keeps = |a: u64, i: &Instruction| defs(env, a, i) >> t.index & 1 == 0;
@@ -294,7 +305,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     if below {
         f.labels.insert(entry);
     }
-    if f.hot && edited != Some(true) {
+    if f.hot && f.on.doubles_in_scalar_locals && edited != Some(true) {
         let (mut d_used, mut non_d) = (0u32, 0u32);
         for i in f.insts.values().flatten() {
             for o in &i.operands {
@@ -437,11 +448,38 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         }))
         .collect();
 
-    // An indirect exit needs all of NZCV even if the loop only tests equality.
-    // Keep the operands until a path actually observes the packed flags.
+    let returns_flags = env.flag_results.contains(&entry);
+    let mut flag_results = BTreeSet::new();
+    let mut reload_flags = BTreeSet::new();
+    for (&a, i) in &f.insts {
+        if let Some(Instruction {
+            opcode: BL,
+            operands: [PCOffset(off), ..],
+        }) = i
+        {
+            let t = a.wrapping_add_signed(*off);
+            if f.insts.contains_key(&(a + 4))
+                && !env.imports.contains_key(&t)
+                && env.flags_from(a + 4, false, returns_flags)
+            {
+                flag_results.insert(t);
+                reload_flags.insert(a);
+            }
+        }
+    }
     f.defer_flags = f.hot
+        && f.on.flags_from_operands
+        && !returns_flags
+        && reload_flags.is_empty()
         && f.insts.values().flatten().any(|i| {
             i.opcode == BR || (i.opcode == RET && i.operands[0] != Register(SizeCode::X, 30))
+        })
+        // Entry and return paths can reach the packed form before setting its operands.
+        && !env.reads_flags(entry)
+        && !f.insts.iter().any(|(&a, i)| {
+            i.is_some_and(|i| matches!(i.opcode, BL | BLR))
+                && f.insts.contains_key(&(a + 4))
+                && env.flags_from(a + 4, true, false)
         });
     let mut code: Vec<Site> = Vec::new();
     let addrs: Vec<u64> = f.insts.keys().copied().collect();
@@ -471,11 +509,17 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         })
         .collect();
     let contract = |t: u64| env.bank.get(&t).copied().unwrap_or_default();
-    let bank = if env.trace {
+    let mut bank = if env.trace {
         bank::Bank::default()
     } else {
         f.bank(&addrs, &index, &succs, entry)
     };
+    f.restored = bank
+        .restored
+        .iter()
+        .map(|(&k, &m)| (addrs[k], m))
+        .filter(|(a, _)| !env.p.atomics.contains(a))
+        .collect();
     f.elided = bank.elided.iter().map(|(&k, &m)| (addrs[k], m)).collect();
     // a callee may leave, and a caller may pass, an upper half that a local of the lower half alone would lose
     let insts = f.insts.iter().filter_map(|(&a, i)| Some((a, (*i)?)));
@@ -562,7 +606,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
             if bank.transfers.contains(&index[&a])
                 && let Some(Reader::Tail(Target::Indirect)) = reader
             {
-                reader = Some(Reader::Tail(Target::Import(ARGUMENTS | BANK)));
+                reader = Some(Reader::Tail(Target::Import(ALL)));
             }
             // what the function returns changed is read where it leaves
             if matches!(reader, Some(Reader::Ret | Reader::Tail(_) | Reader::Tails)) {
@@ -585,12 +629,16 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         });
     }
 
-    let nums = if multiply_high && !env.trace {
+    if f.on.shared_memory_bases && !env.trace && edited.is_none() && (f.hot || !f.loops.is_empty())
+    {
+        memory::group(&f, &addrs, &mut code);
+    }
+    let nums = if multiply_high && f.on.divisions_written_back && !env.trace {
         arithmetic::quotients(&f, &addrs, &mut code)
     } else {
         Vec::new()
     };
-    if prefetch && !env.trace {
+    if prefetch && f.on.prefetches && !env.trace {
         prefetch::lower(&f, &addrs, &mut code);
     }
     let calls: Vec<bool> = code.iter().map(|c| c.main.contains("SI;")).collect();
@@ -605,7 +653,22 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     // with --trace every register is loaded at entry and after calls, so no local copy is ever out of date
     let all = if env.trace { used } else { 0 };
 
-    // registers read before they are written; a call ends the reads of what it may change
+    // A landing pad reads the caller's locals at the call. A longjmp reloads all registers.
+    let pads: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(k, &call)| {
+            if !call || f.resume.is_empty() {
+                return None;
+            }
+            let pad = f.pad(addrs[k]).filter(|p| !f.jumps.contains(p))?;
+            index.get(&pad).copied()
+        })
+        .collect();
+    let at_call = |k: usize, live: &[u64]| {
+        let pad = pads[k].map_or(0, |t| live[t] & BANK & !env.shared.changes);
+        code[k].used | pad
+    };
     let mut live = vec![0u64; addrs.len()];
     let mut live_out = vec![0u64; addrs.len()];
     // what a call may change
@@ -616,7 +679,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         changed = false;
         for k in (0..addrs.len()).rev() {
             let out = succs[k].iter().fold(code[k].after, |m, &s| m | live[s]);
-            let inn = code[k].used | (out & !kill(k));
+            let inn = at_call(k, &live) | (out & !kill(k));
             if inn != live[k] || out != live_out[k] {
                 (live[k], live_out[k], changed) = (inn, out, true);
             }
@@ -625,26 +688,21 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     let reload = |k: usize| (live_out[k] | all) & lost[k] & used;
     for (k, edges) in succs.iter().enumerate() {
         let next = edges.iter().map(|&t| live[t]);
-        certify(entry, k, code[k].used, kill(k), live[k], next.clone());
+        certify(entry, k, at_call(k, &live), kill(k), live[k], next.clone());
         if calls[k] {
             certify(entry, k, 0, !lost[k], reload(k), next);
         }
     }
     let first = index[&entry];
-    let reloaded = (0..code.len())
-        .filter(|&k| calls[k])
-        .fold(0, |m, k| m | reload(k));
-    // a register no caller passes on starts as 0
-    let passed = match f.entered(entry) {
-        _ if env.trace => ALL,
-        // unless a call may hand it back, where the entry has to agree with it
-        bank::Entered::Function => {
-            !(BANK | bank::STRAY) | bank.contract.reads | reloaded & bank::STRAY
-        }
-        _ => !BANK | bank.contract.reads,
+    if !env.trace && !f.resume.is_empty() && !env.parts.contains(&entry) {
+        bank.contract.reads |= live[first] & BANK;
+    }
+    let passed = if env.trace {
+        ALL
+    } else {
+        !BANK | bank.contract.reads
     };
     let loaded = (live[first] | all) & used & passed;
-    let stray = live[first] & used & !passed & bank::STRAY;
     if env.parts.contains(&entry) {
         assert_eq!(
             live[first] & used & !passed,
@@ -698,7 +756,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         certify(entry, k, 0, writes, before, edges.iter().map(|&t| dirty[t]));
     }
 
-    let groups = match f.hot {
+    let groups = match f.hot && f.on.one_nan_test_per_run {
         true => arithmetic::fuse(&f, &addrs, &mut code, &succs, &dirty),
         false => Vec::new(),
     };
@@ -729,7 +787,11 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     }
 
     // Each store becomes a marker @<point>@ that `Stores::emit` fills with what may be read from Ctx after it
-    let exits = frame::exits(&f, entry, &index, &code);
+    let exits = if returns_flags {
+        BTreeMap::new()
+    } else {
+        frame::exits(&f, entry, &index, &code)
+    };
     let mut ordinary = Vec::new();
     let mut points = Vec::new();
     let mut point = |site: usize, cand: u64, at: At| {
@@ -765,15 +827,28 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
                 ordinary.push(call.to_owned());
                 format!("{before}{}{after}", point(k, cand, at))
             }
-            Some(Reader::Ret) => main.replace("SO; return;", &point(k, cand, At::Return)),
+            Some(Reader::Ret) => {
+                let flags = if returns_flags {
+                    "c->nzcv = nzcv; "
+                } else {
+                    ""
+                };
+                main.replace(
+                    "SO; return;",
+                    &format!("{flags}{}", point(k, cand, At::Return)),
+                )
+            }
             Some(_) => main.replace("SO;", &point(k, cand, At::Main)),
             None => main.clone(),
         };
         if calls[k] {
             main = main.replace("SI;", &format!("{};", regs(reload(k), &get_r)));
+            if reload_flags.contains(&addrs[k]) {
+                main.push_str(" nzcv = c->nzcv;");
+            }
         }
         if main.contains("cc(nzcv, ") {
-            let test = match found[k] {
+            let test = match found[k].filter(|_| f.on.flags_from_operands) {
                 Some(Flags::Set(op, bits)) => Some(format!("c{op}{bits}(fa_, fb_, ")),
                 Some(Flags::Conditional(op, bits, mask)) => {
                     Some(format!("CC_IF(c{op}{bits}, {mask:#x}, "))
@@ -850,6 +925,10 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         writeln!(body, "T_{t:x}: {put}TAIL(f_{t:x});").unwrap();
     }
     let mut c = String::new();
+    for n in bits(f.restored.values().fold(0, |m, mask| m | mask)) {
+        let low = if n < 32 { "" } else { "[0]" };
+        writeln!(c, "const u64 entry_{} = {}{low};", local(n), slot(n, 0)).unwrap();
+    }
     if !nums.is_empty() {
         write!(c, "u64 ").unwrap();
         for (i, Division { number, .. }) in nums.iter().enumerate() {
@@ -929,12 +1008,14 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     let by_pointer = readers.any(|r| {
         matches!(
             r,
-            Reader::Call(Target::Indirect) | Reader::Tail(Target::Indirect)
+            Reader::Call(Target::Indirect) | Reader::Tail(Target::Indirect) | Reader::Tails
         )
     });
     // A typed leaf must return through x30 unchanged, without touching callee-saved registers.
     let leaf = if !env.trace
+        && f.on.typed_leaf_calls
         && f.resume.is_empty()
+        && !env.reads_flags(entry)
         && written & (X30 | CALLEE_SAVED) == 0
         && loaded & !(0x1ff | 0xff << 32) == 0
         && code.iter().all(|site| {
@@ -948,6 +1029,9 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
             LeafKind::U64
         } else if written & (1 | (1 << 32)) == 0 {
             LeafKind::Void
+        } else if loaded != 0 && edited.is_none() {
+            // A conditional x0 or vector result can still go through Ctx.
+            LeafKind::Inputs
         } else {
             LeafKind::None
         }
@@ -957,6 +1041,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
     Lifted {
         c,
         callees: f.callees,
+        flag_results,
         promotions: f.promotions,
         tables: read.values().map(|t| t.base).collect(),
         divisions: nums,
@@ -965,7 +1050,7 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
         groups,
         stores: Stores {
             entry,
-            hot: f.hot,
+            paired: f.hot && f.on.paired_saves,
             scalar_d: f.scalar_d,
             used,
             leaf,
@@ -977,7 +1062,6 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
             ordinary,
             first: first as u32,
             loaded,
-            stray,
             tails: f.tails.into_iter().collect(),
             defd: code.iter().map(|s| s.defd).collect(),
             start,
@@ -991,10 +1075,8 @@ pub(crate) fn lift(env: &Env, entry: u64, hot: bool, edited: Option<bool>) -> Li
 const ALL: u64 = u64::MAX;
 const CALLEE_SAVED: u64 = !CALLER_SAVED;
 const X30: u64 = 1 << 30;
-// By the AAPCS64, what a caller reads after a call (x0-x1, v0-v3, sp, x29 and x30) and what a callee reads at entry
-// (x0-x8, v0-v7, sp, x29 and x30). The other callee-saved registers stay in the caller's locals.
+// The runtime reads arguments and the frame through Ctx.
 const FRAME: u64 = CALLEE_SAVED & !BANK;
-const RESULTS: u64 = 0x3 | 0xf << 32 | FRAME | X30;
 const ARGUMENTS: u64 = 0x1ff | 0xff << 32 | FRAME | X30;
 
 #[derive(Clone, Copy)]
@@ -1019,13 +1101,14 @@ enum LeafKind {
     None,
     U64,
     Void,
+    Inputs,
 }
 
 // A function's control flow and stores, for the registers each store keeps
 #[derive(Default)]
 pub(crate) struct Stores {
     entry: u64,
-    hot: bool,
+    paired: bool,
     scalar_d: u32,
     used: u64,
     leaf: LeafKind,
@@ -1040,9 +1123,6 @@ pub(crate) struct Stores {
     ordinary: Vec<String>,
     first: u32,
     loaded: u64,
-    // registers named before they are set though no caller passes them: loaded if one is read after the return, which this
-    // function may leave as it was
-    stray: u64,
     // functions that return to this function's caller from a site with no reader of its own: landing pads in other
     // pieces, and jump-table cases that leave the function
     tails: Vec<u64>,
@@ -1066,16 +1146,46 @@ struct Sync {
 // What each translated function reads from Ctx at entry (inn), itself or through what it calls before storing, and
 // what its callers read after it returns (out). Direct calls and jumps between translated functions follow whatever
 // convention the code has, as hand-written assembly passing values in other registers does; calls and returns across
-// code the translation cannot see (imports, the runtime, calls and jumps through a register) follow the AAPCS64.
+// imports and the runtime follow the AAPCS64. Indirect calls also pass all scratch registers.
 pub(crate) struct Needs {
     pub index: BTreeMap<u64, usize>,
     inn: Vec<u64>,
     out: Vec<u64>,
     leaves: Vec<Option<Leaf>>,
+    inputs: BTreeMap<u64, BTreeSet<u64>>,
     shared: bank::Contract,
 }
 
 impl Needs {
+    pub fn direct_inputs(
+        &mut self,
+        lifted: &BTreeMap<u64, Lifted>,
+        edges: impl Iterator<Item = (u64, u64)>,
+    ) -> usize {
+        for (a, b) in edges {
+            let (Some(caller), Some(callee)) = (lifted.get(&a), lifted.get(&b)) else {
+                continue;
+            };
+            let s = &callee.stores;
+            if s.leaf == LeafKind::Inputs
+                && caller
+                    .stores
+                    .points
+                    .iter()
+                    .any(|p| matches!(p.at, At::Direct(t, _) if t == b) && p.cand & s.loaded != 0)
+            {
+                self.inputs.entry(b).or_default().insert(a);
+                self.leaves[self.index[&b]] = Some(Leaf {
+                    entry: b,
+                    args: s.loaded,
+                    scalar_d: s.scalar_d,
+                    void: true,
+                });
+            }
+        }
+        self.inputs.values().map(BTreeSet::len).sum()
+    }
+
     // Whether a function reads registers that AAPCS64 does not make its arguments
     pub fn unusual(&self, a: u64) -> bool {
         self.inn[self.index[&a]] & !ARGUMENTS != 0
@@ -1086,7 +1196,7 @@ impl Needs {
             Target::Entry(a) => self.inn[self.index[&a]],
             Target::Wrap(a) => self.inn[self.index[&a]] | ARGUMENTS,
             Target::Import(m) => m,
-            Target::Indirect => ARGUMENTS | self.shared.reads,
+            Target::Indirect => !BANK | self.shared.reads,
         }
     }
 }
@@ -1304,8 +1414,7 @@ impl Stores {
             }
         }
         (
-            (own[self.first as usize] | self.loaded | self.stray & out) & !BANK
-                | self.contract.reads,
+            (own[self.first as usize] | self.loaded) & !BANK | self.contract.reads,
             outs,
         )
     }
@@ -1323,7 +1432,7 @@ impl Stores {
         let entry = self.entry;
         // Callers publish arguments as separate words. A vector load spanning
         // two such stores stalls forwarding. Pair only the saved-register bank: x19 with x20 up to x27 with x28.
-        let pairs = |mask: u64| match self.hot {
+        let pairs = |mask: u64| match self.paired {
             true => mask & mask >> 1 & CALLEE_SAVED & CALLEE_SAVED >> 1 & 0x2aa9_5555,
             false => 0,
         };
@@ -1341,7 +1450,7 @@ impl Stores {
             })
         };
         let leaf = needs.leaves[k];
-        let loaded = self.loaded | self.stray & needs.out[k];
+        let loaded = self.loaded;
         let args = leaf.map_or(0, |l| l.args);
         let header = leaf.map_or_else(|| format!("void f_{entry:x}(Ctx *c)"), Leaf::signature);
         writeln!(text, "#define RA {}", regs(self.used, &get_r)).unwrap();
@@ -1407,7 +1516,13 @@ impl Stores {
                 At::Direct(a, slow) => {
                     let i = sync(p.site).expect("direct call");
                     let mut reload = self.syncs[i].reload;
-                    match needs.leaves[needs.index[&a]] {
+                    let callee = needs.leaves[needs.index[&a]].filter(|_| {
+                        needs
+                            .inputs
+                            .get(&a)
+                            .is_none_or(|callers| callers.contains(&entry))
+                    });
+                    match callee {
                         Some(l) => {
                             let after = self.after(&kept, p.site) | masks[i].1;
                             let ret_mask = if l.void { 0 } else { 1 };
@@ -1499,7 +1614,7 @@ pub(crate) fn needs(lifted: &BTreeMap<u64, Lifted>, env: &Env) -> Needs {
                 callers[g].push(k);
                 let callee = &funcs[g].stores;
                 if matches!(r, Some(Reader::Call(Target::Entry(_))))
-                    && callee.leaf != LeafKind::None
+                    && matches!(callee.leaf, LeafKind::U64 | LeafKind::Void)
                 {
                     leaves[g] = Some(Leaf {
                         entry: a,
@@ -1514,8 +1629,9 @@ pub(crate) fn needs(lifted: &BTreeMap<u64, Lifted>, env: &Env) -> Needs {
     let mut needs = Needs {
         index,
         leaves,
+        inputs: BTreeMap::new(),
         inn: vec![0; funcs.len()],
-        out: vec![RESULTS | env.shared.changes; funcs.len()],
+        out: vec![!BANK | env.shared.changes; funcs.len()],
         shared: env.shared,
     };
     let mut todo: Vec<usize> = (0..funcs.len()).collect();
@@ -1712,6 +1828,7 @@ impl<'a> F<'a> {
     fn new(env: &'a Env<'a>) -> Self {
         F {
             env,
+            on: env.on,
             hot: false,
             defer_flags: false,
             scalar_d: 0,
@@ -1724,6 +1841,7 @@ impl<'a> F<'a> {
             loops: BTreeSet::new(),
             excl: false,
             elided: BTreeMap::new(),
+            restored: BTreeMap::new(),
             atomic: false,
             used: 0,
             defd: 0,
@@ -1869,7 +1987,10 @@ impl<'a> F<'a> {
         let own = self.env.bank.get(&entry).copied().unwrap_or_default();
         let known = match entered {
             bank::Entered::Part => own,
-            _ => own.join(self.env.shared),
+            _ => own.join(bank::Contract {
+                reads: self.env.shared.changes,
+                changes: self.env.shared.changes,
+            }),
         };
         bank::saves(&steps, index[&entry], &edges, entered, known)
     }
@@ -2155,14 +2276,24 @@ impl<'a> F<'a> {
         if !guard.is_empty() {
             self.promotions.push((call, guard));
         }
-        format!("{save}{x30} = {ret:#x}; SO; {invoke} SI;")
+        let flags = match target {
+            Target::Entry(t)
+                if self
+                    .env
+                    .flags_from(t, false, self.env.flag_results.contains(&t)) =>
+            {
+                format!("c->nzcv = {}; ", self.packed())
+            }
+            _ => String::new(),
+        };
+        format!("{save}{x30} = {ret:#x}; {flags}SO; {invoke} SI;")
     }
 
     // The address as a u64 base plus a constant k, which `fold` takes from a nonnegative immediate: the wasm access
     // adds k without wrapping, as the guest does below 4 GiB.
     fn addr(&mut self, a: u64, o: &Operand, fold: bool) -> Option<(String, u64, String)> {
         Some(match *o {
-            RegPreIndex(n, off, false) if fold && off >= 0 => {
+            RegPreIndex(n, off, false) if fold && off >= 0 && self.on.offsets_in_the_access => {
                 (self.x(n), off as u64, String::new())
             }
             RegPreIndex(n, off, wb) => {
@@ -2838,7 +2969,9 @@ impl<'a> F<'a> {
             return None;
         }
         self.atomic = ordered;
-        if let Some(&m) = self.elided.get(&a) {
+        let restore = self.restored.get(&a).copied().unwrap_or(0);
+        let m = self.elided.get(&a).copied().unwrap_or(0);
+        if restore != 0 || m != 0 {
             let k = o
                 .iter()
                 .position(|o| matches!(o, RegPreIndex(..) | RegPostIndex(..)))?;
@@ -2847,6 +2980,17 @@ impl<'a> F<'a> {
                 for (j, o) in o[..k].iter().enumerate().filter(|(j, _)| m >> j & 1 == 0) {
                     let (ty, size) = Self::reg_ty(o)?;
                     let at = format!("a_, {}", at + j as u64 * size);
+                    match *o {
+                        Register(SizeCode::X, n) if restore >> n & 1 != 0 => {
+                            write!(kept, "{} = entry_x{n};", f.xd(n)).unwrap();
+                            continue;
+                        }
+                        SIMDRegister(SIMDSizeCode::D, n) if restore >> (n + 32) & 1 != 0 => {
+                            write!(kept, "{} = (v128){{entry_v{n}}};", f.vd(n)).unwrap();
+                            continue;
+                        }
+                        _ => {}
+                    }
                     kept += &match i.opcode {
                         LDP | LDR | LDUR => f.ld(o, ty, &at)?,
                         _ => f.st(o, ty, &at)?,
@@ -2874,6 +3018,7 @@ impl<'a> F<'a> {
                     // Keep the frame visible to guest pointers and exceptions. Lane order follows
                     // the instruction (often x20, x19), independently of Ctx's register order.
                     if f.hot
+                        && f.on.paired_saves
                         && matches!(i.opcode, LDP | STP)
                         && matches!(o[2], RegPreIndex(31, ..) | RegPostIndex(31, _))
                         && let [

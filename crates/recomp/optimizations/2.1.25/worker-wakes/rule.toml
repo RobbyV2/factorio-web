@@ -1,7 +1,7 @@
 # The one who waits for the pool sleeps until no worker is busy, so only the last worker wakes it.
 tags = ["tested-by-checksum", "tested-by-planted-mistakes", "tested-with-random-waits", "tested-in-multiplayer", "game-update", "skips-work"]
 [functions]
-_ZN10ThreadPool17onThreadAvailableEP12WorkerThread = "520e299b59cbd2d6fa9a7413e92101eebcb104b1504672da3c564dfe1a7e0208"
+_ZN10ThreadPool17onThreadAvailableEP12WorkerThread = "779f754323f2720a65f6b14e2e02d4dfbd18f33af1e00797a73f5c6e04279544"
 
 [[edit]]
 at = 0x218

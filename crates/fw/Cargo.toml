@@ -16,6 +16,9 @@ test = false
 anyhow = "1.0.105"
 assets = { path = "../assets" }
 recomp = { path = "../recomp" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 rayon = "1.12.0"
@@ -23,8 +26,7 @@ rayon = "1.12.0"
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 check = { path = "../check" }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+console = { version = "0.16.8", default-features = false, features = ["ansi-parsing", "std"] }
 http = "1.6.0"
 libc = "0.2.191"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0.157"
-toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+memmap2 = "0.9.12"

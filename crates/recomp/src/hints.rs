@@ -8,6 +8,7 @@ use crate::section;
 
 // The export of branches.cpp that takes a condition and a branch index, counts and returns the condition.
 const COUNTER: &str = "count_branch";
+const NAME: &str = "metadata.code.branch_hint";
 // The branches it has room for.
 const CAPACITY: usize = 1 << 21;
 // A side taken at most this often is unlikely: V8 moves it and the spills it needs out of the way of the other.
@@ -15,11 +16,12 @@ const RARE: u64 = 50;
 const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x100_0000_01b3;
 
-struct Module<'a> {
+struct Module<F> {
     // the code section with its header
     code: Range<usize>,
     counter: Option<u32>,
-    functions: Vec<Function<'a>>,
+    hinted: bool,
+    functions: Vec<F>,
 }
 
 struct Function<'a> {
@@ -31,11 +33,16 @@ struct Function<'a> {
     branches: Vec<usize>,
 }
 
-impl<'a> Module<'a> {
+impl<F: Send> Module<F> {
     // Function names come from the linker's map: the page's module has none.
-    fn parse(bytes: &'a [u8], map: &'a str) -> Result<Self> {
+    fn inspect<'a>(
+        bytes: &'a [u8],
+        map: &str,
+        visit: impl Fn(u32, &FunctionBody<'a>, &str, &str) -> Result<F> + Sync,
+    ) -> Result<Self> {
         let (mut imports, mut end, mut code) = (0, 8, None);
         let (mut counter, mut bodies) = (None, Vec::new());
+        let mut hinted = false;
         for payload in Parser::new(0).parse_all(bytes) {
             let payload = payload?;
             match &payload {
@@ -55,6 +62,7 @@ impl<'a> Module<'a> {
                 Payload::CodeSectionStart { range, .. } => {
                     code = Some(end..range.end);
                 }
+                Payload::CustomSection(s) if s.name() == NAME => hinted = true,
                 Payload::CodeSectionEntry(body) => {
                     bodies.push(body.clone());
                     continue;
@@ -72,34 +80,41 @@ impl<'a> Module<'a> {
             .par_iter()
             .zip(names)
             .enumerate()
-            .map(|(i, (body, (_, name)))| {
-                let range = body.range();
-                let start = range.start;
-                let (mut branches, mut shape, mut before) = (Vec::new(), FNV_BASIS, 0);
-                for o in body.get_operators_reader()?.into_iter_with_offsets() {
-                    let (o, at) = o?;
-                    if matches!(o, Operator::BrIf { .. } | Operator::If { .. }) {
-                        branches.push(at - start);
-                    }
-                    // Opcodes below local.get are control flow. The one before a branch computes its condition.
-                    let code = u64::from(bytes[at]);
-                    if code < 0x20 {
-                        shape = (shape ^ (before << 8 | code)).wrapping_mul(FNV_PRIME);
-                    }
-                    before = code;
-                }
-                Ok(Function {
-                    index: imports + u32::try_from(i)?,
-                    key: format!("{name} {shape:x}"),
-                    body: &bytes[start..range.end],
-                    branches,
-                })
-            })
+            .map(|(i, (body, (file, name)))| visit(imports + u32::try_from(i)?, body, file, name))
             .collect::<Result<_>>()?;
         Ok(Self {
             code,
             counter,
+            hinted,
             functions,
+        })
+    }
+}
+
+impl<'a> Module<Function<'a>> {
+    fn parse(bytes: &'a [u8], map: &str) -> Result<Self> {
+        Self::inspect(bytes, map, |index, body, _, name| {
+            let range = body.range();
+            let start = range.start;
+            let (mut branches, mut shape, mut before) = (Vec::new(), FNV_BASIS, 0);
+            for o in body.get_operators_reader()?.into_iter_with_offsets() {
+                let (o, at) = o?;
+                if matches!(o, Operator::BrIf { .. } | Operator::If { .. }) {
+                    branches.push(at - start);
+                }
+                // Opcodes below local.get are control flow. The one before a branch computes its condition.
+                let code = u64::from(bytes[at]);
+                if code < 0x20 {
+                    shape = (shape ^ (before << 8 | code)).wrapping_mul(FNV_PRIME);
+                }
+                before = code;
+            }
+            Ok(Function {
+                index,
+                key: format!("{name} {shape:x}"),
+                body: &bytes[start..range.end],
+                branches,
+            })
         })
     }
 }
@@ -253,45 +268,210 @@ fn read(profile: &str) -> Result<BTreeMap<&str, Counts>> {
 pub fn hint(bytes: &[u8], map: &str, profile: &str) -> Result<(Vec<u8>, usize)> {
     let m = Module::parse(bytes, map)?;
     let counts = read(profile)?;
-    let (mut functions, mut hints, mut list) = (0, 0, Vec::new());
-    for f in &m.functions {
-        let Some(counts) = counts.get(f.key.as_str()) else {
-            continue;
-        };
-        let likely: Vec<(usize, u8)> = f
+    let groups = m.functions.iter().filter_map(|f| {
+        let counts = counts.get(f.key.as_str())?;
+        let likely = f
             .branches
             .iter()
             .zip(counts)
             .filter_map(|(&at, &[no, yes])| {
                 let rare = (no + yes) / RARE;
                 match (no <= rare, yes <= rare) {
-                    (true, false) => Some((at, 1)),
-                    (false, true) => Some((at, 0)),
+                    (true, false) => Some((at, true)),
+                    (false, true) => Some((at, false)),
                     _ => None,
                 }
             })
             .collect();
+        Some((f.index, likely))
+    });
+    insert(bytes, m.code.start, groups)
+}
+
+type Directions = Vec<(usize, bool)>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Path {
+    Trap,
+    Exit,
+    Repeat,
+    Unknown,
+}
+
+enum Step {
+    Open(bool),
+    End(bool),
+    Else,
+    Jump(u32),
+    Stop(Path),
+    Test {
+        at: usize,
+        depth: Option<u32>,
+        guard: Option<bool>,
+    },
+}
+
+// Work backwards so the destination of a forward jump is already known.
+fn directions(steps: Vec<Step>) -> Result<Directions> {
+    use Path::*;
+    let mut hints = Vec::new();
+    // A branch to an if goes to its end, a false condition to its else.
+    let mut labels: Vec<(Path, Path)> = Vec::new();
+    let mut next = Exit;
+    for step in steps.into_iter().rev() {
+        let target = |depth: u32| labels.iter().rev().nth(depth as usize).context("no label");
+        match step {
+            Step::End(false) => labels.push((next, next)),
+            Step::End(true) => {
+                labels.push((Repeat, next));
+                if next != Trap {
+                    next = Exit;
+                }
+            }
+            Step::Open(is_loop) => {
+                labels.pop().context("no block")?;
+                if is_loop {
+                    next = Unknown;
+                }
+            }
+            Step::Else => {
+                let (end, other) = labels.last_mut().context("no if")?;
+                *other = next;
+                next = *end;
+            }
+            Step::Jump(depth) => next = target(depth)?.0,
+            Step::Stop(path) => next = path,
+            Step::Test { at, depth, guard } => {
+                let (yes, no) = match depth {
+                    Some(d) => (target(d)?.0, next),
+                    None => (next, labels.pop().context("no if")?.1),
+                };
+                let likely = match (yes, no) {
+                    (Trap, Trap) => None,
+                    (Trap, _) | (Exit, Repeat) => Some(false),
+                    (_, Trap) | (Repeat, Exit) => Some(true),
+                    _ => guard,
+                };
+                if let Some(taken) = likely {
+                    hints.push((at, taken));
+                }
+                next = if yes == no { yes } else { Unknown };
+            }
+        }
+    }
+    hints.reverse();
+    Ok(hints)
+}
+
+fn predict(body: &FunctionBody) -> Result<Directions> {
+    use Operator::*;
+    let start = body.range().start;
+    let (mut steps, mut loops) = (Vec::new(), vec![false]);
+    let (mut last, mut same, mut guard, mut saved) = (None, false, None, None);
+    for op in body.get_operators_reader()?.into_iter_with_offsets() {
+        let (op, at) = op?;
+        let mut get = None;
+        let test = move |depth| Step::Test {
+            at: at - start,
+            depth,
+            guard,
+        };
+        guard = match op {
+            // rt.h's TESTED compares a local to itself and puts the result in another local.
+            LocalGet { local_index } => {
+                get = Some(local_index);
+                saved.and_then(|(slot, value)| (slot == local_index).then_some(value))
+            }
+            LocalSet { local_index } | LocalTee { local_index } => {
+                if guard.is_some() || saved.is_some_and(|(slot, _)| slot == local_index) {
+                    saved = guard.map(|value| (local_index, value));
+                }
+                guard.filter(|_| matches!(op, LocalTee { .. }))
+            }
+            F32Eq | F64Eq if same => Some(true),
+            F32Ne | F64Ne | F32x4Ne | F64x2Ne if same => Some(false),
+            V128AnyTrue => guard,
+            I32Eqz => guard.map(|value| !value),
+            _ => None,
+        };
+        same = last.is_some() && last == get;
+        last = get;
+        let step = match op {
+            Block { .. } | Loop { .. } | TryTable { .. } => {
+                let is_loop = matches!(op, Loop { .. });
+                if is_loop {
+                    saved = None;
+                }
+                loops.push(is_loop);
+                Step::Open(is_loop)
+            }
+            If { .. } => {
+                loops.push(false);
+                test(None)
+            }
+            Else => {
+                saved = None;
+                Step::Else
+            }
+            End => {
+                saved = None;
+                Step::End(loops.pop().context("no label")?)
+            }
+            BrIf { relative_depth } => test(Some(relative_depth)),
+            Br { relative_depth } => Step::Jump(relative_depth),
+            Unreachable | Throw { .. } | ThrowRef => Step::Stop(Path::Trap),
+            Return | ReturnCall { .. } | ReturnCallIndirect { .. } => Step::Stop(Path::Exit),
+            BrTable { .. } => Step::Stop(Path::Unknown),
+            _ => continue,
+        };
+        steps.push(step);
+    }
+    directions(steps)
+}
+
+pub fn static_hints(bytes: &[u8], map: &str) -> Result<(Vec<u8>, usize)> {
+    let m = Module::inspect(bytes, map, |index, body, file, _| {
+        let likely = if file.ends_with(".c.o") {
+            predict(body)?
+        } else {
+            Vec::new()
+        };
+        Ok((index, likely))
+    })?;
+    if m.hinted || m.functions.iter().all(|(_, hints)| hints.is_empty()) {
+        return Ok((bytes.to_vec(), 0));
+    }
+    insert(bytes, m.code.start, m.functions)
+}
+
+fn insert(
+    bytes: &[u8],
+    start: usize,
+    groups: impl IntoIterator<Item = (u32, Directions)>,
+) -> Result<(Vec<u8>, usize)> {
+    let (mut functions, mut hints, mut list) = (0, 0, Vec::new());
+    for (index, likely) in groups {
         if likely.is_empty() {
             continue;
         }
         functions += 1;
         hints += likely.len();
-        leb(&mut list, f.index as usize)?;
+        leb(&mut list, index as usize)?;
         leb(&mut list, likely.len())?;
         for (at, taken) in likely {
             leb(&mut list, at)?;
-            list.extend([1, taken]);
+            list.extend([1, u8::from(taken)]);
         }
     }
-    const NAME: &[u8] = b"metadata.code.branch_hint";
     let mut body = Vec::new();
     leb(&mut body, NAME.len())?;
-    body.extend_from_slice(NAME);
+    body.extend_from_slice(NAME.as_bytes());
     leb(&mut body, functions)?;
     body.extend(list);
-    let mut out = bytes[..m.code.start].to_vec();
+    let mut out = Vec::with_capacity(bytes.len() + body.len() + 6);
+    out.extend_from_slice(&bytes[..start]);
     section(&mut out, 0, &body)?;
-    out.extend_from_slice(&bytes[m.code.start..]);
+    out.extend_from_slice(&bytes[start..]);
     Ok((out, hints))
 }
 
@@ -355,6 +535,76 @@ mod tests {
             format!("{f}\t0/0 0/0 \n"),
         ] {
             assert_eq!(hint(&module, MAP, &profile).unwrap().1, 0);
+        }
+    }
+
+    #[test]
+    fn predictions_only_add_hints_to_translated_branches() {
+        let map = MAP.replace("a.o:(f)", "f0000.c.o:(f)");
+        for width in ["i32", "i64"] {
+            let bytes = wat::parse_str(format!(
+                "(module (import \"a\" \"b\" (func)) (memory {width} 1) (tag $t)
+                   (func (param i32 f64 f64 v128) (local i32)
+                     local.get 1 local.get 1 f64.eq local.set 4
+                     block local.get 4 br_if 0 nop end
+                     local.get 3 local.get 3 f32x4.ne v128.any_true local.set 4
+                     block local.get 4 i32.eqz br_if 0 nop end
+                     local.get 1 local.get 1 f64.ne if nop end
+                     local.get 1 local.get 2 f64.eq if nop end
+                     local.get 1 local.get 1 f64.eq local.set 4
+                     local.get 0 local.set 4 local.get 4 if nop end
+                     {}
+                     block block local.get 0 br_if 1 end unreachable end
+                     block try_table (catch_all 0) local.get 0 if throw $t else nop end end end
+                     local.get 0 if nop else unreachable end
+                     loop local.get 0 br_if 0 end
+                     block loop local.get 0 br_if 1 br 0 end end)
+                   (func (param i32) loop local.get 0 br_if 0 end))",
+                "nop ".repeat(130)
+            ))
+            .unwrap();
+            let m = Module::parse(&bytes, &map).unwrap();
+            let (out, count) = static_hints(&bytes, &map).unwrap();
+            wasmparser::Validator::new().validate_all(&out).unwrap();
+            let start = m.code.start;
+            let end = start + out.len() - bytes.len();
+            assert_eq!([&out[..start], &out[end..]].concat(), bytes);
+            assert_eq!(static_hints(&out, &map).unwrap(), (out.clone(), 0));
+            assert_eq!(static_hints(&bytes, MAP).unwrap(), (bytes.clone(), 0));
+            let profile = format!("{}\t100/0", m.functions[0].key);
+            let (measured, n) = hint(&bytes, &map, &profile).unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(static_hints(&measured, &map).unwrap(), (measured, 0));
+            let mut got = Vec::new();
+            for p in Parser::new(0).parse_all(&out) {
+                if let Payload::CustomSection(s) = p.unwrap()
+                    && let wasmparser::KnownCustom::BranchHints(groups) = s.as_known()
+                {
+                    for f in groups {
+                        let f = f.unwrap();
+                        assert_eq!(f.func, 1);
+                        for h in f.hints {
+                            let h = h.unwrap();
+                            got.push((h.func_offset as usize, h.taken));
+                        }
+                    }
+                }
+            }
+            let at = &m.functions[0].branches;
+            assert_eq!(count, 8);
+            assert_eq!(
+                got,
+                [
+                    (at[0], true),
+                    (at[1], true),
+                    (at[2], false),
+                    (at[5], true),
+                    (at[6], false),
+                    (at[7], true),
+                    (at[8], true),
+                    (at[9], false)
+                ]
+            );
         }
     }
 

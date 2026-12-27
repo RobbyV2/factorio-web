@@ -7,7 +7,7 @@ input := "space-age_linux-arm64"
 server := if arch() == "aarch64" { "headless_linux-arm64" } else { "headless_linux" }
 native := if arch() == "aarch64" { "space-age_linux-arm64" } else { "space-age_linux" }
 pgo := env("PGO", "1")
-optimizations := env("OPTIMIZATIONS", "1")
+optimizations := env("OPTIMIZATIONS", "default")
 profiler := if env("HEAP_PROFILE", "0") == "1" { "record" } else { "profile" }
 
 just := just_executable()
@@ -195,14 +195,19 @@ llvm: emsdk
     cmake --build build/llvm --target llvm-driver
     echo "$built" > build/llvm/revision
 
-# Translate a game into C, with PGO=0 without profiles, with OPTIMIZATIONS=0 without rules
+# Choose the optimizations of all later builds, from a list or as a text: just configure default -lane
+[positional-arguments]
+configure *choice:
+    @{{fw}} configure .env --choice={{quote(optimizations)}} -- "$@"
+
+# Translate a game into C, with PGO=0 without profiles, with OPTIMIZATIONS=<choice> as `just configure` writes it
 [script]
 translate build=input: runtime
     exe=$({{just}} exe {{build}})
     rules=$({{just}} rules {{build}})
     profiles=games/profiles/{{build}}/$(git hash-object "$exe")
-    args=()
-    if [[ {{quote(optimizations)}} == 1 && -d $rules ]]; then args+=(--optimizations "$rules"); fi
+    args=(--choice={{quote(optimizations)}})
+    if [[ -d $rules ]]; then args+=(--optimizations "$rules"); fi
     if [[ {{quote(pgo)}} == 1 ]] && compgen -G "$profiles/*.cpuprofile" >/dev/null; then args+=(--profile "$profiles"); fi
     {{fw}} translate "$exe" {{out}}{{build}} --runtime {{runtime}} "${args[@]}"
 
@@ -215,9 +220,9 @@ adapt build=input: runtime
     old=("build/game/factorio-{{build}}_$(basename "$from")"/factorio/bin/*/factorio)
     {{fw}} adapt "$from" "$to" "$({{just}} exe {{build}})" --runtime {{runtime}} --texts build/adapt "${old[@]/#/--old=}"
 
-# List the optimizations, or those that have all the given tags
+# List the optimizations, or those that have all the given tags: + is in the next build, - is left out
 optimizations *tags:
-    @{{fw}} optimizations {{tags}}
+    @{{fw}} optimizations --choice={{quote(optimizations)}} {{tags}}
 
 # Check a translation against its Arm code
 [script]
@@ -227,16 +232,20 @@ verify build=input: (translate build)
     rules=$({{just}} rules {{build}})
     dir={{out}}{{build}}
     # Translating again leaves unchanged files alone.
-    if [[ -f $dir/verified && -z $(find "$dir" target/release/fw -maxdepth 1 -newer "$dir/verified" \
+    if [[ -f $dir/verified && ( ! -d $rules || ( -s $rules/translation && -z $(find "$rules" -newer "$dir/verified" -print -quit) ) ) \
+        && -z $(find "$dir" target/release/fw -maxdepth 1 -newer "$dir/verified" \
         \( -name 'f*.c' -o -name dispatch.c -o -name rt.h -o -name fw \)) ]]; then exit 0; fi
     args=()
-    if [[ {{quote(optimizations)}} == 1 && -d $rules ]]; then args+=(--optimizations "$rules" --runtime {{runtime}}); fi
-    target/release/fw check "$exe" "$dir" "${args[@]}"
+    if [[ -d $rules ]]; then args+=(--optimizations "$rules" --runtime {{runtime}}); fi
+    target/release/fw check "$exe" "$dir" --choice={{quote(optimizations)}} "${args[@]}"
     if [[ ${#args[@]} != 0 && $(cat "$rules/executable" 2>/dev/null) == $(sha256sum "$exe" | cut -d' ' -f1) ]]; then
-        text=$(target/release/fw translate "$exe" "$dir/plain" "${args[@]}" | awk '$1 == "text" {print $2}')
-        target/release/fw check "$exe" "$dir/plain" "${args[@]}"
-        # The page compares its own translation with this.
-        echo "$text" > "$rules/translation"
+        for choice in all default; do
+            text=$(target/release/fw translate "$exe" "$dir/plain" --choice=$choice --verify "${args[@]}" \
+                | awk '$1 ~ /^(text|base|rule-sources)$/ {print $2} $1 == "bodies" {print > "/dev/stderr"}')
+            if [[ $choice == all ]]; then everything=$text; fi
+        done
+        [[ ${everything#*$'\n'} == "${text#*$'\n'}" ]] || { echo "Different base translations" >&2; exit 1; }
+        printf '%s\n' "${text%%$'\n'*}" "$everything" > "$rules/translation"
     fi
     touch "$dir/verified"
 
@@ -302,6 +311,11 @@ link dir target="node": runtime (_link dir target)
 _link dir target="node": (objects dir)
     # imports.c.o is linked last: its weak stand-ins fill what the runtime leaves undefined.
     dir="{{dir}}" flags=()
+    clock=$(cat "$dir/clock-runtime")
+    if [[ $clock != - && $clock != $(sha256sum {{runtime}} | cut -d' ' -f1) ]]; then
+        echo "clock runtime changed, translate again" >&2
+        exit 1
+    fi
     module=$dir/{{if target == "node" { "main" } else if target == "web" { "game" } else { target }}}
     if [[ {{bits}} == 64 ]]; then
         mimalloc={{emscripten}}/system/lib/mimalloc
@@ -333,7 +347,9 @@ _link dir target="node": (objects dir)
             fi
             {{emxx}} -m{{bits}} -c -O2 -pthread -std=c++20 {{exceptions}} -I{{emscripten}}/system/lib/wasmfs \
                 crates/runtime/src/files.cpp -o "$dir/files.o"
-            flags+=(--js-library crates/runtime/src/files.js "$dir/files.o" -Wl,--compress-relocations,--strip-debug
+            # LLD compresses signed 32-bit address relocations as signed 64-bit values.
+            if [[ {{bits}} == 64 ]]; then flags+=(-Wl,--compress-relocations); fi
+            flags+=(--js-library crates/runtime/src/files.js "$dir/files.o" -Wl,--strip-debug
                 -sENVIRONMENT=web,worker -sWASMFS -sFORCE_FILESYSTEM -sOFFSCREENCANVAS_SUPPORT -sJSPI -sEXPORTED_RUNTIME_METHODS=ENV) ;;
         *) echo "unknown link target {{target}}" >&2; exit 1 ;;
     esac
@@ -350,7 +366,9 @@ _link dir target="node": (objects dir)
     if [[ {{target}} == profile ]]; then
         {{fw}} branches count "$module.wasm" "$module.map" "$dir/branches.key"
     elif [[ -s $dir/branches.txt ]]; then
-        {{fw}} branches hint "$module.wasm" "$module.map" "$dir/branches.txt"
+        {{fw}} branches hint "$module.wasm" "$module.map" "$dir/branches.txt" --share --choice={{quote(optimizations)}}
+    else
+        {{fw}} branches predict "$module.wasm" "$module.map" --choice={{quote(optimizations)}}
     fi
 
 # Build the runtime library
@@ -414,7 +432,7 @@ page: llvm
     # The licenses of all it redistributes
     shopt -s nullglob globstar
     dawn=("${XDG_CACHE_HOME:-$HOME/.cache}"/mesa-wink/dawn/src-*/)
-    texts=(LICENSE-MIT LICENSE-APACHE web/build/OFL.txt third_party/SDL/LICENSE.txt third_party/mesa-wink/docs/license.rst
+    texts=(LICENSE-MIT LICENSE-APACHE web/build/fonts/OFL.txt third_party/SDL/LICENSE.txt third_party/mesa-wink/docs/license.rst
         "${dawn[0]}"{LICENSE,third_party/{abseil-cpp,spirv-headers/src,spirv-tools/src}/LICENSE}
         {{emscripten}}/LICENSE {{emscripten}}/system/lib/**/{LICENSE*,COPYRIGHT})
     for crate in $(cargo tree --locked -p fw -p runtime -e normal --target wasm32-wasip1-threads --prefix none -f '{p}' \
@@ -438,6 +456,8 @@ relay-build:
 # Check formatting, lint, test and verify the translation
 check: emsdk
     cargo fmt --check
+    {{node}} && WASM_BITS=32 "$EMSDK_NODE" --test --test-concurrency=1 web/build/worker.test.mjs crates/runtime/tests/*.mjs
+    {{node}} && WASM_BITS=64 "$EMSDK_NODE" crates/runtime/tests/ui.mjs
     cargo clippy -q --locked --all-targets -- -D warnings
     cargo clippy -q --locked -p runtime --target wasm32-wasip1-threads -- -D warnings
     RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zllvm-target-feature=+atomics cargo clippy -q -Zbuild-std=core,alloc --release --locked \

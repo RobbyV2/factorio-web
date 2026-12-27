@@ -352,6 +352,12 @@ extern "C" void lean_barrier(void);
 extern "C" void lean_jump(Ctx *, u64);
 #undef BARRIER
 #define BARRIER lean_barrier()
+#undef BORDER
+#define BORDER
+#undef BORDER_MEM
+#define BORDER_MEM MEM
+#undef BORDER_STORE
+#define BORDER_STORE(...) 0
 #undef JUMP
 #define JUMP(a) { return lean_jump(c, a); }
 "#;
@@ -1210,6 +1216,25 @@ fn read<'a>(
 /// The definitions of functions of a text, or of all: an emitted one with its replacement beside it, any other by its
 /// own name
 pub fn lean(o: &Options, functions: &[&str], old: &str, new: Option<&str>) -> Result<String> {
+    translate(o, functions, old, new, false)
+}
+
+pub fn group_member(o: &Options, function: &str, text: &str) -> Result<String> {
+    ensure!(
+        o.from.is_none() && o.to.is_empty(),
+        "expected a whole function"
+    );
+    ensure!(address(function).is_some(), "expected an emitted function");
+    translate(o, &[function], text, None, true)
+}
+
+fn translate(
+    o: &Options,
+    functions: &[&str],
+    old: &str,
+    new: Option<&str>,
+    group: bool,
+) -> Result<String> {
     let mut out = format!(
         "prelude\nimport Rt\nopen Rt\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\n\n/- As `fw lean` read it. Generated. -/\nnoncomputable section\nnamespace {}\n",
         o.name
@@ -1220,7 +1245,18 @@ pub fn lean(o: &Options, functions: &[&str], old: &str, new: Option<&str>) -> Re
             [] => text.to_owned(),
             _ => cut(text, &addresses),
         };
-        parse(o, &part, None).with_context(|| format!("reading the {which} text"))
+        let nodes = parse(o, &part, None).with_context(|| format!("reading the {which} text"))?;
+        // The single-threaded model would erase the ordering of these accesses.
+        fn ordered(n: &Node) -> bool {
+            n.kind == "AtomicExpr"
+                || n.ty.qual_type.split_whitespace().any(|s| s == "volatile")
+                || n.inner.iter().any(ordered)
+        }
+        ensure!(
+            !group || !nodes.iter().any(ordered),
+            "ordered access in group"
+        );
+        Ok::<_, anyhow::Error>(nodes)
     };
     let old = nodes("old", old)?;
     let new = new.map(|t| nodes("new", t)).transpose()?;

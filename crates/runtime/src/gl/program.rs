@@ -16,6 +16,7 @@ struct Pair {
     locations: [i32; 3],
     units: [i32; 2],
     blocks: [u32; 2],
+    binding: u32,
 }
 
 impl Pair {
@@ -62,6 +63,12 @@ impl Programs {
         let pair = self.pairs.get(&self.current)?;
         pair.valid()
             .then_some((self.current, pair.program, pair.units[0] as usize))
+    }
+
+    pub(super) fn sprite(&self) -> Option<(u32, usize, i32, u32)> {
+        let (program, _, unit) = self.active()?;
+        let pair = self.pairs.get(&program)?;
+        Some((program, unit, pair.units[1], pair.binding))
     }
 
     fn prune(&mut self) {
@@ -137,6 +144,7 @@ impl Programs {
                     locations,
                     units: [0; 2],
                     blocks,
+                    binding: 0,
                 });
             }
         }
@@ -232,9 +240,10 @@ pub(super) extern "C" fn uniform_1i(location: i32, v: i32) {
 pub(super) extern "C" fn uniform_block_binding(program: u32, index: u32, binding: u32) {
     unsafe { raw!(UniformBlockBinding(program, index, binding)) }
     STATE.with(|s| {
-        if let Some(pair) = s.programs.pairs.get(&program)
+        if let Some(pair) = s.programs.pairs.get_mut(&program)
             && pair.blocks[0] == index
         {
+            pair.binding = binding;
             unsafe { raw!(UniformBlockBinding(pair.program, pair.blocks[1], binding)) }
         }
     });

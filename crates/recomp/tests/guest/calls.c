@@ -51,8 +51,10 @@ __asm__(FN(custom, " stp x29, x30, [sp, #-16]!\n mov x12, x0\n add x9, x0, #7\n 
 u64 leaf_caller(u64 a);
 u64 leaf_sum(u64 a, u64 b, double c);
 __asm__(FN(leaf_caller, " stp x29, x30, [sp, #-16]!\n mov x1, #7\n fmov d0, #2.0\n bl leaf_sum\n"
-                       " add x0, x0, x1\n fmov x2, d0\n eor x0, x0, x2\n ldp x29, x30, [sp], #16\n ret\n")
-        FN(leaf_sum, " cbz x0, 1f\n fcvtzu x2, d0\n madd x0, x0, x1, x2\n1: ret\n"));
+                       " mov x2, x0\n add x0, x0, x1\n fmov x3, d0\n eor x0, x0, x3\n bl partial\n"
+                       " fmov x2, d0\n add x0, x0, x2\n ldp x29, x30, [sp], #16\n ret\n")
+        FN(leaf_sum, " cbz x0, 1f\n fcvtzu x2, d0\n madd x0, x0, x1, x2\n1: ret\n")
+        FN(partial, " fmov d0, x2\n cbz x2, 1f\n add x0, x2, #5\n1: ret\n"));
 
 // x19 set before a loop and read by the callee in every iteration, as an unwinder reads the callee-saved registers a
 // frame leaves: Ctx gets it on the way into the loop

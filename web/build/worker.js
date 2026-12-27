@@ -1,6 +1,11 @@
 importScripts('install.js');
 
 const text = new TextDecoder();
+const encode = (value) => new TextEncoder().encode(JSON.stringify(value));
+async function digest(bytes) {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return [...hash].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 async function folder(kind, scope) {
   const root = await navigator.storage.getDirectory();
@@ -15,6 +20,41 @@ async function save(dir, name, bytes) {
 }
 
 const load = async (dir, name) => new Uint8Array(await (await (await dir.getFileHandle(name)).getFile()).arrayBuffer());
+
+async function existing(dir, name) {
+  try {
+    return await (await dir.getFileHandle(name)).getFile();
+  } catch (e) {
+    if (e.name != 'NotFoundError') throw e;
+  }
+}
+
+// The key and object become visible together, even if a worker is terminated mid-write.
+async function compile(scope, work, name, args, files) {
+  const cache = await folder('.objects', scope);
+  const inputs = await Promise.all(files.map(async ([path, bytes]) => [path, await digest(bytes)]));
+  const key = await digest(encode([calls.compiler, args, inputs]));
+  const old = await existing(cache, name);
+  const header = 2 * key.length;
+  if (old?.size > header && await old.slice(0, key.length).text() == key) {
+    const bytes = new Uint8Array(await old.slice(header).arrayBuffer());
+    if (await digest(bytes) == await old.slice(key.length, header).text()) {
+      await save(work, name, bytes);
+      return true;
+    }
+  }
+  const bytes = await calls.llvm('clang', args, files, 'out.o');
+  await save(work, name, bytes);
+  try {
+    const writer = await (await cache.getFileHandle(name, { create: true })).createWritable();
+    await writer.write(key + await digest(bytes));
+    await chunks(bytes).pipeTo(writer);
+  } catch (e) {
+    if (e.name != 'QuotaExceededError') throw e;
+    console.warn('Not enough space to cache', name);
+  }
+  return false;
+}
 
 async function download([size, hash, file]) {
   const response = await fetch('../data/' + file);
@@ -55,18 +95,10 @@ function system(memory) {
   return { imports: new Proxy(calls, { get: (all, name) => unsigned(all[name] ?? (() => 8)) }), message: () => message };
 }
 
-// A step cannot wait for a worker to load, so the threads start first.
 async function steps(module, threads, read, write) {
   const memory = new WebAssembly.Memory({ initial: 1024, maximum: 65536, shared: true });
   const { imports, message } = system(memory);
   const bytes = (at, len) => new Uint8Array(memory.buffer, at, len).slice();
-  const idle = await Promise.all(Array.from({ length: threads - 1 }, () => new Promise((ready, reject) => {
-    const worker = new Worker('worker.js');
-    worker.onmessage = ({ data }) => (data.error ? reject(new Error(data.error)) : ready(worker));
-    worker.onerror = (e) => reject(new Error(e.message));
-    worker.postMessage({ call: 'thread', args: [module, memory] });
-  })));
-  let last = 0;
   const { exports } = await WebAssembly.instantiate(module, {
     env: { memory },
     wasi_snapshot_preview1: imports,
@@ -91,6 +123,14 @@ async function steps(module, threads, read, write) {
     },
   });
   exports._initialize();
+  // The first instance owns the main thread's TLS. Load helpers before the blocking step.
+  const idle = await Promise.all(Array.from({ length: threads - 1 }, () => new Promise((ready, reject) => {
+    const worker = new Worker('worker.js');
+    worker.onmessage = ({ data }) => (data.error ? reject(new Error(data.error)) : ready(worker));
+    worker.onerror = (e) => reject(new Error(e.message));
+    worker.postMessage({ call: 'thread', args: [module, memory] });
+  })));
+  let last = 0;
   return async (name, ...args) => {
     const flat = args.flatMap((arg) => {
       if (typeof arg == 'number') return [arg];
@@ -150,8 +190,20 @@ async function llvmRun(module, tool, args, files, output, map) {
   return map ? [output, map].map((name) => instance.FS.readFile(name)) : instance.FS.readFile(output);
 }
 
+let asked;
 const calls = {
   download,
+
+  async fingerprint(file, unpacker) {
+    const parts = [unpacker, file.size];
+    const block = 8 << 20;
+    for (let at = 0; at < file.size; at += block) {
+      const bytes = await file.slice(at, at + block).arrayBuffer();
+      parts.push(await digest(bytes));
+      postMessage({ read: at + bytes.byteLength });
+    }
+    return digest(encode(parts));
+  },
 
   async thread(module, memory) {
     const { imports, message } = system(memory);
@@ -179,29 +231,60 @@ const calls = {
     return game;
   },
 
-  async unpack(scope, module, file) {
-    const [data, work] = [await folder('.data', scope), await folder('.build', scope)];
+  async unpack(scope, module, file, archive) {
+    const [data, work] = [await folder('.data', scope), await folder('.archive', scope)];
+    const ready = await existing(work, 'ready');
+    const outputs = ['factorio', 'icon.png', 'shaders.c', 'data.txt', 'packs.json'];
+    const available = async () => (await Promise.all(outputs.map((name) => existing(work, name)))).every((f) => f?.size);
+    if (ready && await ready.text() == archive && await available()) {
+      const [, packs] = JSON.parse(text.decode(await load(work, 'packs.json')));
+      const complete = await Promise.all(packs.map(async ([hash, size]) => (await existing(data, hash))?.size == size));
+      if (complete.every(Boolean)) {
+        const bytes = await load(work, 'factorio');
+        return postMessage({ executable: [bytes] }, [bytes.buffer]);
+      }
+    }
+    // Invalidate before replacing any file, publish only after the last close.
+    if (ready) await work.removeEntry('ready');
+    if (await existing(work, 'icon.png')) await work.removeEntry('icon.png');
     const [packs, executable] = [[], []];
+    let sent = false;
     const call = await steps(module, 1, reader(file, (read) => postMessage({ read })), async (name, bytes) => {
       if (name == 'factorio') {
+        if (sent) return;
         if (bytes.length) return void executable.push(bytes);
         const parts = executable.splice(0);
+        const writer = await (await work.getFileHandle('factorio', { create: true })).createWritable();
+        for (const part of parts) await writer.write(part);
+        await writer.close();
+        sent = true;
         return postMessage({ executable: parts }, parts.map((part) => part.buffer));
       }
       if (name == 'icon.png') bytes = await enlarge(bytes);
       if (name != 'pack') return save(work, name, bytes);
-      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
-      const hash = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
-      const old = await data.getFileHandle(hash).then((handle) => handle.getFile(), () => null);
+      const hash = await digest(bytes);
+      const old = await existing(data, hash);
       if (old?.size != bytes.length) await save(data, hash, bytes);
       packs.push([hash, bytes.length, hash, bytes.length]);
     });
     await call('unpack');
+    if (!sent) throw new Error('The archive has no game executable.');
     // The packs follow the archive, so none is worth reading ahead.
-    await save(work, 'packs.json', new TextEncoder().encode(JSON.stringify([packs.length, packs, [], 0])));
+    await save(work, 'packs.json', encode([packs.length, packs, [], 0]));
+    await save(work, 'ready', new TextEncoder().encode(archive));
   },
 
-  async translate(scope, module, executable, runtime, optimizations, threads) {
+  async choose(module, optimizations, choice, bits) {
+    asked ??= (async () => {
+      const rules = optimizations ? await download(optimizations) : new Uint8Array();
+      let view;
+      const call = await steps(module, 1, null, (name, bytes) => (view = JSON.parse(text.decode(bytes))));
+      return async (choice) => (await call('choose', rules, new TextEncoder().encode(choice), bits), view);
+    })();
+    return (await asked)(choice);
+  },
+
+  async translate(scope, module, executable, runtime, optimizations, choice, threads) {
     const work = await folder('.build', scope);
     const files = {};
     const call = await steps(module, threads, null, async (name, bytes) => {
@@ -209,31 +292,37 @@ const calls = {
       await save(work, name, bytes);
       files[name] = bytes.length;
     });
-    await call('translate', executable, await download(runtime), optimizations ? await download(optimizations) : new Uint8Array(), threads);
+    const rules = optimizations ? await download(optimizations) : new Uint8Array();
+    await call('translate', executable, await download(runtime), rules, new TextEncoder().encode(choice), threads);
     return files;
   },
 
-  prepare(script, module) {
+  prepare(script, module, compiler) {
     importScripts(script);
+    calls.compiler = compiler;
     calls.llvm = (...run) => llvmRun(module, ...run);
   },
 
   async compile(scope, name, flags) {
     const work = await folder('.build', scope);
-    const files = await Promise.all([name, 'rt.h'].map(async (file) => [file, await load(work, file)]));
-    await save(work, name + '.o', await calls.llvm('clang', [...flags, name], files, 'out.o'));
-    await work.removeEntry(name);
+    const source = name == 'shaders.c' ? await folder('.archive', scope) : work;
+    const files = [[name, await load(source, name)], ['rt.h', await load(work, 'rt.h')]];
+    const reused = await compile(scope, work, name + '.o', [...flags, name], files);
+    if (source == work) await work.removeEntry(name);
+    return reused;
   },
 
   async place(scope, { flags, before, after }) {
     const work = await folder('.build', scope);
     const parts = [await download(before), await load(work, 'placement.h'), await download(after)];
     const source = new Uint8Array(await new Blob(parts).arrayBuffer());
-    await save(work, 'placement.o', await calls.llvm('clang', [...flags, 'placement.cpp'], [['placement.cpp', source]], 'out.o'));
+    return compile(scope, work, 'placement.o', [...flags, 'placement.cpp'], [['placement.cpp', source]]);
   },
 
   async link(scope, kit, args, objects) {
     const work = await folder('.build', scope);
+    const cache = await folder('.objects', scope);
+    for await (const name of cache.keys()) if (!objects.includes(name)) await cache.removeEntry(name);
     const files = await Promise.all([
       ...objects.map(async (name) => [name, await load(work, name)]),
       ...Object.entries(kit.files).map(async ([name, file]) => [name, await download(file)]),
@@ -243,15 +332,16 @@ const calls = {
     await save(work, 'game.map', map);
   },
 
-  async glue(scope, module, template, threads) {
+  async glue(scope, module, template, choice, threads) {
     const work = await folder('.build', scope);
     const call = await steps(module, threads, null, (name, bytes) => save(work, name, bytes));
-    await call('settle', await load(work, 'game.wasm'), await load(work, 'game.map'), threads);
+    await call('settle', await load(work, 'game.wasm'), await load(work, 'game.map'), new TextEncoder().encode(choice), threads);
     await call('glue', await download(template), await load(work, 'game.wasm'));
   },
 
   async install(scope, shell, about) {
     const work = await folder('.build', scope);
+    const archive = await folder('.archive', scope);
     const entries = shell.map(([path, size, hash, type, file]) => [path, hash, type, () => download([size, hash, file.slice(5)])]);
     const made = {
       'game.js': 'text/javascript', 'game.wasm': 'application/wasm', 'image.bin': 'application/octet-stream',
@@ -263,7 +353,10 @@ const calls = {
       if (name.startsWith(`${scope} local-`) && name != installed) await caches.delete(name);
     }
     const id = crypto.randomUUID();
-    for (const [path, type] of Object.entries(made)) entries.push([path, id, type, () => load(work, path)]);
+    for (const [path, type] of Object.entries(made)) {
+      const source = ['icon.png', 'packs.json', 'data.txt'].includes(path) ? archive : work;
+      entries.push([path, id, type, () => load(source, path)]);
+    }
     const site = `${scope} local-${id}`;
     const cache = await caches.open(site);
     try {

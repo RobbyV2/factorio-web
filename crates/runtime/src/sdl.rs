@@ -273,6 +273,8 @@ unsafe extern "C" {
     fn sdl_copy(text: P);
     fn sdl_user_gesture() -> bool;
     fn sdl_first_frame();
+    fn sdl_await_frame(callback: extern "C" fn(P), window: P);
+    fn SDL_SendWindowEvent(window: P, event: u32, data1: i32, data2: i32) -> bool;
     fn sdl_message_box(
         title: P,
         message: P,
@@ -533,9 +535,17 @@ fn show_message_box(data: u64, button: P) -> bool {
     message_box(ptr(rd(data + 16)), ptr(rd(data + 24)), buttons, button)
 }
 
+const WINDOW_HIDDEN: u32 = 0x203;
+const WINDOW_EXPOSED: u32 = 0x204;
+const WINDOW_OCCLUDED: u32 = 0x216;
+
 // wasm64 shares the guest's layout.
 fn to_guest(e: &Event, g: u64) {
     wr(g, e.0);
+    // The game would go on drawing a hidden window.
+    if e.0[0] == WINDOW_HIDDEN {
+        wr(g, WINDOW_OCCLUDED);
+    }
     if size_of::<P>() == 8 {
         return;
     }
@@ -892,6 +902,10 @@ fn gl_set_swap_interval(interval: i32) -> bool {
     true
 }
 
+extern "C" fn exposed(window: P) {
+    unsafe { SDL_SendWindowEvent(window, WINDOW_EXPOSED, 0, 0) };
+}
+
 // This frame was drawn for the old size.
 fn gl_swap_window(window: P) -> bool {
     static FIRST: AtomicBool = AtomicBool::new(true);
@@ -899,11 +913,15 @@ fn gl_swap_window(window: P) -> bool {
     if presented == 0 && FIRST.load(Ordering::Relaxed) && FIRST.swap(false, Ordering::Relaxed) {
         unsafe { sdl_first_frame() };
     }
+    // The game updates an occluded window without drawing it.
+    if presented == gl::NO_FRAME && unsafe { SDL_SendWindowEvent(window, WINDOW_OCCLUDED, 0, 0) } {
+        unsafe { sdl_await_frame(exposed, window) };
+    }
     let (mut w, mut h) = (0i32, 0i32);
     unsafe { host::GetWindowSizeInPixels(window, (&raw mut w).cast(), (&raw mut h).cast()) };
     gl::gl_resize(w, h);
     match presented {
-        0 => true,
+        0 | gl::NO_FRAME => true,
         _ => fail(format_args!("Presenting the frame failed with {presented}")),
     }
 }

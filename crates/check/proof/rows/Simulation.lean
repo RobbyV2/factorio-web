@@ -7,13 +7,10 @@ open Spec
 section Simulation
 variable {V B I W : Type} {t : Table} {w : World V B I}
 
-def unsetRegs : Mask := passedRegs &&& ~~~resultRegs
-
 def Agree (m : Mask) (f g : Nat → V) : Prop := ∀ j, has m j = true → f j = g j
 def Under (a b : Mask) : Prop := ∀ j, has a j = true → has b j = true
 
-theorem carried_results : Under carriedRegs resultRegs := within_iff.mp (by decide)
-theorem results_passed : Under resultRegs passedRegs := within_iff.mp (by decide)
+theorem carried_passed : Under carriedRegs passedRegs := within_iff.mp (by decide)
 theorem carried_saved : Under carriedRegs savedRegs := within_iff.mp (by decide)
 theorem carried_two {j : Nat} (h : has carriedRegs j = true) : j = 29 ∨ j = 31 := by
   have : ∀ j, j < 128 → has carriedRegs j = true → j = 29 ∨ j = 31 := by decide
@@ -21,14 +18,8 @@ theorem carried_two {j : Nat} (h : has carriedRegs j = true) : j = 29 ∨ j = 31
 theorem carried_plain : Under carriedRegs (~~~bankRegs) := within_iff.mp (by decide)
 theorem bank_restored : Under bankRegs restoredRegs := within_iff.mp (by decide)
 theorem bank_plain : Under bankRegs (~~~frameRegs) := within_iff.mp (by decide)
-theorem arguments_plain : Under argumentRegs (~~~bankRegs) := within_iff.mp (by decide)
-theorem unset_passed : Under unsetRegs passedRegs := within_iff.mp (by decide)
-theorem passed_arguments : Under passedRegs argumentRegs := within_iff.mp (by decide)
-theorem passed_plain : Under passedRegs (~~~frameRegs) := within_iff.mp (by decide)
-
-theorem passed_cases {j : Nat} (h : has passedRegs j = true) : has resultRegs j = true ∨ has unsetRegs j = true := by
-  have := within_iff.mp (show within passedRegs (resultRegs ||| unsetRegs) = true by decide) j h
-  rwa [has_or, Bool.or_eq_true] at this
+theorem resumed_arguments : Under resumedRegs argumentRegs := within_iff.mp (by decide)
+theorem resumed_plain : Under resumedRegs (~~~frameRegs) := within_iff.mp (by decide)
 
 theorem saved_cases {j : Nat} (h : has savedRegs j = true) : has carriedRegs j = true ∨ has bankRegs j = true := by
   have := within_iff.mp (show within savedRegs (carriedRegs ||| bankRegs) = true by decide) j h
@@ -46,27 +37,8 @@ theorem out_of {a b : Mask} (h : Under a (~~~b)) {j : Nat} (x : has a j = true) 
   exact this.2
 
 theorem bank_frame {j : Nat} (h : has bankRegs j = true) : has frameRegs j = false := out_of bank_plain h
-theorem volatile_saved {j : Nat} (h : has volatileRegs j = true) : has savedRegs j = false :=
-  out_of (within_iff.mp (show within volatileRegs (~~~savedRegs) = true by decide)) h
-theorem volatile_frame {j : Nat} (h : has volatileRegs j = true) : has frameRegs j = false :=
-  out_of (within_iff.mp (show within volatileRegs (~~~frameRegs) = true by decide)) h
-theorem volatile_not {m : Mask} (h : Under (savedRegs ||| frameRegs) m) {j : Nat} (l : has m j = false) (s : j < 128) : has volatileRegs j = true := by
-  unfold volatileRegs
-  rw [has_not, decide_eq_true s, Bool.true_and, Bool.not_eq_true']
-  exact Bool.eq_false_iff.mpr fun x => by rw [h j x] at l; cases l
-theorem unset_volatile : Under unsetRegs volatileRegs := within_iff.mp (by decide)
-theorem apart_of {a b : Mask} (h : apart a b = true) {j : Nat} (x : has a j = true) : has b j = false := by
-  unfold apart at h
-  rw [beq_iff_eq] at h
-  have : has (a &&& b) j = false := by rw [h, has_zero]
-  rwa [has_and, x, Bool.true_and] at this
--- What a set apart from savedRegs and frameRegs holds can be unset.
-theorem apart_volatile {a b : Mask} (h : apart a (savedRegs ||| frameRegs ||| b) = true) : Under a volatileRegs := by
-  intro j x
-  have := apart_of h x
-  rw [has_or, Bool.or_eq_false_iff] at this
-  exact volatile_not (fun _ h => h) this.1 (has_lt x)
-
+theorem saved_frame {j : Nat} (h : has savedRegs j = true) : has frameRegs j = false :=
+  out_of (within_iff.mp (show within savedRegs (~~~frameRegs) = true by decide)) h
 theorem bank_saved : Under bankRegs savedRegs := within_iff.mp (by decide)
 
 theorem row_of {k : Nat} {r : Row} (h : t.rows[k]? = some r) : (Table.row t) k = r := by unfold Table.row; rw [h]; rfl
@@ -80,18 +52,18 @@ theorem contract_some {k : Nat} (l : k < t.contracts.length) : t.contracts[k]? =
   rw [List.getElem?_eq_getElem l, contract_of (List.getElem?_eq_getElem l)]
 
 -- What a function that a pointer may lead to, or outside code, reads and takes.
-def Plain (c : Contract) : Prop := Under c.inn argumentRegs ∧ c.args = 0#128 ∧ c.ret = 0#128
+def Plain (p c : Contract) : Prop := Under c.inn p.inn ∧ c.args = 0#128 ∧ c.ret = 0#128
 
-theorem contract_cases {c : Contract} {k : Nat} {e : Row} (h : contractOk c k e = true) :
+theorem contract_cases {p c : Contract} {k : Nat} {e : Row} (h : contractOk p c k e = true) :
     (Under (c.out ||| c.ret) (~~~frameRegs) ∧ Under (c.args ||| c.ret) (~~~bankRegs)) ∧
-      (bodyOk c k e = true ∧ (c.kind = 0 ∨ c.kind = 1 ∧ Plain c ∧ Under resultRegs c.out ∧ (c.never = 1 ∨ Under savedRegs c.keeps)) ∨
-      c.kind = 2 ∧ Plain c ∧ Under carriedRegs c.inn ∧ Under c.out passedRegs ∧ Under c.keeps savedRegs ∧ c.part = 0) := by
+      (bodyOk c k e = true ∧ (c.kind = 0 ∨ c.kind = 1 ∧ Plain p c ∧ Under p.out c.out ∧ (c.never = 1 ∨ Under savedRegs c.keeps)) ∨
+      c.kind = 2 ∧ Plain p c ∧ Under carriedRegs c.inn ∧ Under c.out (scratchRegs ||| savedRegs &&& ~~~bankRegs) ∧ Under c.keeps savedRegs ∧ c.part = 0) := by
   unfold contractOk plainOk at h
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, within_iff] at h
-  obtain ⟨o, (⟨a, b⟩ | ⟨⟨a, b⟩, ⟨⟨⟨x, y⟩, z⟩, d⟩, n⟩) | ⟨a, ⟨⟨⟨⟨⟨x, y⟩, z⟩, d⟩, e⟩, q⟩, n⟩⟩ := h
-  · exact ⟨o, .inl ⟨b, .inl a⟩⟩
-  · exact ⟨o, .inl ⟨b, .inr ⟨a, ⟨x, y, z⟩, d, n⟩⟩⟩
-  · exact ⟨o, .inr ⟨a, ⟨x, y, z⟩, d, e, q, n⟩⟩
+  obtain ⟨⟨o1, o2⟩, (⟨a, b⟩ | ⟨⟨a, b⟩, ⟨⟨⟨x, y⟩, z⟩, d⟩, n⟩) | ⟨a, ⟨⟨⟨⟨⟨x, y⟩, z⟩, d⟩, e⟩, q⟩, n⟩⟩ := h
+  · exact ⟨⟨o1, o2⟩, .inl ⟨b, .inl a⟩⟩
+  · exact ⟨⟨o1, o2⟩, .inl ⟨b, .inr ⟨a, ⟨x, y, z⟩, d, n⟩⟩⟩
+  · exact ⟨⟨o1, o2⟩, .inr ⟨a, ⟨x, y, z⟩, d, e, q, n⟩⟩
 
 structure Row.Fits (t : Table) (r : Row) : Prop where
   next : t.rows[r.next]? = some ((Table.row t) r.next)
@@ -102,10 +74,11 @@ structure Row.Fits (t : Table) (r : Row) : Prop where
 
 structure Facts (t : Table) : Prop where
   pointer : t.contracts[0]? = some ((Table.contract t) 0) ∧ ((Table.contract t) 0).kind = 2 ∧ ((Table.contract t) 0).never = 0 ∧
-    ((Table.contract t) 0).inn = argumentRegs ∧ ((Table.contract t) 0).out = passedRegs ∧ ((Table.contract t) 0).args = 0#128 ∧
-    ((Table.contract t) 0).ret = 0#128 ∧ ((Table.contract t) 0).keeps = savedRegs ∧ ((Table.contract t) 0).part = 0 ∧ ((Table.contract t) 0).quiet = 0
+    Under argumentRegs ((Table.contract t) 0).inn ∧ (Under passedRegs ((Table.contract t) 0).out ∧ Under ((Table.contract t) 0).out (scratchRegs ||| carriedRegs)) ∧ ((Table.contract t) 0).args = 0#128 ∧
+    ((Table.contract t) 0).ret = 0#128 ∧ ((Table.contract t) 0).keeps = savedRegs ∧ ((Table.contract t) 0).part = 0 ∧ ((Table.contract t) 0).quiet = 0 ∧
+      ((Table.contract t) 0).fresh = 0#128
   contract : ∀ (k : Nat) (c : Contract), t.contracts[k]? = some c → k ≠ 0 →
-    t.rows[c.entry]? = some ((Table.row t) c.entry) ∧ contractOk c k ((Table.row t) c.entry) = true
+    t.rows[c.entry]? = some ((Table.row t) c.entry) ∧ contractOk ((Table.contract t) 0) c k ((Table.row t) c.entry) = true
   row : ∀ (k : Nat) (r : Row), t.rows[k]? = some r → r.owner ≠ 0 → Row.Fits t r
 
 theorem allFrom_iff {p : Nat → Bool} {k n : Nat} : allFrom p k n = true ↔ ∀ j, k ≤ j → j < n → p j = true := by
@@ -127,9 +100,9 @@ theorem facts (h : accept t = true) : Facts t := by
   have cs := allFrom_iff.mp cs
   have rs := allFrom_iff.mp rs
   unfold reservedOk at zero
-  simp only [Bool.and_eq_true, beq_iff_eq] at zero
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨owner, a⟩, b⟩, _⟩, c⟩, d⟩, e⟩, g⟩, h⟩, i⟩, q⟩ := zero
-  refine ⟨⟨contract_some ?_, a, b, c, d, e, g, h, i, q⟩, ?_, ?_⟩
+  simp only [Bool.and_eq_true, beq_iff_eq, within_iff] at zero
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨owner, a⟩, b⟩, _⟩, c⟩, d⟩, e⟩, g⟩, h⟩, fresh⟩, i⟩, q⟩ := zero
+  refine ⟨⟨contract_some ?_, a, b, c, d, e, g, h, i, q, fresh⟩, ?_, ?_⟩
   · exact Nat.lt_trans Nat.zero_lt_one (Nat.blt_eq.mp some)
   · intro k c e n
     obtain ⟨l, _⟩ := List.getElem?_eq_some_iff.mp e
@@ -158,17 +131,17 @@ theorem facts (h : accept t = true) : Facts t := by
 theorem cases_of (f : Facts t) {g : Nat} (h : t.contracts[g]? = some ((Table.contract t) g)) :
     (g ≠ 0 ∧ t.rows[((Table.contract t) g).entry]? = some ((Table.row t) ((Table.contract t) g).entry) ∧
       bodyOk ((Table.contract t) g) g ((Table.row t) ((Table.contract t) g).entry) = true ∧
-      (((Table.contract t) g).kind = 0 ∨ ((Table.contract t) g).kind = 1 ∧ Plain ((Table.contract t) g) ∧
-        Under resultRegs ((Table.contract t) g).out ∧ (((Table.contract t) g).never = 1 ∨ Under savedRegs ((Table.contract t) g).keeps))) ∨
-      ((Table.contract t) g).kind = 2 ∧ Plain ((Table.contract t) g) ∧ Under carriedRegs ((Table.contract t) g).inn ∧
-        Under ((Table.contract t) g).out passedRegs ∧ Under ((Table.contract t) g).keeps savedRegs ∧ ((Table.contract t) g).part = 0 := by
+      (((Table.contract t) g).kind = 0 ∨ ((Table.contract t) g).kind = 1 ∧ Plain ((Table.contract t) 0) ((Table.contract t) g) ∧
+        Under ((Table.contract t) 0).out ((Table.contract t) g).out ∧ (((Table.contract t) g).never = 1 ∨ Under savedRegs ((Table.contract t) g).keeps))) ∨
+      ((Table.contract t) g).kind = 2 ∧ Plain ((Table.contract t) 0) ((Table.contract t) g) ∧ Under carriedRegs ((Table.contract t) g).inn ∧
+        Under ((Table.contract t) g).out (scratchRegs ||| savedRegs &&& ~~~bankRegs) ∧ Under ((Table.contract t) g).keeps savedRegs ∧ ((Table.contract t) g).part = 0 := by
   by_cases z : g = 0
   · subst z
     obtain ⟨_, a, _, c, d, e, g, h, p, _⟩ := f.pointer
     refine .inr ⟨a, ⟨?_, e, g⟩, ?_, ?_, ?_, p⟩
-    · rw [c]; exact fun _ h => h
-    · rw [c]; exact within_iff.mp (by decide)
-    · rw [d]; exact fun _ h => h
+    · exact fun _ h => h
+    · exact fun j h => c j (within_iff.mp (show within carriedRegs argumentRegs = true by decide) j h)
+    · exact d.2
     · rw [h]; exact fun _ h => h
   · obtain ⟨here, ok⟩ := f.contract g _ h z
     rcases (contract_cases ok).2 with ⟨b, a⟩ | x
@@ -186,13 +159,14 @@ theorem plain (f : Facts t) {g : Nat} (h : t.contracts[g]? = some ((Table.contra
   by_cases z : g = 0
   · subst z
     obtain ⟨_, _, _, _, a, c, b, _⟩ := f.pointer
-    rw [a, b, c]; exact ⟨within_iff.mp (by decide), within_iff.mp (by decide)⟩
+    rw [b, c, BitVec.or_zero]
+    exact ⟨fun j h => within_iff.mp (show within (scratchRegs ||| carriedRegs) (~~~frameRegs) = true by decide) j (a.2 j h),
+      within_iff.mp (by decide)⟩
   · exact (contract_cases (f.contract g _ h z).2).1
 
--- What a function must do before it returns: keep the slots R its caller relies on, either because its contract says so and
--- they were valid on entry (E), or because the caller finds them unset (loose).
-structure Owes (c : Contract) (E : Nat → Prop) (loose : Bool) (R : Nat → Prop) (p : Mask) (n : Bool) : Prop where
-  slots : ∀ j, R j → loose = true ∧ has unsetRegs j = true ∨ has c.out j = true ∧ (E j ∨ has (loses c) j = true)
+-- What a function must do before it returns: keep the slots R its caller relies on, if they were valid on entry (E).
+structure Owes (c : Contract) (E : Nat → Prop) (R : Nat → Prop) (p : Mask) (n : Bool) : Prop where
+  slots : ∀ j, R j → has c.out j = true ∧ (E j ∨ has c.fresh j = true)
   result : Under p c.ret
   never : n = true → c.never = 1
 
@@ -200,81 +174,65 @@ structure Owes (c : Contract) (E : Nat → Prop) (loose : Bool) (R : Nat → Pro
 def Held (c : Contract) (E : Nat → Prop) (X : Nat → V) (as : List (Frame V)) (j : Nat) : Prop :=
   (c.early = 1 ∧ c.part = 0) ∧ (has (c.keeps &&& savedRegs &&& ~~~bankRegs) j = true → E j → ∀ f rest, as = f :: rest → X j = f.regs j)
 
--- Only what a call may change is unset.
-def Tame (U : Nat → Bool) : Prop := ∀ j, U j = true → has volatileRegs j = true
-
--- A local is right but for what nothing has set.
-def Near (t : Table) (g : Nat) (O U : Nat → Bool) (m : Mask) (l a : Nat → V) : Prop :=
-  ∀ j, has m j = true → blank t g O U j = true ∨ l j = a j
-
--- Registers that are the caller's still in row k and mean nothing to the function.
-abbrev Table.vague (t : Table) (k : Nat) : Mask := Row.vague ((Table.row t) k) ((Table.contract t) ((Table.row t) k).owner)
-
--- What row k says is right, but for those.
-def Said (t : Table) (k : Nat) (O U : Nat → Bool) (m : Mask) (l a : Nat → V) : Prop :=
-  ∀ j, has m j = true → has (Table.vague t k) j = true ∨ blank t ((Table.row t) k).owner O U j = true ∨ l j = a j
-
-structure Stands (t : Table) (k : Nat) (L X A : Nat → V) (O U : Nat → Bool) (E : Nat → Prop) (as : List (Frame V)) : Prop where
+structure Stands (t : Table) (k : Nat) (L X A : Nat → V) (E : Nat → Prop) (as : List (Frame V)) : Prop where
   row : t.rows[k]? = some ((Table.row t) k)
   real : ((Table.row t) k).owner ≠ 0
-  tame : Tame U
-  loc : Said t k O U ((Table.row t) k).loc L A
-  slot : Said t k O U ((Table.row t) k).slot X A
-  kept : ∀ j, has ((Table.row t) k).kept j = true → E j → U j = true ∨ X j = A j
+  loc : Agree ((Table.row t) k).loc L A
+  slot : Agree ((Table.row t) k).slot X A
+  kept : ∀ j, has ((Table.row t) k).kept j = true → E j → X j = A j
   old : ∀ j, has ((Table.row t) k).old j = true → Held ((Table.contract t) ((Table.row t) k).owner) E X as j
 
 -- What holds of landing pad h of the call at row k: what it takes from the locals is right, and of bankRegs it is what the callee keeps.
-def Pad (t : Table) (k h : Nat) (o u : Nat → Bool) (l a : Nat → V) : Prop :=
-  Said t h o u ((Table.row t) h).loc l a ∧ (∀ j, has ((Table.row t) h).loc j = true → has bankRegs j = true → has (Table.vague t h) j = true ∨ has (owed t (.row k)) j = true) ∧
+def Pad (t : Table) (k h : Nat) (l a : Nat → V) : Prop :=
+  Agree ((Table.row t) h).loc l a ∧ (∀ j, has ((Table.row t) h).loc j = true → has bankRegs j = true → has (owed t (.row k)) j = true) ∧
     ((Table.row t) h).kind = 5 ∧ ((Table.row t) h).owner = ((Table.row t) k).owner
+
+def Copies (c : Contract) (D Z : Nat → V) : Prop := c.part = 0 → Agree c.inn D Z
 
 -- What must hold of the rows at which suspended activations continue, once the callee returns with the slots R valid
 -- and registers p as its direct result, or never returns (n).
 inductive Frames (t : Table) : Bool → (Nat → Prop) → Mask → List (Frame V) → List (Frame V) → Prop where
   | nil {n : Bool} {R : Nat → Prop} {p : Mask} : Frames t n R p [] []
-  | outside {n n' : Bool} {R R' : Nat → Prop} {p : Mask} {g : Nat} {l a : Nat → V} {x y : Bool} {i o i' u : Nat → Bool} {cs as : List (Frame V)} :
-      (∀ j, has resultRegs j = true → R j) → (∀ j, R' j → has passedRegs j = true) → (n' = true → silent t g = true) →
-      Frames t n' R' 0#128 cs as → Frames t n R p (⟨.outside g, l, x, i, i'⟩ :: cs) (⟨.outside g, a, y, o, u⟩ :: as)
-  | row {n n' : Bool} {R R' E : Nat → Prop} {p p' : Mask} {k : Nat} {l a : Nat → V} {x y : Bool} {i o i' u : Nat → Bool} {cs as : List (Frame V)} :
-      t.rows[k]? = some ((Table.row t) k) → ((Table.row t) k).owner ≠ 0 → Tame u → (∀ j, R j → has ((Table.contract t) ((Table.row t) k).callee).out j = true) →
+  | outside {n n' : Bool} {R R' : Nat → Prop} {p : Mask} {g : Nat} {l a : Nat → V} {i o : Nat → Bool} {cs as : List (Frame V)} {D Z : Nat → V} :
+      (∀ j, has passedRegs j = true → R j) → (∀ j, R' j → has bankRegs j = false) → (n' = true → silent t g = true) →
+      Frames t n' R' 0#128 cs as → Frames t n R p (⟨.outside g, l, i, D⟩ :: cs) (⟨.outside g, a, o, Z⟩ :: as)
+  | row {n n' : Bool} {R R' E : Nat → Prop} {p p' : Mask} {k : Nat} {l a : Nat → V} {i o : Nat → Bool} {cs as : List (Frame V)} {D Z : Nat → V} :
+      t.rows[k]? = some ((Table.row t) k) → ((Table.row t) k).owner ≠ 0 → (∀ j, R j → has ((Table.contract t) ((Table.row t) k).callee).out j = true) →
       (n = false → t.rows[((Table.row t) k).next]? = some ((Table.row t) ((Table.row t) k).next) ∧
-        ((Table.row t) ((Table.row t) k).next).owner = ((Table.row t) k).owner ∧ Under ((Table.row t) k).unset volatileRegs ∧
-        (∀ j, has ((Table.row t) ((Table.row t) k).next).loc j = true → has (Table.vague t ((Table.row t) k).next) j = true ∨ has ((Table.row t) k).unset j = true ∨
-          has ((Table.row t) k).toLocal j = true ∨ (has (owed t (.row k)) j = true ∨ has frameRegs j = true) ∧
-            (blank t ((Table.row t) k).owner o u j = true ∨ l j = a j)) ∧
-        (∀ j, has ((Table.row t) ((Table.row t) k).next).slot j = true → has (Table.vague t ((Table.row t) k).next) j = true ∨ has ((Table.row t) k).unset j = true ∨
-          undefined t ((Table.row t) k).owner o j = true ∧ has (owed t (.row k)) j = true ∨
-          has frameRegs j = false ∧ (has ((Table.row t) k).toSlot j = true ∨ R j)) ∧
+        ((Table.row t) ((Table.row t) k).next).owner = ((Table.row t) k).owner ∧
+        (∀ j, has ((Table.row t) ((Table.row t) k).next).loc j = true →
+          has ((Table.row t) k).toLocal j = true ∨ (has (owed t (.row k)) j = true ∨ has frameRegs j = true) ∧ l j = a j) ∧
+        (∀ j, has ((Table.row t) ((Table.row t) k).next).slot j = true → has frameRegs j = false ∧ (has ((Table.row t) k).toSlot j = true ∨ R j)) ∧
         (∀ j, has ((Table.row t) ((Table.row t) k).next).kept j = true →
           has frameRegs j = false ∧ (E j → has ((Table.row t) k).toSlot j = true ∨ R j)) ∧
         (∀ j, has ((Table.row t) ((Table.row t) k).next).old j = false)) →
       (∀ j, has ((Table.row t) k).toLocal j = true ∨ has ((Table.row t) k).toSlot j = true →
         has p j = true ∧ has ((Table.contract t) ((Table.row t) k).callee).ret j = true ∧ has frameRegs j = false) →
-      (((Table.row t) k).other = nowhere ∨ Pad t k ((Table.row t) k).other o u l a) →
-      Owes ((Table.contract t) ((Table.row t) k).owner) E y R' p' n' →
-      Frames t n' R' p' cs as → Frames t n R p (⟨.row k, l, x, i, i'⟩ :: cs) (⟨.row k, a, y, o, u⟩ :: as)
+      (((Table.row t) k).other = nowhere ∨ Pad t k ((Table.row t) k).other l a) →
+      Owes ((Table.contract t) ((Table.row t) k).owner) E R' p' n' →
+      Copies ((Table.contract t) ((Table.row t) k).owner) D Z →
+      Frames t n' R' p' cs as → Frames t n R p (⟨.row k, l, i, D⟩ :: cs) (⟨.row k, a, o, Z⟩ :: as)
 
 -- What Ctx holds while frames unwind.
-def Reached (brings : Option (Nat → V)) (U : Nat → Bool) (X A : Nat → V) : Prop :=
-  Tame U ∧ (∀ j, has shownRegs j = true → U j = true ∨ X j = A j) ∧ ∀ v, brings = some v → Agree bankRegs X v
+def Reached (brings : Option (Nat → V)) (X A : Nat → V) : Prop := Agree resumedRegs X A ∧ ∀ v, brings = some v → Agree bankRegs X v
 
 inductive Rel (t : Table) : Emitted V B → Arm V B → Prop where
-  | run {k : Nat} {L X A : Nat → V} {loose n : Bool} {m : Int → B} {cs as : List (Frame V)} {R E : Nat → Prop} {p : Mask} {O U : Nat → Bool}
-      {S : Int → Option V} :
-      Stands t k L X A O U E as → Owes ((Table.contract t) ((Table.row t) k).owner) E loose R p n → Frames t n R p cs as →
-      Rel t ⟨.run k, L, X, m, cs⟩ ⟨.run k, A, loose, m, as, O, U, S⟩
-  | outside {g : Nat} {L X A : Nat → V} {loose n : Bool} {m : Int → B} {cs as : List (Frame V)} {R : Nat → Prop} {O U : Nat → Bool}
-      {S : Int → Option V} :
-      Agree carriedRegs X A → (∀ j, R j → has passedRegs j = true) → (n = true → silent t g = true) →
-      Frames t n R 0#128 cs as → Rel t ⟨.outside g, L, X, m, cs⟩ ⟨.outside g, A, loose, m, as, O, U, S⟩
-  | unwind {q : Nat} {brings : Option (Nat → V)} {L X A : Nat → V} {loose n : Bool} {m : Int → B} {cs as : List (Frame V)} {R : Nat → Prop} {p : Mask}
-      {O U : Nat → Bool} {S : Int → Option V} :
-      Reached brings U X A → Frames t n R p cs as → Rel t ⟨.unwind q brings, L, X, m, cs⟩ ⟨.unwind q brings, A, loose, m, as, O, U, S⟩
-  | seek {q h k : Nat} {brings : Option (Nat → V)} {l a L X A : Nat → V} {loose n x y : Bool} {i o i' u : Nat → Bool} {m : Int → B} {cs as : List (Frame V)}
-      {R : Nat → Prop} {p : Mask} {O U : Nat → Bool} {S : Int → Option V} :
-      Reached brings U X A → Frames t n R p (⟨.row k, l, x, i, i'⟩ :: cs) (⟨.row k, a, y, o, u⟩ :: as) →
-      (h = nowhere ∨ Pad t k h o u l a) →
-      Rel t ⟨.seek q brings h, L, X, m, ⟨.row k, l, x, i, i'⟩ :: cs⟩ ⟨.seek q brings h, A, loose, m, ⟨.row k, a, y, o, u⟩ :: as, O, U, S⟩
+  | run {k : Nat} {L X A : Nat → V} {n : Bool} {m : Int → B} {cs as : List (Frame V)} {R E : Nat → Prop} {p : Mask} {O : Nat → Bool}
+      {S : Int → Option V} {D Z : Nat → V} :
+      Stands t k L X A E as → Copies ((Table.contract t) ((Table.row t) k).owner) D Z → Owes ((Table.contract t) ((Table.row t) k).owner) E R p n → Frames t n R p cs as →
+      Rel t ⟨.run k, L, X, m, cs, D⟩ ⟨.run k, A, m, as, O, S, Z⟩
+  | outside {g : Nat} {L X A : Nat → V} {n : Bool} {m : Int → B} {cs as : List (Frame V)} {R : Nat → Prop} {O : Nat → Bool}
+      {S : Int → Option V} {D Z : Nat → V} :
+      Agree carriedRegs X A → (∀ j, R j → has bankRegs j = false) → (n = true → silent t g = true) →
+      Frames t n R 0#128 cs as → Rel t ⟨.outside g, L, X, m, cs, D⟩ ⟨.outside g, A, m, as, O, S, Z⟩
+  | unwind {q : Nat} {brings : Option (Nat → V)} {L X A : Nat → V} {n : Bool} {m : Int → B} {cs as : List (Frame V)} {R : Nat → Prop} {p : Mask}
+      {O : Nat → Bool} {S : Int → Option V} {D Z : Nat → V} :
+      Reached brings X A → Frames t n R p cs as → Rel t ⟨.unwind q brings, L, X, m, cs, D⟩ ⟨.unwind q brings, A, m, as, O, S, Z⟩
+  | seek {q h k : Nat} {brings : Option (Nat → V)} {l a L X A : Nat → V} {n : Bool} {i o : Nat → Bool} {m : Int → B} {cs as : List (Frame V)}
+      {R : Nat → Prop} {p : Mask} {O : Nat → Bool} {S : Int → Option V} {D Z : Nat → V} :
+      Reached brings X A → Frames t n R p (⟨.row k, l, i, D⟩ :: cs) (⟨.row k, a, o, Z⟩ :: as) →
+      (h = nowhere ∨ Pad t k h l a) →
+      Rel t ⟨.seek q brings h, L, X, m, ⟨.row k, l, i, D⟩ :: cs, D⟩ ⟨.seek q brings h, A, m, ⟨.row k, a, o, Z⟩ :: as, O, S, Z⟩
 
 -- One step of each machine under the same input.
 def Match (t : Table) : Out (Emitted V B) V B W → Out (Arm V B) V B W → Prop
@@ -291,13 +249,8 @@ theorem match_unless {c : Prop} {_ : Decidable c} {b : Breach} {o : Out (Emitted
   · rw [ite_eq_right e]; exact h e
 
 -- What the Arm program finds in what is indeterminate: what the emitted program has there.
-structure Told (t : Table) (w : World V B I) (c : Emitted V B) (u : Input V B I W) (o : Out (Emitted V B) V B W) (g : Junk V B) : Prop where
-  read : g.read = finds t c
-  shown : ∀ c' e, o = .next c' e → g.shown = c'.slots
-  bytes : ∀ k i others r, c.mode = .run k → u = .go i others → t.rows[k]? = some r →
-    g.bytes = (w.c k (w.pick r.names (over r.load c.slots c.locals)) c.mem i).mem
-
-theorem lax_some {v : Nat → V} {U : Nat → Bool} {A : Nat → V} {j : Nat} : lax (some v) U A j = if U j = true then v j else A j := rfl
+def Told (t : Table) (w : World V B I) (c : Emitted V B) (u : Input V B I W) (g : Junk B) : Prop :=
+  ∀ k i others r, c.mode = .run k → u = .go i others → t.rows[k]? = some r → g = (w.c k (w.pick r.names (over r.load c.slots c.locals)) c.mem i).mem
 
 theorem pick_eq {m : Mask} {f g : Nat → V} (h : Agree m f g) : w.pick m f = w.pick m g := by
   funext j
@@ -315,48 +268,19 @@ theorem over_out {m : Mask} {v f : Nat → V} {j : Nat} (h : has m j = false) : 
 theorem silent_of {g : Nat} {c : Contract} (h : t.contracts[g]? = some c) : silent t g = (c.never == 1) := by
   unfold silent; rw [h]
 
-theorem undefined_plain {g : Nat} {O : Nat → Bool} {j : Nat} (h : has bankRegs j = false) : undefined t g O j = false := by
-  unfold undefined; split <;> first | rfl | rw [h]; rfl
-
-theorem blank_or {g : Nat} {O U : Nat → Bool} {j : Nat} : blank t g O U j = true ↔ undefined t g O j = true ∨ U j = true := by
-  unfold blank; rw [Bool.or_eq_true]
-
-theorem blank_plain {g : Nat} {O U : Nat → Bool} {j : Nat} (h : has bankRegs j = false) : blank t g O U j = U j := by
-  unfold blank; rw [undefined_plain h, Bool.false_or]
-
-theorem tame_not {U : Nat → Bool} (h : Tame U) {j : Nat} (s : has savedRegs j = true) : U j = false := by
-  cases e : U j with
-  | false => rfl
-  | true => rw [volatile_saved (h j e)] at s; cases s
-
-theorem tame_unsets {m : Mask} {U : Nat → Bool} : Tame (unsets m U) := fun j h => by
-  unfold unsets at h; rw [Bool.and_eq_true] at h; exact h.1
-
-theorem unsets_old {m : Mask} {U : Nat → Bool} (h : Tame U) {j : Nat} (x : U j = true) : unsets m U j = true := by
-  unfold unsets; rw [h j x, x, Bool.or_true]; rfl
-
-theorem unsets_new {m : Mask} {U : Nat → Bool} {j : Nat} (v : has volatileRegs j = true) (x : has m j = true) : unsets m U j = true := by
-  unfold unsets; rw [v, x]; rfl
-
-theorem undefined_of {g : Nat} {c : Contract} {O : Nat → Bool} {j : Nat} (h : t.contracts[g]? = some c) :
-    undefined t g O j = (has bankRegs j && c.undef.testBit j && O j) := by unfold undefined; rw [h]
-
 -- Entering a function: directly, or through a pointer when only the convention is known.
-theorem enter (f : Facts t) {g : Nat} {ptr loose known n : Bool} {direct : Mask} {L X A : Nat → V} {m : Int → B} {mode : Mode V}
-    {cs as : List (Frame V)} {R : Nat → Prop} {O U : Nat → Bool} {S : Int → Option V} {says : Option W} {v : Nat → V}
-    (usable : ptr = false → t.contracts[g]? = some ((Table.contract t) g)) (tame : Tame U)
-    (slots : ∀ j, has (if ptr then argumentRegs else ((Table.contract t) g).inn) j = true → blank t g O U j = true ∨ X j = A j)
-    (given : ptr = false → ∀ j, has ((Table.contract t) g).args j = true → U j = true ∨ over direct L X j = A j)
+theorem enter (f : Facts t) {g : Nat} {ptr known n : Bool} {direct : Mask} {L X A : Nat → V} {m : Int → B} {mode : Mode V}
+    {cs as : List (Frame V)} {R : Nat → Prop} {O : Nat → Bool} {S : Int → Option V} {says : Option W} {Z : Nat → V}
+    (usable : ptr = false → t.contracts[g]? = some ((Table.contract t) g))
+    (slots : Agree (if ptr then ((Table.contract t) 0).inn else ((Table.contract t) g).inn) X A)
+    (given : ptr = false → Agree ((Table.contract t) g).args (over direct L X) A)
     (never : n = true → ptr = false ∧ ((Table.contract t) g).never = 1)
-    (through : ptr = true → loose = true)
-    (kept : ∀ j, R j → loose = true ∧ has unsetRegs j = true ∨
-      has (if ptr then passedRegs else ((Table.contract t) g).out) j = true ∧
-        ((U j = true ∨ X j = A j) ∨ ptr = false ∧ has (loses ((Table.contract t) g)) j = true))
+    (kept : ∀ j, R j → (ptr = true → has ((Table.contract t) 0).out j = true ∧ X j = A j) ∧
+      (ptr = false → has ((Table.contract t) g).out j = true ∧ (X j = A j ∨ has ((Table.contract t) g).fresh j = true)))
     (top : ((Table.contract t) g).part = 0 → ∀ f rest, as = f :: rest → A 31 = f.regs 31)
-    (told : ∀ c' e, cEnter t w g ptr direct says L X m cs = .next c' e → v = c'.slots)
     (frames : Frames t n R (if ptr then 0#128 else ((Table.contract t) g).ret) cs as) :
-    Match t (cEnter t w g ptr direct says L X m cs) (armEnter t w g ptr loose known (some v) says ⟨mode, A, loose, m, as, O, U, S⟩) := by
-  unfold cEnter at told ⊢
+    Match t (cEnter t w g ptr direct says L X m cs) (armEnter t w g ptr known says ⟨mode, A, m, as, O, S, Z⟩) := by
+  unfold cEnter
   unfold armEnter
   cases found : t.contracts[g]? with
   | none =>
@@ -366,10 +290,9 @@ theorem enter (f : Facts t) {g : Nat} {ptr loose known n : Bool} {direct : Mask}
   | some c =>
     have ce := contract_of found
     subst ce
-    rw [found] at told
-    dsimp only at told ⊢
+    dsimp only
     refine match_unless fun struck => ?_
-    have valid : ptr = false ∨ Under ((Table.contract t) g).inn argumentRegs → Near t g O U ((Table.contract t) g).inn X A := by
+    have valid : ptr = false ∨ Under ((Table.contract t) g).inn ((Table.contract t) 0).inn → Agree ((Table.contract t) g).inn X A := by
       intro a j h
       apply slots j
       cases ptr with
@@ -378,53 +301,30 @@ theorem enter (f : Facts t) {g : Nat} {ptr loose known n : Bool} {direct : Mask}
     rcases cases_of f found with ⟨nz, here, body, kind⟩ | ⟨k2, ⟨inn, _, noret⟩, saved, out, _, _⟩
     · have k2 : ¬ ((Table.contract t) g).kind = 2 := by rcases kind with a | a <;> omega
       rw [ite_eq_right k2, ite_eq_right k2]
-      by_cases bad : ((Table.contract t) g).kind = 0 ∧ ptr = true
+      by_cases bad : ((Table.contract t) g).kind ≠ 1 ∧ ptr = true
       · rw [ite_eq_left bad, ite_eq_left bad]; exact breach_ok
       · rw [ite_eq_right bad, ite_eq_right bad]
         refine match_unless fun framed => ?_
         have framed := Classical.not_not.mp framed
-        have conv : ptr = true → Plain ((Table.contract t) g) ∧ Under resultRegs ((Table.contract t) g).out := by
+        have conv : ptr = true → Plain ((Table.contract t) 0) ((Table.contract t) g) ∧ Under ((Table.contract t) 0).out ((Table.contract t) g).out := by
           intro p
           rcases kind with a | a
-          · exact absurd ⟨a, p⟩ bad
+          · exact absurd ⟨by omega, p⟩ bad
           · exact ⟨a.2.1, a.2.2.1⟩
         have valid := valid (by cases ptr with
           | false => exact .inl rfl
           | true => exact .inr (conv rfl).1.1)
         unfold bodyOk at body
         simp only [Bool.and_eq_true, beq_iff_eq] at body
-        obtain ⟨⟨⟨⟨⟨⟨⟨owner, loc⟩, slot⟩, free⟩, _⟩, old⟩, _⟩, _⟩ := body
-        have fresh : Under ((Table.contract t) g).unset volatileRegs := fun j h => by
-          have := apart_of free h
-          simp only [has_or, Bool.or_eq_false_iff] at this
-          exact volatile_not (m := savedRegs ||| frameRegs) (fun _ h => h) (by rw [has_or, this.1.1.1.1, this.1.1.1.2]; rfl) (has_lt h)
-        have nothing : Table.vague t ((Table.contract t) g).entry = Row.vague ((Table.row t) ((Table.contract t) g).entry) ((Table.contract t) g) := by
-          unfold Table.vague; rw [owner]
-        have mine : ∀ {j}, blank t g O U j = true →
-            blank t g (if ((Table.contract t) g).part = 1 then O else fun _ => true) (unsets ((Table.contract t) g).unset U) j = true := by
-          intro j u
-          rw [blank_or] at u ⊢
-          refine u.imp (fun u => ?_) (unsets_old tame)
-          rw [undefined_of found] at u ⊢
-          by_cases part : ((Table.contract t) g).part = 1
-          · rw [ite_eq_left part]; exact u
-          · rw [ite_eq_right part]; simp only [Bool.and_eq_true] at u ⊢; exact ⟨u.1, trivial⟩
-        have said : ∀ {m m' : Mask} {x : Nat → V}, within m (m' ||| Row.vague ((Table.row t) ((Table.contract t) g).entry) ((Table.contract t) g) ||| ((Table.contract t) g).unset) = true →
-            Near t g O U m' x A → Said t ((Table.contract t) g).entry (if ((Table.contract t) g).part = 1 then O else fun _ => true)
-              (unsets ((Table.contract t) g).unset U) m x A := by
-          intro m m' x a b j h
-          have c := within_iff.mp a j h
-          rw [has_or, has_or, Bool.or_eq_true, Bool.or_eq_true] at c
-          rcases c with (c | c) | c
-          · exact .inr ((b j c).imp (fun u => by rw [owner]; exact mine u) id)
-          · exact .inl (by rw [nothing]; exact c)
-          · exact .inr (.inl (blank_or.mpr (.inr (unsets_new (fresh j c) c))))
-        refine ⟨rfl, .run (E := fun j => unsets ((Table.contract t) g).unset U j = true ∨ X j = A j) ⟨here, ?_, tame_unsets, said loc ?_, said slot valid, fun j _ h => h, ?_⟩ ?_ frames⟩
+        obtain ⟨⟨⟨⟨owner, loc⟩, slot⟩, old⟩, _⟩ := body
+        refine ⟨rfl, .run (E := fun j => X j = A j) ⟨here, ?_, ?_, fun j h => valid j (within_iff.mp slot j h), fun j _ h => h, ?_⟩
+          (by rw [owner]; intro part; rw [ite_eq_right (by omega)]; exact valid) ?_ frames⟩
         · rw [owner]; exact nz
-        · intro j a
+        · intro j h
+          have a := within_iff.mp loc j h
           rw [over_in a]
           cases ptr with
-          | false => exact (given rfl j a).imp (fun u => blank_or.mpr (.inr u)) id
+          | false => exact given rfl j a
           | true => rw [(conv rfl).1.2.1, has_zero] at a; cases a
         · intro j h
           rw [owner]
@@ -439,7 +339,7 @@ theorem enter (f : Facts t) {g : Nat} {ptr loose known n : Bool} {direct : Mask}
             unfold carriedRegs
             rw [has_and, has_and, Bool.and_eq_true, Bool.and_eq_true] at s
             rw [has_and, s.1.2, s.2]; rfl
-          rw [e.resolve_left (by rw [tame_not tame_unsets (carried_saved j c)]; exact Bool.false_ne_true)]
+          rw [e]
           rcases carried_two c with e | e
           · subst e
             subst eq
@@ -447,80 +347,51 @@ theorem enter (f : Facts t) {g : Nat} {ptr loose known n : Bool} {direct : Mask}
           · subst e; exact top early.2 f rest eq
         · rw [owner]
           refine ⟨fun j h => ?_, ?_, fun h => (never h).2⟩
-          · rcases kept j h with x | ⟨o, e⟩
-            · exact .inl x
-            · have e := e.imp (fun e => e.imp (unsets_old (m := ((Table.contract t) g).unset) tame) id) id
-              cases ptr with
-              | false => exact .inr ⟨o, e.imp id (·.2)⟩
-              | true => exact (passed_cases o).elim (fun x => .inr ⟨(conv rfl).2 j x, .inl (e.resolve_right fun e => by cases e.1)⟩) (fun x => .inl ⟨through rfl, x⟩)
+          · cases ptr with
+            | false => exact (kept j h).2 rfl
+            | true =>
+              obtain ⟨p, e⟩ := (kept j h).1 rfl
+              exact ⟨(conv rfl).2 j p, .inl e⟩
           · intro j h
             cases ptr with
             | false => exact h
             | true => rw [ite_eq_left rfl, has_zero] at h; cases h
-    · rw [ite_eq_left k2] at told
-      rw [ite_eq_left k2, ite_eq_left k2]
-      have told : v = X := told _ _ rfl
-      subst told
-      have all : ∀ j, has ((Table.contract t) g).inn j = true → U j = true ∨ v j = A j := fun j h => by
-        have := valid (.inr inn) j h
-        rwa [blank_plain (out_of arguments_plain (inn j h))] at this
+    · rw [ite_eq_left k2, ite_eq_left k2]
+      have all : Agree ((Table.contract t) g).inn X A := valid (.inr inn)
       have ret : (if ptr = true then 0#128 else ((Table.contract t) g).ret) = 0#128 := by
         cases ptr with
         | false => exact noret
         | true => rfl
       rw [ret] at frames
       refine match_unless fun _ => ?_
-      refine ⟨?_, .outside (fun j h => (all j (saved j h)).resolve_left (by rw [tame_not tame (carried_saved j h)]; exact Bool.false_ne_true)) (fun j h => ?_) ?_ frames⟩
-      · rw [pick_eq (g := lax (some v) U A) fun j h => ?_]
-        rw [lax_some]
-        cases u : U j with
-        | true => rfl
-        | false => exact (all j h).resolve_left (by rw [u]; exact Bool.false_ne_true)
-      · rcases kept j h with x | ⟨o, _⟩
-        · exact unset_passed j x.2
-        · cases ptr with
-          | false => exact out j o
-          | true => exact o
+      refine ⟨by rw [pick_eq all], .outside (fun j h => all j (saved j h)) (fun j h => ?_) ?_ frames⟩
+      · cases ptr with
+        | true => exact out_of (within_iff.mp (show within (scratchRegs ||| carriedRegs) (~~~bankRegs) = true by decide)) (f.pointer.2.2.2.2.1.2 j ((kept j h).1 rfl).1)
+        | false => exact out_of (within_iff.mp (show within (scratchRegs ||| savedRegs &&& ~~~bankRegs) (~~~bankRegs) = true by decide)) (out j ((kept j h).2 rfl).1)
       · intro h; rw [silent_of found, (never h).2]; rfl
-
-theorem after_of {r : Row} {c : Contract} {F P : Nat → Bool} (h : t.contracts[r.callee]? = some c) {j : Nat} :
-    after t r F P j = true ↔ has volatileRegs j = true ∧ (has r.unset j = true ∨ (has c.out j = true ∨ has c.ret j = true) ∧ F j = true ∨ has c.keeps j = true ∧ P j = true) := by
-  unfold after
-  rw [h]
-  simp only [Bool.and_eq_true, Bool.or_eq_true, has_or, or_assoc]
-
 -- Returning with the owed slots valid and the direct result in `res`.
-theorem returns (f : Facts t) {R : Nat → Prop} {p vowed : Mask} {res X A v : Nat → V} {s : Arm V B} {cs : List (Frame V)} {F : Nat → Bool} {says : Option W}
-    (frames : Frames t false R p cs s.stack) (tame : Tame F) (void : (if s.loose = true then unsets (~~~resultRegs) s.void else s.void) = F)
+theorem returns (f : Facts t) {R : Nat → Prop} {p vowed : Mask} {res X A : Nat → V} {s : Arm V B} {cs : List (Frame V)} {says : Option W}
+    (frames : Frames t false R p cs s.stack)
     (back : ∀ f rest, s.stack = f :: rest → (has (owed t f.site ||| vowed) 29 = true → A 29 = f.regs 29) → ∀ j, has (owed t f.site) j = true → A j = f.regs j)
-    (slots : ∀ f rest, s.stack = f :: rest → (has (owed t f.site ||| vowed) 29 = true → A 29 = f.regs 29) → ∀ j, R j → F j = true ∨ X j = A j)
-    (result : ∀ j, has p j = true → F j = true ∨ res j = A j)
-    (told : ∀ c' e, cReturn t w says res X s.mem cs = .next c' e → v = c'.slots) :
-    Match t (cReturn t w says res X s.mem cs) (armReturn t w vowed (some v) says s A) := by
-  obtain ⟨mode, _, loose, m, as, own, U, S⟩ := s
-  dsimp only at frames slots back void told
-  unfold cReturn at told ⊢
+    (slots : ∀ f rest, s.stack = f :: rest → (has (owed t f.site ||| vowed) 29 = true → A 29 = f.regs 29) → ∀ j, R j → X j = A j)
+    (result : Agree p res A) :
+    Match t (cReturn t w says res X s.mem cs) (armReturn t w vowed says s A) := by
+  obtain ⟨mode, _, m, as, own, S, _⟩ := s
+  dsimp only at frames slots back result ⊢
+  unfold cReturn
   unfold armReturn
   dsimp only
-  rw [void]
   cases frames with
   | nil => exact rfl
   | outside r sub never rest =>
-    dsimp only at told ⊢
+    dsimp only
     refine match_unless fun framed => ?_
     have slots := slots _ _ rfl (Classical.not_not.mp framed)
-    have told : v = X := told _ _ rfl
-    subst told
-    have all : ∀ j, has resultRegs j = true → F j = true ∨ v j = A j := fun j h => slots j (r j h)
-    refine ⟨?_, .outside (fun j h => (all j (carried_results j h)).resolve_left (by rw [tame_not tame (carried_saved j h)]; exact Bool.false_ne_true)) sub never rest⟩
-    rw [pick_eq (g := lax (some v) F A) fun j h => ?_]
-    rw [lax_some]
-    cases u : F j with
-    | true => rfl
-    | false => exact (all j h).resolve_left (by rw [u]; exact Bool.false_ne_true)
-  | row here real quiet outs go res' handler owes rest =>
-    rename_i n' R' E p' k l a x y i o i' u cs as
-    obtain ⟨next, owner, free, loc, slot, kept, old⟩ := go rfl
+    have all : Agree passedRegs X A := fun j h => slots j (r j h)
+    exact ⟨by rw [pick_eq all], .outside (fun j h => by rw [over_out (out_of carried_plain h)]; exact all j (carried_passed j h)) sub never rest⟩
+  | row here real outs go res' handler owes copies rest =>
+    rename_i n' R' E p' k l a i o cs as D Z
+    obtain ⟨next, owner, loc, slot, kept, old⟩ := go rfl
     have fit := f.row k _ here real
     dsimp only
     refine match_unless fun framed => ?_
@@ -529,77 +400,42 @@ theorem returns (f : Facts t) {R : Nat → Prop} {p vowed : Mask} {res X A v : N
     have back := back _ _ rfl framed
     rw [here]
     dsimp only
-    -- what the callee has left unset stays so
-    have leaves : ∀ {j}, has ((Table.contract t) ((Table.row t) k).callee).out j = true ∨ has ((Table.contract t) ((Table.row t) k).callee).ret j = true →
-        F j = true → after t ((Table.row t) k) F u j = true := fun h x => (after_of fit.callee).mpr ⟨tame _ x, .inr (.inl ⟨h, x⟩)⟩
     have into : ∀ j, has frameRegs j = false → has ((Table.row t) k).toSlot j = true ∨ R j →
-        after t ((Table.row t) k) F u j = true ∨ over ((Table.row t) k).toSlot res X j = over frameRegs a A j := by
+        over ((Table.row t) k).toSlot res X j = over frameRegs a A j := by
       intro j z h
       rw [over_out z]
       cases e : has ((Table.row t) k).toSlot j with
-      | true =>
-        rw [over_in e]
-        obtain ⟨p, q, _⟩ := res' j (.inr e)
-        exact (result j p).imp (leaves (.inr q)) id
+      | true => rw [over_in e]; exact result j (res' j (.inr e)).1
       | false =>
         rw [over_out e]
-        cases h with
-        | inl x => rw [e] at x; cases x
-        | inr x => exact (slots j x).imp (leaves (.inl (outs j x))) id
-    have still : ∀ {j}, undefined t ((Table.row t) k).owner o j = true → has (owed t (.row k)) j = true →
-        undefined t ((Table.row t) k).owner (fun j => o j && has (owed t (.row k)) j) j = true := by
-      intro j u k
-      unfold undefined at u ⊢
-      split at u
-      · cases u
-      · rw [Bool.and_eq_true] at u ⊢; exact ⟨u.1, by dsimp only; rw [u.2, k]; rfl⟩
-    have new : ∀ {j}, has ((Table.row t) k).unset j = true → after t ((Table.row t) k) F u j = true := fun h => (after_of fit.callee).mpr ⟨free _ h, .inl h⟩
-    refine ⟨rfl, .run (E := E) ⟨next, ?_, fun j h => ((after_of fit.callee).mp h).1, fun j h => (loc j h).imp id fun loc => ?_, fun j h => (slot j h).imp id fun s => ?_,
-      fun j h en => into j (kept j h).1 ((kept j h).2 en), fun j h => by rw [old j] at h; cases h⟩ ?_ rest⟩
+        exact slots j (h.resolve_left (by rw [e]; exact Bool.false_ne_true))
+    refine ⟨rfl, .run (E := E) ⟨next, ?_, fun j h => ?_, fun j h => into j (slot j h).1 (slot j h).2,
+      fun j h en => into j (kept j h).1 ((kept j h).2 en), fun j h => by rw [old j] at h; cases h⟩ (by rw [owner]; exact copies) ?_ rest⟩
     · rw [owner]; exact real
-    · rw [owner]
-      rcases loc with loc | loc
-      · exact .inl (blank_or.mpr (.inr (new loc)))
-      cases e : has ((Table.row t) k).toLocal j with
+    · cases e : has ((Table.row t) k).toLocal j with
       | true =>
-        obtain ⟨p, q, z⟩ := res' j (.inl e)
+        obtain ⟨p, _, z⟩ := res' j (.inl e)
         rw [over_in e, over_out z]
-        exact (result j p).imp (fun x => blank_or.mpr (.inr (leaves (.inr q) x))) id
+        exact result j p
       | false =>
         rw [over_out e]
-        obtain ⟨keep, near⟩ := loc.resolve_left (by rw [e]; exact Bool.false_ne_true)
-        rcases near with b | eq
-        · refine .inl (blank_or.mpr ((blank_or.mp b).imp (fun u => ?_) fun x => ?_))
-          · have b : has bankRegs j = true := by
-              cases b : has bankRegs j with
-              | true => rfl
-              | false => rw [undefined_plain b] at u; cases u
-            exact still u (keep.resolve_right (by rw [bank_frame b]; exact Bool.false_ne_true))
-          · have k := keep.resolve_right (by rw [volatile_frame (quiet j x)]; exact Bool.false_ne_true)
-            exact (after_of fit.callee).mpr ⟨quiet j x, .inr (.inr ⟨by rw [← owed_row here fit.callee]; exact k, x⟩)⟩
-        · refine .inr ?_
-          rw [eq]
-          cases z : has frameRegs j with
-          | true => rw [over_in z]
-          | false =>
-            rw [over_out z]
-            exact (back j (keep.resolve_right (by rw [z]; exact Bool.false_ne_true))).symm
-    · rw [owner]
-      rcases s with s | s | s
-      · exact .inl (blank_or.mpr (.inr (new s)))
-      · exact .inl (blank_or.mpr (.inl (still s.1 s.2)))
-      · exact (into j s.1 s.2).imp (fun x => blank_or.mpr (.inr x)) id
+        obtain ⟨keep, eq⟩ := (loc j h).resolve_left (by rw [e]; exact Bool.false_ne_true)
+        rw [eq]
+        cases z : has frameRegs j with
+        | true => rw [over_in z]
+        | false =>
+          rw [over_out z]
+          exact (back j (keep.resolve_right (by rw [z]; exact Bool.false_ne_true))).symm
     · rw [owner]; exact owes
 
 -- What the C statement and the stores of a row leave.
-structure Left (t : Table) (r : Row) (L X A X0 : Nat → V) (O U : Nat → Bool) (E : Nat → Prop) : Prop where
-  loc : Near t r.owner O U (Row.after r) L A
-  slot : Near t r.owner O U (Row.slots r) X A
-  kept : ∀ j, has (Row.keeps r ((Table.contract t) r.owner)) j = true → E j → U j = true ∨ X j = A j
+structure Left (r : Row) (L X A X0 : Nat → V) (E : Nat → Prop) : Prop where
+  loc : Agree (Row.after r) L A
+  slot : Agree (Row.slots r) X A
+  kept : ∀ j, has (Row.keeps r) j = true → E j → X j = A j
   holds : ∀ j, has (Row.holds r) j = true → X j = X0 j
 
-theorem loads {r : Row} {L X A : Nat → V} {O U : Nat → Bool} (loc : Near t r.owner O U r.loc L A) (slot : Near t r.owner O U r.slot X A) :
-    Near t r.owner O U (Row.loaded r) (over r.load X L) A := by
+theorem loads {r : Row} {L X A : Nat → V} (loc : Agree r.loc L A) (slot : Agree r.slot X A) : Agree (Row.loaded r) (over r.load X L) A := by
   intro j h
   unfold Row.loaded at h
   simp only [has_or, has_and, has_not, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at h
@@ -607,41 +443,30 @@ theorem loads {r : Row} {L X A : Nat → V} {O U : Nat → Bool} (loc : Near t r
   · rw [over_out b]; exact loc j a
   · rw [over_in a]; exact slot j b
 
-theorem left_by {r : Row} {L X A u v : Nat → V} {O U q : Nat → Bool} {E : Nat → Prop} (own : t.contracts[r.owner]? = some ((Table.contract t) r.owner))
-    (loc : Near t r.owner O U r.loc L A) (slot : Near t r.owner O U r.slot X A)
-    (kept : ∀ j, has r.kept j = true → E j → U j = true ∨ X j = A j) (sets : Under r.sets r.writes) (same : ∀ j, has r.sets j = true → has (Row.moving r) j = false → u j = v j) :
-    Left t r (over r.sets u (over r.load X L)) (over r.store (over r.sets u (over r.load X L)) (over r.spoil u X))
-      (over r.writes v A) X (fun j => if has r.writes j = true then q j else O j) (fun j => !has r.writes j && U j) E := by
+theorem left_by {r : Row} {L X A u v y raw : Nat → V} {E : Nat → Prop}
+    (loc : Agree r.loc L A) (slot : Agree r.slot X A)
+    (kept : ∀ j, has r.kept j = true → E j → X j = A j) (sets : Under r.sets r.writes) (same : ∀ j, has r.sets j = true → (has (Row.moving r) j = false ∨ has r.direct j = true) → u j = v j) :
+    Left r (over r.sets u (over r.writes y (over r.load X L))) (over r.store (over r.sets u (over r.writes y (over r.load X L))) (over r.spoil raw X))
+      (over r.writes v A) X E := by
   have loaded := loads loc slot
-  -- a register the instruction does not write stays unset
-  have stays : ∀ {j}, has r.writes j = false → blank t r.owner O U j = true →
-      blank t r.owner (fun j => if has r.writes j = true then q j else O j) (fun j => !has r.writes j && U j) j = true := by
-    intro j n b
-    rw [blank_or] at b ⊢
-    refine b.imp (fun x => ?_) (fun x => by rw [n, x]; rfl)
-    rw [undefined_of own] at x ⊢
-    rw [n]; exact x
-  have done : Near t r.owner (fun j => if has r.writes j = true then q j else O j) (fun j => !has r.writes j && U j) (Row.after r) (over r.sets u (over r.load X L)) (over r.writes v A) := by
+  have done : Agree (Row.after r) (over r.sets u (over r.writes y (over r.load X L))) (over r.writes v A) := by
     intro j h
     unfold Row.after at h
     simp only [has_or, has_and, has_not, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at h
-    rcases h with ⟨a, _, b⟩ | ⟨s, _, n⟩
+    rcases h with ⟨a, _, b⟩ | ⟨s, n⟩
     · cases s : has r.sets j with
       | true => rw [sets j s] at b; cases b
-      | false =>
-        rw [over_out s, over_out b]
-        exact (loaded j a).imp (stays b) id
-    · refine .inr ?_; rw [over_in s, over_in (sets j s)]; exact same j s n
+      | false => rw [over_out s, over_out b, over_out b]; exact loaded j a
+    · rw [over_in s, over_in (sets j s)]; exact same j s (n.imp (·.2) id)
   have store : ∀ (m : Mask) (j : Nat), has (m &&& ~~~(Row.lost r)) j = true →
-      has m j = true ∧ has r.writes j = false ∧ over r.store (over r.sets u (over r.load X L)) (over r.spoil u X) j = X j ∧ over r.writes v A j = A j := by
+      has m j = true ∧ over r.store (over r.sets u (over r.writes y (over r.load X L))) (over r.spoil raw X) j = X j ∧ over r.writes v A j = A j := by
     intro m j h
     unfold Row.lost at h
     simp only [has_or, has_diff, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff] at h
     obtain ⟨a, ⟨b, c⟩, d⟩ := h
-    exact ⟨a, b, by rw [over_out c, over_out d], over_out b⟩
+    exact ⟨a, by rw [over_out c, over_out d], over_out b⟩
   have stored : ∀ j, has (Row.stored r) j = true →
-      blank t r.owner (fun j => if has r.writes j = true then q j else O j) (fun j => !has r.writes j && U j) j = true ∨
-        over r.store (over r.sets u (over r.load X L)) (over r.spoil u X) j = over r.writes v A j := by
+      over r.store (over r.sets u (over r.writes y (over r.load X L))) (over r.spoil raw X) j = over r.writes v A j := by
     intro j h
     unfold Row.stored at h
     rw [has_and, Bool.and_eq_true] at h
@@ -650,42 +475,31 @@ theorem left_by {r : Row} {L X A u v : Nat → V} {O U q : Nat → Bool} {E : Na
   · unfold Row.slots at h
     rw [has_or, Bool.or_eq_true] at h
     refine h.elim (fun h => ?_) (stored j)
-    obtain ⟨m, n, a, b⟩ := store r.slot j h
-    rw [a, b]
-    exact (slot j m).imp (stays n) id
+    obtain ⟨m, a, b⟩ := store r.slot j h
+    rw [a, b]; exact slot j m
   · unfold Row.keeps at h
     rw [has_or, Bool.or_eq_true] at h
-    rcases h with h | h
-    · obtain ⟨m, n, a, b⟩ := store r.kept j h
-      rw [a, b]; exact (kept j m e).imp (fun x => by rw [n, x]; rfl) id
-    · rw [has_diff, Bool.and_eq_true, Bool.not_eq_true'] at h
-      obtain ⟨h, free⟩ := h
-      refine (stored j h).imp (fun x => (blank_or.mp x).resolve_left fun x => ?_) id
-      rw [undefined_of own] at x
-      simp only [Bool.and_eq_true] at x
-      rw [wide_bit (Nat.lt_trans (bank_lt x.1.1) (by decide)), x.1.2] at free; cases free
+    refine h.elim (fun h => ?_) (stored j)
+    obtain ⟨m, a, b⟩ := store r.kept j h
+    rw [a, b]; exact kept j m e
   unfold Row.holds at h
   rw [has_diff, has_or, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_false_iff] at h
   rw [over_out h.2.1, over_out h.2.2]
 
-theorem vague_bit {r : Row} {c : Contract} {j : Nat} (h : has (Row.vague r c) j = true) :
-    has bankRegs j = true ∧ c.undef.testBit j = true ∧ r.bank.testBit j = true := by
-  unfold Row.vague at h
-  rw [wide_bit (wide_lt h), first_bit, Nat.testBit_and, Bool.and_eq_true, Bool.and_eq_true] at h
-  exact ⟨h.2, h.1.1, h.1.2⟩
-
 theorem row_cases {r next other : Row} {own callee : Contract} (h : rowOk r next other own callee = true) :
     (frameTests r next other own callee).all id = true ∧ Under r.names ((Row.loaded r) &&& r.reads) ∧ Under r.sets r.writes ∧
-      (r.kind = 0 ∧ flowOk r next other own = true ∨
-        r.kind = 1 ∧ callOk r next other own callee = true ∨ r.kind = 2 ∧ retOk r own = true ∨
+      (r.direct &&& bankRegs = 0#128 ∨ own.part = 0 ∧ Under (r.direct &&& bankRegs) (Row.moving r &&& own.inn &&& r.sets)) ∧
+      (r.kind = 0 ∧ flowOk r next other = true ∨
+        r.kind = 1 ∧ callOk r next other callee = true ∨ r.kind = 2 ∧ retOk r own = true ∨
         r.kind = 3 ∧ tailOk r own callee = true ∨
-        r.kind = 5 ∧ handlerOk r next other own = true ∨ r.kind = 4) := by
+        r.kind = 5 ∧ handlerOk r next other = true ∨ r.kind = 4) := by
   unfold rowOk maskTests at h
   rw [List.all_append, Bool.and_eq_true] at h
   obtain ⟨f, h⟩ := h
   simp only [List.all_cons, List.all_nil, id, Bool.and_true, Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, Nat.ble_eq, within_iff] at h
-  obtain ⟨⟨⟨⟨_, a⟩, b⟩, le⟩, h0, h1, h2, h3, h5⟩ := h
-  refine ⟨f, a, b, ?_⟩
+  obtain ⟨⟨⟨⟨⟨_, a⟩, b⟩, le⟩, copies⟩, h0, h1, h2, h3, h5⟩ := h
+  simp only [beq_iff_eq] at copies
+  refine ⟨f, a, b, copies, ?_⟩
   have : r.kind = 0 ∨ r.kind = 1 ∨ r.kind = 2 ∨ r.kind = 3 ∨ r.kind = 5 ∨ r.kind = 4 := by omega
   rcases this with k | k | k | k | k | k
   · exact .inl ⟨k, h0.resolve_left (· k)⟩
@@ -695,81 +509,51 @@ theorem row_cases {r next other : Row} {own callee : Contract} (h : rowOk r next
   · exact .inr (.inr (.inr (.inr (.inl ⟨k, h5.resolve_left (· k)⟩))))
   · exact .inr (.inr (.inr (.inr (.inr k))))
 
-theorem inner_kind {r next other : Row} {own callee : Contract} (h : rowOk r next other own callee = true) : own.kind ≤ 1 := by
+theorem inner_kind {r next other : Row} {own callee : Contract} (h : rowOk r next other own callee = true) :
+    own.kind ≤ 1 := by
   unfold rowOk maskTests at h
   rw [List.all_append, Bool.and_eq_true] at h
   have h := h.2
-  simp only [List.all_cons, List.all_nil, id, Bool.and_true, Bool.and_eq_true, Nat.ble_eq] at h
-  exact h.1.1.1.1
-
-theorem loses_pointer (f : Facts t) (j : Nat) : ¬ has (loses ((Table.contract t) 0)) j = true := by
-  unfold loses
-  obtain ⟨_, _, _, _, _, _, _, keeps, _⟩ := f.pointer
-  rw [keeps, has_diff, Bool.and_eq_true, Bool.not_eq_true']
-  exact fun h => by rw [bank_saved j h.1] at h; cases h.2
-
--- What means nothing to a function it has to keep.
-theorem undef_kept (f : Facts t) {g : Nat} {O : Nat → Bool} {j : Nat} (own : t.contracts[g]? = some ((Table.contract t) g))
-    (inner : ((Table.contract t) g).kind ≤ 1) (u : undefined t g O j = true) (h : has (loses ((Table.contract t) g)) j = true) : False := by
-  rcases cases_of f own with ⟨_, _, body, _⟩ | ⟨k2, _⟩
-  · unfold bodyOk at body
-    simp only [Bool.and_eq_true] at body
-    rw [undefined_of own] at u
-    simp only [Bool.and_eq_true] at u
-    have l : j < 64 := Nat.lt_trans (bank_lt u.1.1) (by decide)
-    have k := inside_ok (first_lt _) body.1.2 l u.1.2
-    rw [first_bit, word_bit l, Bool.and_eq_true] at k
-    unfold loses at h
-    rw [has_diff, k.1, Bool.and_eq_true] at h
-    cases h.2
-  · omega
+  simp only [List.all_cons, List.all_nil, id, Bool.and_true, Bool.and_eq_true, Bool.or_eq_true, Nat.ble_eq] at h
+  exact h.1.1.1.1.1
 
 theorem row_kind {r next other : Row} {own callee : Contract} (h : rowOk r next other own callee = true) :
-    (r.kind = 0 → flowOk r next other own = true) ∧ (r.kind = 1 → callOk r next other own callee = true) ∧
-      (r.kind = 2 → retOk r own = true) ∧ (r.kind = 3 → tailOk r own callee = true) ∧ (r.kind = 5 → handlerOk r next other own = true) := by
+    (r.kind = 0 → flowOk r next other = true) ∧ (r.kind = 1 → callOk r next other callee = true) ∧
+      (r.kind = 2 → retOk r own = true) ∧ (r.kind = 3 → tailOk r own callee = true) ∧ (r.kind = 5 → handlerOk r next other = true) := by
   refine ⟨fun k => ?_, fun k => ?_, fun k => ?_, fun k => ?_, fun k => ?_⟩ <;>
-    rcases (row_cases h).2.2.2 with e | e | e | e | e | e <;> first | exact e.2 | (exfalso; omega)
+    rcases (row_cases h).2.2.2.2 with e | e | e | e | e | e <;> first | exact e.2 | (exfalso; omega)
 
 -- Continuing at a row the certificate says follows.
-theorem goes (r : Row) {L X A : Nat → V} {m : Int → B} {cs as : List (Frame V)} {E R : Nat → Prop} {p : Mask}
-    {loose n : Bool} {k : Nat} {loc slot kept old : Mask} {O U : Nat → Bool} {S : Int → Option V}
-    (here : t.rows[k]? = some ((Table.row t) k)) (ok : follows r ((Table.contract t) r.owner) ((Table.row t) k) loc slot kept old = true) (real : r.owner ≠ 0) (tame : Tame U)
-    (hl : Near t r.owner O U loc L A) (hs : Near t r.owner O U slot X A) (hk : ∀ j, has kept j = true → E j → U j = true ∨ X j = A j)
+theorem goes (r : Row) {L X A D Z : Nat → V} {m : Int → B} {cs as : List (Frame V)} {E R : Nat → Prop} {p : Mask}
+    {n : Bool} {k : Nat} {loc slot kept old : Mask} {O : Nat → Bool} {S : Int → Option V}
+    (here : t.rows[k]? = some ((Table.row t) k)) (ok : follows r ((Table.row t) k) loc slot kept old = true) (real : r.owner ≠ 0)
+    (hl : Agree loc L A) (hs : Agree slot X A) (hk : ∀ j, has kept j = true → E j → X j = A j)
     (ho : ∀ j, has old j = true → Held ((Table.contract t) r.owner) E X as j)
-    (owes : Owes ((Table.contract t) r.owner) E loose R p n) (frames : Frames t n R p cs as) :
-    Rel t ⟨.run k, L, X, m, cs⟩ ⟨.run k, A, loose, m, as, O, U, S⟩ := by
+    (copies : Copies ((Table.contract t) r.owner) D Z) (owes : Owes ((Table.contract t) r.owner) E R p n) (frames : Frames t n R p cs as) :
+    Rel t ⟨.run k, L, X, m, cs, D⟩ ⟨.run k, A, m, as, O, S, Z⟩ := by
   unfold follows at ok
   simp only [Bool.and_eq_true, beq_iff_eq] at ok
   obtain ⟨⟨⟨⟨owner, l⟩, s⟩, d⟩, o⟩ := ok
-  have to : ∀ {m m' : Mask} {x : Nat → V}, within m (m' ||| Row.vague ((Table.row t) k) ((Table.contract t) r.owner)) = true → Near t r.owner O U m' x A →
-      Said t k O U m x A := by
-    intro m m' x a b j h
-    have c := within_iff.mp a j h
-    rw [has_or, Bool.or_eq_true] at c
-    exact c.symm.imp (fun c => by unfold Table.vague; rw [owner]; exact c) (fun c => by rw [owner]; exact b j c)
-  refine .run (E := E) ⟨here, ?_, tame, to l hl, to s hs,
-    fun j h => hk j (within_iff.mp d j h), fun j h => by rw [owner]; exact ho j (within_iff.mp o j h)⟩ ?_ frames
+  refine .run (E := E) ⟨here, ?_, fun j h => hl j (within_iff.mp l j h), fun j h => hs j (within_iff.mp s j h),
+    fun j h => hk j (within_iff.mp d j h), fun j h => by rw [owner]; exact ho j (within_iff.mp o j h)⟩ (by rw [owner]; exact copies) ?_ frames
   · rw [owner]; exact real
   · rw [owner]; exact owes
 
-theorem handler_of {r : Row} {loc : Mask} (h : handled r ((Table.row t) r.other) ((Table.contract t) r.owner) loc = true) : r.other = nowhere ∨
-    (∀ j, has ((Table.row t) r.other).loc j = true → has (Table.vague t r.other) j = true ∨ has loc j = true) ∧ ((Table.row t) r.other).kind = 5 ∧ ((Table.row t) r.other).owner = r.owner := by
+theorem handler_of {r : Row} {loc : Mask} (h : handled r ((Table.row t) r.other) loc = true) : r.other = nowhere ∨
+    Under ((Table.row t) r.other).loc loc ∧ ((Table.row t) r.other).kind = 5 ∧ ((Table.row t) r.other).owner = r.owner := by
   unfold handled at h
   simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
   rcases h with h | ⟨⟨h, i⟩, j⟩
   · exact .inl h
-  · refine .inr ⟨fun k x => ?_, h, i⟩
-    have := within_iff.mp j k x
-    rw [has_or, Bool.or_eq_true] at this
-    exact this.symm.imp (fun c => by unfold Table.vague; rw [i]; exact c) id
+  · exact .inr ⟨within_iff.mp j, h, i⟩
 
-theorem carry_eq {a : Nat} {brings : Option (Nat → V)} {U : Nat → Bool} {X A : Nat → V} (h : Reached brings U X A) : Reached brings U (carry w a X) A := by
-  refine ⟨h.1, fun j e => ?_, fun v b j e => ?_⟩ <;> unfold carry <;> rw [ite_eq_right (fun k => by subst k; exact absurd e (by decide))]
-  · exact h.2.1 j e
-  · exact h.2.2 v b j e
+theorem carry_eq {a : Nat} {brings : Option (Nat → V)} {X A : Nat → V} (h : Reached brings X A) : Reached brings (carry w a X) A := by
+  refine ⟨fun j e => ?_, fun v b j e => ?_⟩ <;> unfold carry <;> rw [ite_eq_right (fun k => by subst k; exact absurd e (by decide))]
+  · exact h.1 j e
+  · exact h.2 v b j e
 
-theorem follows_next {r next : Row} {own : Contract} {loc slot kept : Mask} (h : follows r own next loc slot kept 0#128 = true) :
-    next.owner = r.owner ∧ Under next.loc (loc ||| Row.vague next own) ∧ Under next.slot (slot ||| Row.vague next own) ∧ Under next.kept kept ∧ ∀ j, has next.old j = false := by
+theorem follows_next {r next : Row} {loc slot kept : Mask} (h : follows r next loc slot kept 0#128 = true) :
+    next.owner = r.owner ∧ Under next.loc loc ∧ Under next.slot slot ∧ Under next.kept kept ∧ ∀ j, has next.old j = false := by
   unfold follows at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   refine ⟨h.1.1.1.1, within_iff.mp h.1.1.1.2, within_iff.mp h.1.1.2, within_iff.mp h.1.2, fun j => ?_⟩
@@ -783,19 +567,19 @@ theorem frames_ret {n : Bool} {R : Nat → Prop} {p q : Mask} {cs as : List (Fra
   cases h with
   | nil => exact .nil
   | outside a b c d => exact .outside a b c d
-  | row a b q o c d e g i => exact .row a b q o c (fun j x => by have := (d j x).1; rw [z, has_zero] at this; cases this) e g i
+  | row a b o c d e g copies i => exact .row a b o c (fun j x => by have := (d j x).1; rw [z, has_zero] at this; cases this) e g copies i
 
 -- A pointer is right: the function has set its register to the place it says, if z is the address of place 0.
-def Points (w : World V B I) (A : Nat → V) (O U : Nat → Bool) (z : Int) (p : Nat) : Prop :=
-  ∀ n, n < 32 → p.testBit n = true → w.point (A n) = z + (p / 4294967296 : Nat) ∧ (has bankRegs n = true → O n = false) ∧ U n = false
+def Points (w : World V B I) (A : Nat → V) (O : Nat → Bool) (z : Int) (p : Nat) : Prop :=
+  ∀ n, n < 32 → p.testBit n = true → w.point (A n) = z + (p / 4294967296 : Nat) ∧ (has bankRegs n = true → O n = false)
 
 def Row.pointers (r : Row) (p : Nat) : Prop := p = r.a ∨ p = r.b ∨ p = r.c ∨ p = r.d
 
 -- What the certificate of a row says of the frame, if the function was entered with the registers Z.
-structure Anchored (w : World V B I) (c : Contract) (r : Row) (A Z : Nat → V) (z : Int) (S : Int → Option V) (O U : Nat → Bool) : Prop where
+structure Anchored (w : World V B I) (c : Contract) (r : Row) (A Z : Nat → V) (z : Int) (S : Int → Option V) (O : Nat → Bool) : Prop where
   held : ∀ j, has bankRegs j = true → r.bank.testBit j = true → A j = Z j ∧ O j = true
   saved : ∀ j, has bankRegs j = true → r.bank.testBit (j + 10) = true → S (z + c.home j) = some (Z j)
-  points : ∀ p, Row.pointers r p → Points w A O U z p
+  points : ∀ p, Row.pointers r p → Points w A O z p
   still : ∀ j, has c.keeps j = true → has savedRegs j = false → A j = Z j
   peak : w.point (Z 31) = z + top
 
@@ -935,19 +719,19 @@ theorem stored_else {r : Row} {stores : Int → Prop} {A : Nat → V} {S : Int �
   rw [dite_eq_right none, ite_eq_right free]
 
 -- What an instruction does to a frame.
-structure Effect (w : World V B I) (c : Contract) (r : Row) (A Z : Nat → V) (z : Int) (S S' : Int → Option V) (O U : Nat → Bool) : Prop where
+structure Effect (w : World V B I) (c : Contract) (r : Row) (A Z : Nat → V) (z : Int) (S S' : Int → Option V) (O : Nat → Bool) : Prop where
   held : ∀ j, has bankRegs j = true → (Row.held r).testBit j = true → A j = Z j ∧ O j = true
   saved : ∀ j, has bankRegs j = true → (Row.saved r).testBit j = true → S' (z + c.home j) = some (Z j)
-  points : ∀ q, q = r.made ∨ Row.pointers r q ∧ (∀ n, n < 32 → q.testBit n = true → has r.writes n = false) → Points w A O U z q
+  points : ∀ q, q = r.made ∨ Row.pointers r q ∧ (∀ n, n < 32 → q.testBit n = true → has r.writes n = false) → Points w A O z q
   still : ∀ j, has c.keeps j = true → has savedRegs j = false → A j = Z j
   peak : w.point (Z 31) = z + top
   above : ∀ x v, z + top ≤ x → S x = some v → S' x = some v
 
-theorem effect {c : Contract} {r : Row} {A Z y : Nat → V} {z p : Int} {S : Int → Option V} {O U : Nat → Bool} {stores : Int → Prop}
-    (a : Acts r c) (l : leavesOk r c = true) (h : Anchored w c r A Z z S O U) (known : r.base = 0 ∧ r.made = 0 ∧ r.moves = 0 ∨ Known w r z p y stores)
+theorem effect {c : Contract} {r : Row} {A Z y : Nat → V} {z p : Int} {S : Int → Option V} {O : Nat → Bool} {stores : Int → Prop}
+    (a : Acts r c) (l : leavesOk r c = true) (h : Anchored w c r A Z z S O) (known : r.base = 0 ∧ r.made = 0 ∧ r.moves = 0 ∨ Known w r z p y stores)
     (calm : r.base = 0 → ∀ x, S x ≠ none → ¬ hits stores x) :
     Effect w c r (over r.writes (fun j => (found r S p j).getD (y j)) A) Z z S (stored r stores A S p)
-      (fun j => if has r.writes j = true then (found r S p j).isSome else O j) (fun j => !has r.writes j && U j) := by
+      (fun j => if has r.writes j = true then (found r S p j).isSome else O j) := by
   have still : ∀ {j}, r.moves = 0 → ¬ Row.moved r j := by
     intro j e m; unfold Row.moved at m; rw [e, Nat.zero_testBit, Nat.zero_testBit] at m; rcases m with m | m <;> cases m
   have moves : ∀ {o j}, Moves r o j → Row.moved r j := fun m => m.2.elim (fun x => .inl x.2) (fun x => .inr x.2)
@@ -1024,12 +808,11 @@ theorem effect {c : Contract} {r : Row} {A Z y : Nat → V} {z p : Int} {S : Int
         unfold found
         rw [ite_eq_right (fun f => m.2 f.1 (moves f)), ite_eq_right (fun f => m.2 f.1 (moves f))]
       rw [over_in m.1, this]
-      exact ⟨k.made n l x, fun _ => by dsimp only; rw [ite_eq_left m.1, this]; rfl, by dsimp only; rw [m.1]; rfl⟩
+      exact ⟨k.made n l x, fun _ => by dsimp only; rw [ite_eq_left m.1, this]; rfl⟩
     · have same : (fun j => if has r.writes j = true then (found r S p j).isSome else O j) n = O n := by
         dsimp only; rw [free n l x]; exact ite_eq_right Bool.false_ne_true
       rw [over_out (free n l x), same]
-      obtain ⟨a, b, u⟩ := h.points q e n l x
-      exact ⟨a, b, by dsimp only; rw [u, Bool.and_false]⟩
+      exact h.points q e n l x
   · intro j k s
     unfold leavesOk at l
     have : has (c.keeps &&& ~~~savedRegs &&& r.writes) j = false := by rw [beq_iff_eq.mp l, has_zero]
@@ -1057,11 +840,11 @@ theorem effect {c : Contract} {r : Row} {A Z y : Nat → V} {z p : Int} {S : Int
 -- What must hold of the frame at row q for the function of contract c to go on there after a call, with the registers a it
 -- had then of those in `keeps`: what the callee may use for itself lies below s.
 structure Back (w : World V B I) (S : Int → Option V) (s : Int) (c : Contract) (q : Row) (keeps : Mask) (a Z : Nat → V) (z : Int)
-    (o u : Nat → Bool) : Prop where
+    (o : Nat → Bool) : Prop where
   held : ∀ j, has bankRegs j = true → q.bank.testBit j = true → has keeps j = true ∧ a j = Z j ∧ o j = true
   saved : ∀ j, has bankRegs j = true → q.bank.testBit (j + 10) = true →
     s ≤ z + c.home j ∧ w.point (a 31) ≤ z + c.home j ∧ S (z + c.home j) = some (Z j)
-  points : ∀ p, Row.pointers q p → Points w a o u z p ∧ ∀ n, n < 32 → p.testBit n = true → has keeps n = true ∧ has savedRegs n = true
+  points : ∀ p, Row.pointers q p → Points w a o z p ∧ ∀ n, n < 32 → p.testBit n = true → has keeps n = true ∧ has savedRegs n = true
 
 -- What the function of contract g, entered with the registers Z, owes to who called it, which had the registers a. For x29 its
 -- word is taken.
@@ -1077,10 +860,10 @@ def Paid (t : Table) (g : Nat) (A Z : Nat → V) : Prop :=
 -- or above.
 inductive Linked (t : Table) (w : World V B I) (S : Int → Option V) : Nat → (Nat → V) → Int → List (Frame V) → Prop where
   | nil {g : Nat} {Z : Nat → V} {s : Int} : Linked t w S g Z s []
-  | outside {g h : Nat} {Z Z' a : Nat → V} {s s' : Int} {x : Bool} {o u : Nat → Bool} {rest : List (Frame V)} :
-      Pays t g savedRegs Z a → Z 31 = a 31 → (rest = [] ∨ Under ((Table.contract t) h).keeps savedRegs) → (∀ j, has savedRegs j = true → j ≠ 29 → a j = Z' j) → s ≤ s' → w.point (a 31) ≤ s' →
-      Linked t w S h Z' s' rest → Linked t w S g Z s (⟨.outside h, a, x, o, u⟩ :: rest)
-  | row {g k : Nat} {Z Z' a : Nat → V} {z s s' : Int} {x : Bool} {o u : Nat → Bool} {rest : List (Frame V)} :
+  | outside {g h : Nat} {Z Z' a : Nat → V} {s s' : Int} {o : Nat → Bool} {rest : List (Frame V)} :
+      Pays t g carriedRegs Z a → Z 31 = a 31 → (rest = [] ∨ Under ((Table.contract t) h).keeps savedRegs) → (∀ j, has savedRegs j = true → j ≠ 29 → a j = Z' j) → s ≤ s' → w.point (a 31) ≤ s' →
+      Linked t w S h Z' s' rest → Linked t w S g Z s (⟨.outside h, a, o, Z'⟩ :: rest)
+  | row {g k : Nat} {Z Z' a : Nat → V} {z s s' : Int} {o : Nat → Bool} {rest : List (Frame V)} :
       t.rows[k]? = some ((Table.row t) k) → ((Table.row t) k).owner ≠ 0 →
       Pays t g (owed t (.row k)) Z a → Z 31 = a 31 → has (owed t (.row k)) 31 = true → w.point (Z' 31) = z + top →
       (((Table.contract t) ((Table.row t) k).callee).never = 1 ∨
@@ -1089,13 +872,13 @@ inductive Linked (t : Table) (w : World V B I) (S : Int → Option V) : Nat → 
       (((Table.contract t) ((Table.row t) k).callee).quiet = 1 → ((Table.contract t) g).quiet = 1) →
       (((Table.contract t) ((Table.row t) k).owner).quiet = 1 → ((Table.contract t) g).quiet = 1) →
       (((Table.contract t) ((Table.row t) k).callee).never = 1 ∨
-        ((Table.row t) ((Table.row t) k).next).owner = ((Table.row t) k).owner ∧ Back w S s ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) ((Table.row t) k).next) (owed t (.row k)) a Z' z o u) →
-      (((Table.contract t) ((Table.row t) k).callee).quiet = 1 ∨ ((Table.row t) k).other = nowhere ∨ ((Table.row t) ((Table.row t) k).other).owner = ((Table.row t) k).owner ∧ Back w S s ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) ((Table.row t) k).other) (owed t (.row k)) a Z' z o u) →
+        ((Table.row t) ((Table.row t) k).next).owner = ((Table.row t) k).owner ∧ Back w S s ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) ((Table.row t) k).next) (owed t (.row k)) a Z' z o) →
+      (((Table.contract t) ((Table.row t) k).callee).quiet = 1 ∨ ((Table.row t) k).other = nowhere ∨ ((Table.row t) ((Table.row t) k).other).owner = ((Table.row t) k).owner ∧ Back w S s ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) ((Table.row t) k).other) (owed t (.row k)) a Z' z o) →
       s ≤ s' → w.point (a 31) ≤ s' → z + top ≤ s' →
-      Linked t w S ((Table.row t) k).owner Z' s' rest → Linked t w S g Z s (⟨.row k, a, x, o, u⟩ :: rest)
+      Linked t w S ((Table.row t) k).owner Z' s' rest → Linked t w S g Z s (⟨.row k, a, o, Z'⟩ :: rest)
 
-theorem Back.move {S S' : Int → Option V} {s s' : Int} {c : Contract} {q : Row} {keeps : Mask} {a Z : Nat → V} {z : Int} {o u : Nat → Bool}
-    (h : Back w S s c q keeps a Z z o u) (m : ∀ x v, s ≤ x → S x = some v → S' x = some v ∧ s' ≤ x) : Back w S' s' c q keeps a Z z o u :=
+theorem Back.move {S S' : Int → Option V} {s s' : Int} {c : Contract} {q : Row} {keeps : Mask} {a Z : Nat → V} {z : Int} {o : Nat → Bool}
+    (h : Back w S s c q keeps a Z z o) (m : ∀ x v, s ≤ x → S x = some v → S' x = some v ∧ s' ≤ x) : Back w S' s' c q keeps a Z z o :=
   ⟨h.held, fun j b x => by
     obtain ⟨a, b, c⟩ := h.saved j b x
     obtain ⟨d, e⟩ := m _ _ a c
@@ -1106,11 +889,11 @@ theorem Linked.move {S S' : Int → Option V} {g : Nat} {Z : Nat → V} {s : Int
     ∀ {s' : Int}, (∀ x v, s ≤ x → S x = some v → S' x = some v ∧ s' ≤ x) → Linked t w S' g Z s' fs := by
   induction h with
   | nil => intro _ _; exact .nil
-  | @outside g h Z Z' a s s1 x o v rest pays sp keep same l u _ ih =>
+  | @outside g h Z Z' a s s1 o rest pays sp keep same l u _ ih =>
     intro s' m
     exact .outside (s' := max s1 s') pays sp keep same (Int.le_max_right _ _) (Int.le_trans u (Int.le_max_left _ _))
       (ih (fun x v l' e => ⟨(m x v (Int.le_trans l l') e).1, Int.max_le.mpr ⟨l', (m x v (Int.le_trans l l') e).2⟩⟩))
-  | @row g k Z Z' a z s s1 x o v rest here real pays sp keep high still never calm up next other l u d _ ih =>
+  | @row g k Z Z' a z s s1 o rest here real pays sp keep high still never calm up next other l u d _ ih =>
     intro s' m
     exact .row (s' := max s1 s') here real pays sp keep high still never calm up (next.imp id (fun n => ⟨n.1, n.2.move m⟩)) (other.imp id (·.imp id (fun n => ⟨n.1, n.2.move m⟩))) (Int.le_max_right _ _)
       (Int.le_trans u (Int.le_max_left _ _)) (Int.le_trans d (Int.le_max_left _ _))
@@ -1138,20 +921,20 @@ theorem Linked.paid {S : Int → Option V} {g : Nat} {A Z : Nat → V} {s : Int}
 
 -- What holds of the frames of the Arm program at every step.
 inductive Sound (t : Table) (w : World V B I) : Arm V B → Prop where
-  | run {k : Nat} {A Z : Nat → V} {loose : Bool} {m : Int → B} {as : List (Frame V)} {O U : Nat → Bool} {S : Int → Option V} {z s : Int} :
-      t.rows[k]? = some ((Table.row t) k) → ((Table.row t) k).owner ≠ 0 → Anchored w ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) k) A Z z S O U →
-      z + top ≤ s → Linked t w S ((Table.row t) k).owner Z s as → Sound t w ⟨.run k, A, loose, m, as, O, U, S⟩
-  | outside {g : Nat} {A Z : Nat → V} {loose : Bool} {m : Int → B} {as : List (Frame V)} {O U : Nat → Bool} {S : Int → Option V} {s : Int} :
+  | run {k : Nat} {A Z : Nat → V} {m : Int → B} {as : List (Frame V)} {O : Nat → Bool} {S : Int → Option V} {z s : Int} :
+      t.rows[k]? = some ((Table.row t) k) → ((Table.row t) k).owner ≠ 0 → Anchored w ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) k) A Z z S O →
+      z + top ≤ s → Linked t w S ((Table.row t) k).owner Z s as → Sound t w ⟨.run k, A, m, as, O, S, Z⟩
+  | outside {g : Nat} {A Z : Nat → V} {m : Int → B} {as : List (Frame V)} {O : Nat → Bool} {S : Int → Option V} {s : Int} :
       (∀ j, has savedRegs j = true → j ≠ 29 → A j = Z j) → (as = [] ∨ Under ((Table.contract t) g).keeps savedRegs) → Linked t w S g Z s as →
-      Sound t w ⟨.outside g, A, loose, m, as, O, U, S⟩
-  | unwind {q g : Nat} {brings : Option (Nat → V)} {loose : Bool} {A Z : Nat → V} {m : Int → B} {as : List (Frame V)} {O U : Nat → Bool} {S : Int → Option V} {s : Int} :
-      ((Table.contract t) g).quiet ≠ 1 → Linked t w S g Z s as → Sound t w ⟨.unwind q brings, A, loose, m, as, O, U, S⟩
-  | seek {q h k : Nat} {brings : Option (Nat → V)} {loose x : Bool} {A Z' a : Nat → V} {m : Int → B} {rest : List (Frame V)} {O U o u : Nat → Bool} {S : Int → Option V}
+      Sound t w ⟨.outside g, A, m, as, O, S, Z⟩
+  | unwind {q g : Nat} {brings : Option (Nat → V)} {A Z : Nat → V} {m : Int → B} {as : List (Frame V)} {O : Nat → Bool} {S : Int → Option V} {s : Int} :
+      ((Table.contract t) g).quiet ≠ 1 → Linked t w S g Z s as → Sound t w ⟨.unwind q brings, A, m, as, O, S, Z⟩
+  | seek {q h k : Nat} {brings : Option (Nat → V)} {A Z' a : Nat → V} {m : Int → B} {rest : List (Frame V)} {O o : Nat → Bool} {S : Int → Option V}
       {z s lo : Int} :
       ((Table.row t) k).owner ≠ 0 → ((Table.contract t) ((Table.row t) k).owner).quiet ≠ 1 → has (owed t (.row k)) 31 = true → w.point (Z' 31) = z + top →
-      (h = nowhere ∨ ((Table.row t) h).owner = ((Table.row t) k).owner ∧ Back w S lo ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) h) (owed t (.row k)) a Z' z o u) →
+      (h = nowhere ∨ ((Table.row t) h).owner = ((Table.row t) k).owner ∧ Back w S lo ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) h) (owed t (.row k)) a Z' z o) →
       w.point (a 31) ≤ s → z + top ≤ s → Linked t w S ((Table.row t) k).owner Z' s rest →
-      Sound t w ⟨.seek q brings h, A, loose, m, ⟨.row k, a, x, o, u⟩ :: rest, O, U, S⟩
+      Sound t w ⟨.seek q brings h, A, m, ⟨.row k, a, o, Z'⟩ :: rest, O, S, Z'⟩
 
 def Safe (t : Table) (w : World V B I) : Out (Arm V B) V B W → Prop
   | .next a _ => Sound t w a
@@ -1198,14 +981,14 @@ theorem led {r q : Row} {made lost held saved : Nat} (h : leads r q made lost he
   · rw [e]; exact (one u).imp id (fun x => x.imp id (fun x => ⟨.inr (.inr (.inl x.1)), x.2⟩))
   · rw [e]; exact (one v).imp id (fun x => x.imp id (fun x => ⟨.inr (.inr (.inr x.1)), x.2⟩))
 
-theorem points_zero {A : Nat → V} {O U : Nat → Bool} {z : Int} : Points w A O U z 0 := fun n _ x => by rw [Nat.zero_testBit] at x; cases x
+theorem points_zero {A : Nat → V} {O : Nat → Bool} {z : Int} : Points w A O z 0 := fun n _ x => by rw [Nat.zero_testBit] at x; cases x
 
 theorem held_lt (r : Row) : Row.held r < 18446744073709551616 := or_lt (and_lt (nt_lt _)) (and_lt (word_lt _))
 theorem saved_lt (r : Row) : Row.saved r < 18446744073709551616 := or_lt (second_lt _) (and_lt (nt_lt _))
 
 -- Going on in the same activation at a row the certificate says follows.
-theorem on {c : Contract} {r q : Row} {A Z : Nat → V} {z : Int} {S S' : Int → Option V} {O U : Nat → Bool} (e : Effect w c r A Z z S S' O U)
-    (h : leads r q r.made (word64 r.writes) (Row.held r) (Row.saved r) = true) : Anchored w c q A Z z S' O U := by
+theorem on {c : Contract} {r q : Row} {A Z : Nat → V} {z : Int} {S S' : Int → Option V} {O : Nat → Bool} (e : Effect w c r A Z z S S' O)
+    (h : leads r q r.made (word64 r.writes) (Row.held r) (Row.saved r) = true) : Anchored w c q A Z z S' O := by
   have l := led h (held_lt r) (saved_lt r)
   refine ⟨fun j b x => e.held j b (l.held j b x), fun j b x => e.saved j b (l.saved j b x), fun p m => ?_, e.still, e.peak⟩
   rcases l.points p m with x | x | ⟨x, y⟩
@@ -1217,10 +1000,10 @@ theorem on {c : Contract} {r q : Row} {A Z : Nat → V} {z : Int} {S S' : Int �
     exact Bool.not_eq_true _ ▸ this
 
 -- Suspending an activation at a call.
-theorem back {c : Contract} {r q : Row} {A Z : Nat → V} {z s : Int} {S S' : Int → Option V} {O U : Nat → Bool} {keeps : Mask}
-    (e : Effect w c r A Z z S S' O U) (below : ∀ j, has bankRegs j = true → (Row.saved r).testBit j = true → w.point (A 31) ≤ z + c.home j)
+theorem back {c : Contract} {r q : Row} {A Z : Nat → V} {z s : Int} {S S' : Int → Option V} {O : Nat → Bool} {keeps : Mask}
+    (e : Effect w c r A Z z S S' O) (below : ∀ j, has bankRegs j = true → (Row.saved r).testBit j = true → w.point (A 31) ≤ z + c.home j)
     (h : leads r q 0 (word64 r.writes ||| nt (word64 keeps &&& word64 savedRegs)) (Row.held r &&& word64 keeps) (Row.saved r) = true) (l : s = w.point (A 31)) :
-    Back w S' s c q keeps A Z z O U := by
+    Back w S' s c q keeps A Z z O := by
   have led := led h (and_lt (word_lt _)) (saved_lt r)
   refine ⟨fun j b x => ?_, fun j b x => ?_, fun p m => ?_⟩
   · have := led.held j b x
@@ -1311,10 +1094,10 @@ theorem framed {r next other : Row} {own callee : Contract} (h : (frameTests r n
     · exact .inr ⟨x, h5''.resolve_left fun y => y.elim (· e) fun z => absurd (x.symm.trans z) (by decide)⟩
     · exact .inl (h5'.resolve_left fun y => y.elim (· e) fun z => absurd (x.symm.trans z) (by decide))
 
-theorem known_of {w : World V B I} (placed : Placed t w) {k : Nat} {r : Row} {c : Contract} (here : t.rows[k]? = some r) (own : t.contracts[r.owner]? = some c)
-    (ok : knownOk r = true) {A Z : Nat → V} {v : Option (Nat → V)} {z : Int} {S : Int → Option V} {O U : Nat → Bool} (h : Anchored w c r A Z z S O U) (m : Int → B) (i : I)
-    (fits : ¬ ∃ zero, Origin w r (lax v (blank t r.owner O U) A) zero ∧ ¬ Fits r zero) :
-    let f := w.pick r.reads (lax v (blank t r.owner O U) A)
+theorem known_of {w : World V B I} (placed : Placed t w) {k : Nat} {r : Row} {c : Contract} (here : t.rows[k]? = some r)
+    (ok : knownOk r = true) {A Z : Nat → V} {z : Int} {S : Int → Option V} {O : Nat → Bool} (h : Anchored w c r A Z z S O) (m : Int → B) (i : I)
+    (fits : ¬ ∃ zero, Origin w r A zero ∧ ¬ Fits r zero) :
+    let f := w.pick r.reads A
     Known w r z (w.place k f m i) (w.arm k f m i).regs (w.stores k f m i) := by
   intro f
   unfold knownOk at ok
@@ -1341,43 +1124,35 @@ theorem known_of {w : World V B I} (placed : Placed t w) {k : Nat} {r : Row} {c 
     · exact .inr (.inr (.inl e))
     · exact .inr (.inr (.inr e))
   have base := h.points _ pointer n l x
-  have clear : blank t r.owner O U n = false := by
-    unfold blank undefined
-    rw [own, base.2.2]
-    dsimp only
-    cases b : has bankRegs n with
-    | false => rfl
-    | true => rw [base.2.1 b, Bool.and_false]; rfl
-  have there : lax v (blank t r.owner O U) A n = A n := by
-    unfold lax
-    split
-    · rfl
-    · rw [clear]; rfl
-  have origin : Origin w r (lax v (blank t r.owner O U) A) z :=
-    ⟨n, l, x, by rw [there, base.1]; omega⟩
+  have origin : Origin w r A z :=
+    ⟨n, l, x, by rw [base.1]; omega⟩
   have fits : Fits r z := Classical.byContradiction fun no => fits ⟨z, origin, no⟩
   have q := placed.2 k r here _ m i z origin fits
   exact ⟨low, high, q.1, fun x s => (q.2.1 x s).2, q.2.2⟩
 
 -- Returning with what the function owes.
-theorem return_fine (f : Facts t) {g : Nat} {vowed : Mask} {left : Option (Nat → V)} {says : Option W} {s : Arm V B} {regs Z : Nat → V} {lo : Int}
+theorem return_fine (f : Facts t) {g : Nat} {vowed : Mask} {says : Option W} {s : Arm V B} {regs Z : Nat → V} {lo : Int}
     (link : Linked t w s.saves g Z lo s.stack) (ends : ((Table.contract t) g).never ≠ 1) (same : Paid t g regs Z) :
-    Safe t w (armReturn t w vowed left says s regs) := by
-  obtain ⟨mode, _, loose, m, as, own, U, S⟩ := s
+    Safe t w (armReturn t w vowed says s regs) := by
+  obtain ⟨mode, _, m, as, own, S, _⟩ := s
   dsimp only at link
   unfold armReturn
   dsimp only
   cases link with
   | nil => trivial
   | outside pays sp keep inner l u rest =>
-    rename_i h Z' a s' x o v rest'
+    rename_i h Z' a s' o rest'
     refine fine_unless fun framed => ?_
     have back := Linked.paid (.outside pays sp keep inner l u rest) ends same (fun x => Classical.not_not.mp framed (by rw [has_or, x]; rfl))
     refine .outside (Z := Z') (s := s') (fun j b n => ?_) keep (rest.move fun x v l' e => ⟨?_, l'⟩)
-    · rw [back j b]; exact inner j b n
-    · rw [above_at (by rw [back 31 (show has savedRegs 31 = true by decide)]; exact Int.le_trans u l')]; exact e
+    · cases hj : has bankRegs j with
+      | true => rw [over_in hj]; exact inner j b n
+      | false =>
+        have c := (saved_cases b).resolve_right (by rw [hj]; exact Bool.false_ne_true)
+        rw [over_out hj, back j c]; exact inner j b n
+    · rw [above_at (by rw [back 31 (show has carriedRegs 31 = true by decide)]; exact Int.le_trans u l')]; exact e
   | row here real pays sp keep high still never calm up next other l u d rest =>
-    rename_i k Z' a z s' x o v rest'
+    rename_i k Z' a z s' o rest'
     refine fine_unless fun framed => ?_
     have back := Linked.paid (.row here real pays sp keep high still never calm up next other l u d rest) ends same (fun x => Classical.not_not.mp framed (by rw [has_or, x]; rfl))
     dsimp only
@@ -1399,10 +1174,7 @@ theorem return_fine (f : Facts t) {g : Nat} {vowed : Mask} {left : Option (Nat �
     · obtain ⟨p, keep⟩ := next.points p m
       obtain ⟨keep, saved⟩ := keep n l' b
       rw [over_out (plain saved), back n keep]
-      refine ⟨(p n l' b).1, fun k => by rw [(p n l' b).2.1 k]; rfl, ?_⟩
-      cases e : after t ((Table.row t) k) _ v n with
-      | false => rfl
-      | true => rw [volatile_saved ((after_of fit.callee).mp e).1] at saved; cases saved
+      exact ⟨(p n l' b).1, fun k => by rw [(p n l' b).2 k]; rfl⟩
     · rw [owner] at k'
       obtain ⟨keep, e⟩ := still j k' s
       cases z : has frameRegs j with
@@ -1412,15 +1184,14 @@ theorem return_fine (f : Facts t) {g : Nat} {vowed : Mask} {left : Option (Nat �
       exact rest.move fun x v l' e => ⟨by rw [above_at (by rw [back 31 keep]; exact Int.le_trans u l')]; exact e, l'⟩
 
 -- Entering a function: s.regs are the registers it finds.
-theorem enter_fine (f : Facts t) {g : Nat} {ptr loose known : Bool} {left : Option (Nat → V)} {says : Option W} {s : Arm V B}
-    (direct : ptr = false → t.contracts[g]? = some ((Table.contract t) g))
+theorem enter_fine (f : Facts t) {g : Nat} {ptr known : Bool} {says : Option W} {s : Arm V B}
     (ready : (known = false → ∀ x v, s.saves x = some v → w.point (s.regs 31) ≤ x) →
       (ptr = true → ((Table.contract t) g).part = 0 ∧
         (((Table.contract t) g).never = 1 ∨ ((Table.contract t) g).kind = 2 ∨ Under savedRegs ((Table.contract t) g).keeps)) →
       (((Table.contract t) g).part = 0 ∧ Linked t w (above (w.point (s.regs 31)) s.saves) g s.regs (w.point (s.regs 31)) s.stack) ∨
-      (((Table.contract t) g).part = 1 ∧ ptr = false ∧ ((Table.contract t) g).kind ≠ 2 ∧ ∃ Z z lo, Anchored w ((Table.contract t) g) ((Table.row t) ((Table.contract t) g).entry) s.regs Z z
-        (above (w.point (s.regs 31)) s.saves) s.own s.void ∧ z + top ≤ lo ∧ Linked t w (above (w.point (s.regs 31)) s.saves) g Z lo s.stack)) :
-    Safe t w (armEnter t w g ptr loose known left says s) := by
+      (((Table.contract t) g).part = 1 ∧ ptr = false ∧ ((Table.contract t) g).kind ≠ 2 ∧ ∃ Z z lo, Z = over savedRegs s.initial s.regs ∧ Anchored w ((Table.contract t) g) ((Table.row t) ((Table.contract t) g).entry) s.regs Z z
+        (above (w.point (s.regs 31)) s.saves) s.own ∧ z + top ≤ lo ∧ Linked t w (above (w.point (s.regs 31)) s.saves) g Z lo s.stack)) :
+    Safe t w (armEnter t w g ptr known says s) := by
   unfold armEnter
   cases found : t.contracts[g]? with
   | none => dsimp only; split <;> trivial
@@ -1449,24 +1220,24 @@ theorem enter_fine (f : Facts t) {g : Nat} {ptr loose known : Bool} {left : Opti
       case inr => exact absurd k k2
       unfold bodyOk at body
       simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at body
-      obtain ⟨⟨⟨⟨⟨⟨⟨owner, _⟩, _⟩, free⟩, clear⟩, _⟩, _⟩, fresh⟩ := body
+      obtain ⟨⟨⟨⟨owner, _⟩, _⟩, _⟩, fresh⟩ := body
       have conv : ptr = true → ((Table.contract t) g).part = 0 ∧
           (((Table.contract t) g).never = 1 ∨ ((Table.contract t) g).kind = 2 ∨ Under savedRegs ((Table.contract t) g).keeps) := by
         intro p
         rcases kind with a | a
-        · exact absurd ⟨a, p⟩ bad
+        · exact absurd ⟨by omega, p⟩ bad
         · refine ⟨?_, a.2.2.2.imp id .inr⟩
           have := fresh.resolve_right (fun e => by omega)
           unfold freshOk at this
           simp only [Bool.and_eq_true, beq_iff_eq] at this
           exact this.1.1.1.1.1
-      rcases ready conv with ⟨part, link⟩ | ⟨part, _, _, Z, z, lo, holds, up, link⟩
-      · rw [ite_eq_right (by omega)]
+      rcases ready conv with ⟨part, link⟩ | ⟨part, _, _, Z, z, lo, eq, holds, up, link⟩
+      · rw [ite_eq_right (by omega), ite_eq_right (by omega)]
         have fresh := fresh.resolve_right (fun e => by omega)
         unfold freshOk at fresh
         simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at fresh
         obtain ⟨⟨⟨⟨⟨_, none⟩, a⟩, b⟩, c⟩, d⟩ := fresh
-        have entry : ∀ p, p = 0 ∨ p = entrySp → Points w s.regs (fun _ => true) (unsets ((Table.contract t) g).unset s.void) (w.point (s.regs 31) - top) p := by
+        have entry : ∀ p, p = 0 ∨ p = entrySp → Points w s.regs (fun _ => true) (w.point (s.regs 31) - top) p := by
           intro p e
           rcases e with e | e
           · rw [e]; exact points_zero
@@ -1474,32 +1245,18 @@ theorem enter_fine (f : Facts t) {g : Nat} {ptr loose known : Bool} {left : Opti
             intro n l b
             have : ∀ n, n < 32 → entrySp.testBit n = true → n = 31 := by decide
             rw [this n l b, show entrySp / 4294967296 = top from rfl]
-            exact ⟨by omega, fun e => absurd e (by decide), tame_not tame_unsets (by decide)⟩
+            exact ⟨by omega, fun e => absurd e (by decide)⟩
         refine .run (Z := s.regs) (z := w.point (s.regs 31) - top) (s := w.point (s.regs 31)) here (by rw [owner]; exact nz) ?_ (by omega) (by rw [owner]; exact link)
         rw [owner]
         refine ⟨fun _ _ _ => ⟨rfl, rfl⟩, fun j b x => ?_, fun p m => ?_, fun _ _ _ => rfl, by omega⟩
         · have := second_bit ((Table.row t) ((Table.contract t) g).entry).bank j
           rw [none, x, b, Nat.zero_testBit] at this; cases this
         · rcases m with m | m | m | m <;> rw [m] <;> apply entry <;> assumption
-      · rw [ite_eq_left part]
-        have points : ∀ p, Row.pointers ((Table.row t) ((Table.contract t) g).entry) p → Points w s.regs s.own (unsets ((Table.contract t) g).unset s.void) z p := by
-          intro p m n l b
-          obtain ⟨x, y, u⟩ := holds.points p m n l b
-          refine ⟨x, y, ?_⟩
-          unfold unsets
-          cases e : has ((Table.contract t) g).unset n with
-          | false => rw [u]; exact Bool.and_false _
-          | true =>
-            have one : ((((Table.row t) ((Table.contract t) g).entry).a ||| ((Table.row t) ((Table.contract t) g).entry).b ||| ((Table.row t) ((Table.contract t) g).entry).c |||
-                ((Table.row t) ((Table.contract t) g).entry).d) &&& gpr).testBit n = true := by
-              rw [Nat.testBit_and, gpr_bit n l, Nat.testBit_or, Nat.testBit_or, Nat.testBit_or]
-              rcases m with m | m | m | m <;> rw [← m, b] <;> simp
-            have := and_zero clear one
-            rw [word_bit (by omega), e] at this; cases this
-        exact .run (Z := Z) (z := z) (s := lo) here (by rw [owner]; exact nz) (by rw [owner]; exact ⟨holds.held, holds.saved, points, holds.still, holds.peak⟩) up (by rw [owner]; exact link)
+      · rw [ite_eq_left part, ite_eq_left part, ← eq]
+        exact .run (Z := Z) (z := z) (s := lo) here (by rw [owner]; exact nz) (by rw [owner]; exact holds) up (by rw [owner]; exact link)
 
-theorem below_sp {r : Row} {c : Contract} {A Z : Nat → V} {z : Int} {S : Int → Option V} {O U : Nat → Bool} (h : belowOk r = true) (n : r.base ≠ 0)
-    (known : knownOk r = true) (a : Acts r c) (e : Anchored w c r A Z z S O U) : has r.writes 31 = false ∧
+theorem below_sp {r : Row} {c : Contract} {A Z : Nat → V} {z : Int} {S : Int → Option V} {O : Nat → Bool} (h : belowOk r = true) (n : r.base ≠ 0)
+    (known : knownOk r = true) (a : Acts r c) (e : Anchored w c r A Z z S O) : has r.writes 31 = false ∧
     w.point (A 31) ≤ z + top ∧ ∀ j, has bankRegs j = true → (Row.saved r).testBit j = true → w.point (A 31) ≤ z + c.home j := by
   unfold belowOk at h
   simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at h
@@ -1567,8 +1324,8 @@ theorem pays_pointer (f : Facts t) {g k : Nat} {A : Nat → V} (here : t.rows[k]
   · exact .inr fun j s _ => ⟨rfl, .inl (e j s)⟩
 
 -- One landing pad after another.
-theorem Back.chain {S : Int → Option V} {s : Int} {c : Contract} {q q' : Row} {keeps : Mask} {a Z : Nat → V} {z : Int} {o u : Nat → Bool}
-    (h : Back w S s c q keeps a Z z o u) (l : leads q q' 0 0 (first q.bank) (second q.bank) = true) : Back w S s c q' keeps a Z z o u := by
+theorem Back.chain {S : Int → Option V} {s : Int} {c : Contract} {q q' : Row} {keeps : Mask} {a Z : Nat → V} {z : Int} {o : Nat → Bool}
+    (h : Back w S s c q keeps a Z z o) (l : leads q q' 0 0 (first q.bank) (second q.bank) = true) : Back w S s c q' keeps a Z z o := by
   have l := led l (first_lt _) (second_lt _)
   refine ⟨fun j b x => h.held j b ?_, fun j b x => h.saved j b ?_, fun p m => ?_⟩
   · have := l.held j b x
@@ -1604,8 +1361,8 @@ theorem below_free {r : Row} (h : belowOk r = true) (b : r.base = entrySp) : has
   | false => rfl
   | true => have := and_zero this e; exact absurd this (by decide)
 
-theorem entry_sp {r : Row} {c : Contract} {A Z : Nat → V} {z : Int} {S : Int → Option V} {O U : Nat → Bool} (known : knownOk r = true) (b : r.base = entrySp)
-    (h : Anchored w c r A Z z S O U) : w.point (A 31) = z + top := by
+theorem entry_sp {r : Row} {c : Contract} {A Z : Nat → V} {z : Int} {S : Int → Option V} {O : Nat → Bool} (known : knownOk r = true) (b : r.base = entrySp)
+    (h : Anchored w c r A Z z S O) : w.point (A 31) = z + top := by
   unfold knownOk at known
   simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at known
   have p : Row.pointers r entrySp := by
@@ -1617,7 +1374,7 @@ theorem entry_sp {r : Row} {c : Contract} {A Z : Nat → V} {z : Int} {S : Int �
     · exact .inr (.inr (.inr e))
   exact (h.points _ p 31 (by decide) (by decide)).1
 
-theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound t w a) (u : Input V B I W × Option (Junk V B)) :
+theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound t w a) (u : Input V B I W × Option (Junk B)) :
     Safe t w (armStep t w a u) := by
   obtain ⟨u, v⟩ := u
   cases h with
@@ -1636,7 +1393,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
       dsimp only
       rw [here]
       exact .seek real (fun e => loud (up e)) keep high (other.resolve_left (fun e => loud (calm e))) u d rest
-  | @seek q h k brings loose x A Z' a m rest' O U o v' S z s lo real loud sp high other u d rest =>
+  | @seek q h k brings A Z' a m rest' O o S z s lo real loud sp high other u d rest =>
     unfold armStep
     dsimp only
     by_cases gone : h = nowhere
@@ -1686,9 +1443,9 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
         have a31 : A 31 = a 31 := b31.symm.trans <| same.elim (fun s => s 31 (by decide) sp) (fun s => s.2 31 (.inl (by decide)))
         have plain : ∀ {j}, has savedRegs j = true → has frameRegs j = false := fun b =>
           out_of (within_iff.mp (show within savedRegs (~~~frameRegs) = true by decide)) b
-        have R : ∀ j, has savedRegs j = true → over frameRegs a (over restoredRegs B A) j = B j := by
+        have R : ∀ j, has savedRegs j = true → over frameRegs a B j = B j := by
           intro j b
-          rw [over_out (plain b), over_in (within_iff.mp (show within savedRegs restoredRegs = true by decide) j b)]
+          rw [over_out (plain b)]
         have follow := follows_next follow
         refine .run (Z := Z') (z := z) (s := s) fit.next (by rw [follow.1, owner]; exact real) ⟨?_, ?_, ?_, ?_, high⟩ d ?_
         · intro j b x
@@ -1722,17 +1479,13 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
           rw [above_at (by rw [a31]; exact l)]; exact e
         · intro p m n l b
           have go : Row.pointers ((Table.row t) h) p → B n = a n →
-              w.point (over frameRegs a (over restoredRegs B A) n) = z + (p / 4294967296 : Nat) ∧
-                (has bankRegs n = true → (o n && has (owed t (.row k)) n) = false) ∧
-                (has volatileRegs n && (!has restoredRegs n || U n)) = false := by
+              w.point (over frameRegs a B n) = z + (p / 4294967296 : Nat) ∧
+                (has bankRegs n = true → (o n && has (owed t (.row k)) n) = false) := by
             intro x e
             obtain ⟨this, keep⟩ := back.points p x
             have s := (keep n l b).2
             rw [R n s, e]
-            refine ⟨(this n l b).1, fun k => by rw [(this n l b).2.1 k]; rfl, ?_⟩
-            cases v : has volatileRegs n with
-            | false => rfl
-            | true => rw [volatile_saved v] at s; cases s
+            exact ⟨(this n l b).1, fun k => by rw [(this n l b).2 k]; rfl⟩
           have zero : p ≠ 0 := fun e => by rw [e, Nat.zero_testBit] at b; cases b
           rcases pad.2.1 with h | ⟨bank, h⟩
           · obtain ⟨x, y⟩ := (((led h (and_lt (nt_lt _)) (second_lt _)).points p m).resolve_left zero).resolve_left zero
@@ -1760,11 +1513,11 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
           · exact .inl e
           · exact .inr ⟨by rw [e, owner], back.chain l⟩
   | outside same keep link =>
-    rename_i g A Z loose m as O U S s
+    rename_i g A Z m as O S s
     cases u with
     | go _ _ => trivial
     | stop => trivial
-    | throw m' stores says q v' junk =>
+    | throw m' stores says q v' =>
       unfold armStep
       dsimp only
       cases q : quiet t g with
@@ -1772,7 +1525,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
       | false =>
         rw [ite_eq_right Bool.false_ne_true]
         exact fine_unless fun _ => .unwind (quiet_not q) link
-    | ret m' stores says v' junk =>
+    | ret m' stores says v' =>
       unfold armStep
       dsimp only
       cases e : silent t g with
@@ -1787,7 +1540,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
           exact return_fine f link (silent_never e) (fun j h n => by
             have s : has savedRegs j = true := h.elim (keep j) (·.2)
             rw [over_in s]; exact same j s n)
-    | call m' stores says q v' junk =>
+    | call m' stores says q v' =>
       unfold armStep
       dsimp only
       split
@@ -1797,43 +1550,42 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
       | some h =>
         dsimp only
         refine fine_unless fun _ => ?_
-        refine enter_fine f (fun e => by cases e) (fun low conv => .inl ⟨(conv rfl).1, ?_⟩)
+        refine enter_fine f (fun low conv => .inl ⟨(conv rfl).1, ?_⟩)
         have low := low rfl
         dsimp only at low ⊢
-        refine .outside (s' := max s (w.point (over savedRegs A (over argumentRegs v' junk) 31))) ?_ rfl keep (fun j s n => by rw [over_in s]; exact same j s n)
+        refine .outside (s' := max s (w.point (A 31))) ?_ rfl keep (fun j s n => by rw [over_in s]; exact same j s n)
           (Int.le_max_right _ _) (Int.le_max_right _ _) (link.move fun x v l e => ?_)
         · rcases (conv rfl).2 with e | e | e
           · exact .inl e
-          · exact .inr fun j s _ => ⟨rfl, .inr ⟨e, s⟩⟩
-          · exact .inr fun j s _ => ⟨rfl, .inl (e j s)⟩
+          · exact .inr fun j s _ => ⟨by rw [over_in s, over_in (carried_saved j s)], .inr ⟨e, carried_saved j s⟩⟩
+          · exact .inr fun j s _ => ⟨by rw [over_in s, over_in (carried_saved j s)], .inl (e j (carried_saved j s))⟩
         · have := low x v e
           exact ⟨by rw [above_at this]; exact e, Int.max_le.mpr ⟨l, this⟩⟩
   | run here real holds up link =>
-    rename_i k A Z loose m as O U S z lo
+    rename_i k A Z m as O S z lo
+    unfold armStep
+    dsimp only
+    rw [here]
+    dsimp only
     cases u with
     | stop => trivial
-    | ret _ _ _ _ _ => trivial
-    | call _ _ _ _ _ _ => trivial
-    | throw _ _ _ _ _ _ => trivial
+    | ret _ _ _ _ => trivial
+    | call _ _ _ _ _ => trivial
+    | throw _ _ _ _ _ => trivial
     | go i others =>
       have fit := f.row k _ here real
       have fr := framed (row_cases fit.ok).1
       have inner : ((Table.contract t) ((Table.row t) k).owner).kind ≠ 2 := by
         have := inner_kind fit.ok
         omega
-      unfold armStep
-      dsimp only
-      rw [here]
-      dsimp only
       refine fine_unless fun _ => fine_unless fun _ => fine_unless fun fits => fine_unless fun calm => ?_
-      have e := effect fr.acts fr.leaves holds (fr.known.imp id (fun ok => known_of placed here fit.own ok holds m i fits))
+      have e := effect fr.acts fr.leaves holds (fr.known.imp id (fun ok => known_of placed here ok holds m i fits))
         (fun b x n h => calm ⟨b, x, n, h⟩)
       try dsimp only at e ⊢
       generalize same : over ((Table.row t) k).writes _ A = A' at e ⊢
       have keep : has ((Table.row t) k).writes 31 = false → A' 31 = A 31 := fun h => by rw [← same]; exact over_out h
       generalize stored ((Table.row t) k) _ A S _ = S' at e ⊢
       generalize (fun j => if has ((Table.row t) k).writes j = true then (found ((Table.row t) k) S _ j).isSome else O j) = O' at e ⊢
-      generalize (fun j => !has ((Table.row t) k).writes j && U j) = U' at e ⊢
       generalize w.arm k _ m i = x
       generalize written ((Table.row t) k) v _ x.mem = m'
       have link' : Linked t w S' ((Table.row t) k).owner Z lo as := link.move fun x v l h => ⟨e.above x v (Int.le_trans up l) h, l⟩
@@ -1873,7 +1625,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
         have fl := (row_kind fit.ok).1 k0
         unfold flowOk at fl
         simp only [Bool.and_eq_true] at fl
-        have own : ∀ {n : Row} {l s d o : Mask}, follows ((Table.row t) k) ((Table.contract t) ((Table.row t) k).owner) n l s d o = true → n.owner = ((Table.row t) k).owner := by
+        have own : ∀ {n : Row} {l s d o : Mask}, follows ((Table.row t) k) n l s d o = true → n.owner = ((Table.row t) k).owner := by
           intro n l s d o h
           unfold follows at h
           simp only [Bool.and_eq_true, beq_iff_eq] at h
@@ -1891,7 +1643,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
         have linked : ∀ {g : Nat}, (decide (((Table.row t) k).base ≠ 0) = false → ∀ x v, S' x = some v → w.point (A' 31) ≤ x) → Pays t g (owed t (.row k)) A' A' →
             (((Table.contract t) ((Table.row t) k).callee).never = 1 → ((Table.contract t) g).never = 1) →
             (((Table.contract t) ((Table.row t) k).callee).quiet = 1 → ((Table.contract t) g).quiet = 1) →
-            Linked t w (above (w.point (A' 31)) S') g A' (w.point (A' 31)) (⟨.row k, A', loose, O', U'⟩ :: as) := by
+            Linked t w (above (w.point (A' 31)) S') g A' (w.point (A' 31)) (⟨.row k, A', O', Z⟩ :: as) := by
           intro g low pays never calm
           obtain ⟨more, mine⟩ := sp below low
           have shift : ∀ x v, w.point (A' 31) ≤ x → S' x = some v → above (w.point (A' 31)) S' x = some v ∧ w.point (A' 31) ≤ x :=
@@ -1912,7 +1664,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
             rcases other with n | n | n
             · exact .inl n
             · exact .inr (.inl n)
-            · have ho := co.1.1.1.1.1
+            · have ho := co.1.1.1.1
               unfold handled at ho
               simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at ho
               rcases ho with ho | ho
@@ -1923,11 +1675,11 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
           cases w.resolve x.goes with
           | none => trivial
           | some g =>
-            exact enter_fine f (fun e => by cases e) (fun low conv => .inl ⟨(conv rfl).1,
+            exact enter_fine f (fun low conv => .inl ⟨(conv rfl).1,
               linked low (pays_pointer f here ptr (conv rfl).2) (fun e => by rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.1] at e; cases e)
-                (fun e => by rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.2.2.2.2.2.2.2] at e; cases e)⟩)
-        · exact enter_fine f (fun _ => fit.callee) (fun low _ => .inl ⟨part,
-            linked low (.inr fun j o _ => ⟨rfl, .inl (by rw [ow] at o; exact o)⟩) id id⟩)
+                (fun e => by rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.2.2.2.2.2.2.2.1] at e; cases e)⟩)
+        · exact enter_fine f (fun low _ => .inl ⟨part,
+              linked low (.inr fun j o _ => ⟨rfl, .inl (by rw [ow] at o; exact o)⟩) id id⟩)
       split
       · rename_i k2
         have re := (row_kind fit.ok).2.2.1 k2
@@ -1946,7 +1698,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
         · rename_i ptr
           have loud : ((Table.contract t) ((Table.row t) k).owner).quiet ≠ 1 := fun e => by
             have := fr.quiet (.inr k3) e
-            rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.2.2.2.2.2.2.2] at this; cases this
+            rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.2.2.2.2.2.2.2.1] at this; cases this
           cases w.resolve x.goes with
           | none =>
             dsimp only
@@ -1960,7 +1712,7 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
             obtain ⟨below, keeps, tail⟩ := (fr.tail k3).resolve_left (fun e => lands' (by unfold lands; rw [fit.own]; dsimp only; rw [e.2]; rfl))
             obtain ⟨⟨_, back⟩, b⟩ := tail.resolve_right (fun e => by have := e.1; rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.2.2.2.2.2.2.1] at this; cases this)
             have here := paid back (level b (below_free below b))
-            refine enter_fine f (fun e => by cases e) (fun low conv => .inl ⟨(conv rfl).1, ?_⟩)
+            refine enter_fine f (fun low conv => .inl ⟨(conv rfl).1, ?_⟩)
             refine ((link'.pass (Z' := A') (level b (below_free below b)) (fun e => absurd e ends) (fun e => absurd e loud) ?_).move (sp below low).1)
             have only : ∀ j, has ((Table.contract t) ((Table.row t) k).owner).keeps j = true → has savedRegs j = true := fun j h => by
               have := keeps j h
@@ -1977,16 +1729,17 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
             · omega
             · exact n
             · exact absurd n ptr
-          refine enter_fine f (fun _ => fit.callee) (fun low _ => ?_)
+          refine enter_fine f (fun low _ => ?_)
           rcases tail with ⟨⟨part, back⟩, b⟩ | ⟨part, entry, saves, homes, l⟩
           · have here := paid back (level b (below_free below b))
-            refine .inl ⟨part, (link'.pass (Z' := A') (level b (below_free below b)) never (fr.quiet (.inr k3)) (.inr fun j h n => ?_)).move (sp below low).1⟩
+            refine .inl ⟨part, (link'.pass (Z' := A') (level b (below_free below b)) never
+              (fr.quiet (.inr k3)) (.inr fun j h n => ?_)).move (sp below low).1⟩
             exact ⟨here j h n, .inl (keeps j (h.resolve_right fun h => inner h.1))⟩
           · have h := on e l
             obtain ⟨more, mine⟩ := sp below low
             -- of what a call may change the callee keeps what this function leaves
             have z31 : over savedRegs Z A' 31 = Z 31 := over_in (by decide)
-            refine .inr ⟨part, rfl, ?_, over savedRegs Z A', z, lo, ⟨fun j b x => ?_, fun j b x => ?_, fun p m => ?_, fun j _ s => ?_, by rw [z31]; exact h.peak⟩, up,
+            refine .inr ⟨part, rfl, ?_, over savedRegs Z A', z, lo, rfl, ⟨fun j b x => ?_, fun j b x => ?_, fun p m => ?_, fun j _ s => ?_, by rw [z31]; exact h.peak⟩, up,
               (link'.pass (Z' := over savedRegs Z A') z31 never (fr.quiet (.inr k3)) (.inr fun j h' n => ⟨?_, .inl (keeps j (h'.resolve_right fun h => inner h.1))⟩)).move fun x v l h => ⟨(more x v l h).1, l⟩⟩
             · intro k2
               rcases cases_of f fit.callee with ⟨_, _, _, a⟩ | a
@@ -2008,24 +1761,24 @@ theorem frames_step (f : Facts t) (placed : Placed t w) {a : Arm V B} (h : Sound
       trivial
 
 -- What a function has given back where its base is sp at the entry.
-theorem settled (f : Facts t) (placed : Placed t w) {k : Nat} {A Z : Nat → V} {v : Option (Nat → V)} {m : Int → B} {i : I} {z : Int} {S : Int → Option V}
-    {O U : Nat → Bool} (here : t.rows[k]? = some ((Table.row t) k)) (real : ((Table.row t) k).owner ≠ 0)
-    (holds : Anchored w ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) k) A Z z S O U)
-    (fits : ¬ ∃ zero, Origin w ((Table.row t) k) (lax v (blank t ((Table.row t) k).owner O U) A) zero ∧ ¬ Fits ((Table.row t) k) zero)
-    (calm : ¬ (((Table.row t) k).base = 0 ∧ ∃ a, S a ≠ none ∧ hits (w.stores k (w.pick ((Table.row t) k).reads (lax v (blank t ((Table.row t) k).owner O U) A)) m i) a))
+theorem settled (f : Facts t) (placed : Placed t w) {k : Nat} {A Z : Nat → V} {m : Int → B} {i : I} {z : Int} {S : Int → Option V}
+    {O : Nat → Bool} (here : t.rows[k]? = some ((Table.row t) k)) (real : ((Table.row t) k).owner ≠ 0)
+    (holds : Anchored w ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) k) A Z z S O)
+    (fits : ¬ ∃ zero, Origin w ((Table.row t) k) A zero ∧ ¬ Fits ((Table.row t) k) zero)
+    (calm : ¬ (((Table.row t) k).base = 0 ∧ ∃ a, S a ≠ none ∧ hits (w.stores k (w.pick ((Table.row t) k).reads A) m i) a))
     (b : ((Table.row t) k).base = entrySp) (free : has ((Table.row t) k).writes 31 = false)
     (held : ∀ j, has bankRegs j = true → has ((Table.contract t) ((Table.row t) k).owner).keeps j = true → (Row.held ((Table.row t) k)).testBit j = true) :
     Paid t ((Table.row t) k).owner (over ((Table.row t) k).writes (fun j =>
-      (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads (lax v (blank t ((Table.row t) k).owner O U) A)) m i) j).getD
-        ((w.arm k (w.pick ((Table.row t) k).reads (lax v (blank t ((Table.row t) k).owner O U) A)) m i).regs j)) A) Z ∧
+      (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads A) m i) j).getD
+        ((w.arm k (w.pick ((Table.row t) k).reads A) m i).regs j)) A) Z ∧
       over ((Table.row t) k).writes (fun j =>
-      (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads (lax v (blank t ((Table.row t) k).owner O U) A)) m i) j).getD
-        ((w.arm k (w.pick ((Table.row t) k).reads (lax v (blank t ((Table.row t) k).owner O U) A)) m i).regs j)) A 31 = Z 31 := by
+      (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads A) m i) j).getD
+        ((w.arm k (w.pick ((Table.row t) k).reads A) m i).regs j)) A 31 = Z 31 := by
   have fit := f.row k _ here real
   have fr := framed (row_cases fit.ok).1
   have inner := inner_kind fit.ok
   have known := fr.known.resolve_left (fun e => by have := e.1; rw [b] at this; exact absurd this (by decide))
-  have e := effect fr.acts fr.leaves holds (.inr (known_of placed here fit.own known holds m i fits)) (fun b x n h => calm ⟨b, x, n, h⟩)
+  have e := effect fr.acts fr.leaves holds (.inr (known_of placed here known holds m i fits)) (fun b x n h => calm ⟨b, x, n, h⟩)
   have level : ∀ i' : Nat → V, over ((Table.row t) k).writes i' A 31 = Z 31 := fun i' => by
     rw [over_out free]; exact placed.1 _ _ ((entry_sp known b holds).trans holds.peak.symm)
   refine ⟨fun j h n => ?_, level _⟩
@@ -2040,35 +1793,27 @@ theorem settled (f : Facts t) (placed : Placed t w) {k : Nat} {A Z : Nat → V} 
     · exact (e.held j b (held j b h)).1
 
 theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B} (rel : Rel t c a)
-    (placed : Placed t w) (sound : Sound t w a) (u : Input V B I W) (g : Junk V B) (told : Told t w c u (cStep t w c u) g) : Match t (cStep t w c u) (armStep t w a (u, some g)) := by
+    (placed : Placed t w) (sound : Sound t w a) (u : Input V B I W) (g : Junk B) (told : Told t w c u g) : Match t (cStep t w c u) (armStep t w a (u, some g)) := by
   cases rel with
   | unwind same frames =>
     cases frames with
     | nil => exact rfl
     | outside r sub never rest =>
-      rename_i q brings L X A loose n m R p O U S n' R' h l a x y i o i' u' cs as
-      have shown : g.shown = X := told.shown _ _ rfl
+      have seen : Agree shownRegs _ _ := fun j h => same.1 j (within_iff.mp (show within shownRegs resumedRegs = true by decide) j h)
       unfold cStep armStep
       dsimp only
-      refine match_unless fun _ => ⟨?_, .outside (fun j h => ?_) sub never rest⟩
-      · rw [pick_eq (g := lax ((some g).map Junk.shown) U A) fun j h => ?_]
-        show X j = lax (some g.shown) U A j
-        rw [lax_some, shown]
-        cases u : U j with
-        | true => rfl
-        | false => exact (same.2.1 j h).resolve_left (by rw [u]; exact Bool.false_ne_true)
-      · rw [over_out (out_of carried_plain h)]
-        exact (same.2.1 j (within_iff.mp (show within carriedRegs shownRegs = true by decide) j h)).resolve_left
-          (by rw [tame_not same.1 (carried_saved j h)]; exact Bool.false_ne_true)
-    | row here real quiet outs go res handler owes rest =>
+      refine match_unless fun _ => ⟨by rw [pick_eq seen], .outside (fun j h => ?_) sub never rest⟩
+      rw [over_out (out_of carried_plain h)]
+      exact seen j (within_iff.mp (show within carriedRegs shownRegs = true by decide) j h)
+    | row here real outs go res handler owes copies rest =>
       unfold cStep armStep
       dsimp only
       rw [here]
-      exact ⟨rfl, .seek same (.row here real quiet outs go res handler owes rest) handler⟩
+      exact ⟨rfl, .seek same (.row here real outs go res handler owes copies rest) handler⟩
   | seek same frames handler =>
-    rename_i q h k brings l a L X A loose n x y i o i' u' m cs as R p O U S
+    rename_i q h k brings l a L X A n i o m cs as R p O S D Z
     cases frames with
-    | row here real quiet outs go res handler' owes rest =>
+    | row here real outs go res handler' owes copies rest =>
       rename_i n' R' E' p'
       unfold cStep armStep
       dsimp only
@@ -2076,19 +1821,6 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
       · rw [ite_eq_left gone, ite_eq_left gone]; exact ⟨rfl, .unwind same rest⟩
       · rw [ite_eq_right gone, ite_eq_right gone]
         obtain ⟨loc, keeps, kind, owner⟩ := handler.resolve_left gone
-        have mine : ∀ {j}, has (Table.vague t h) j = true → undefined t ((Table.row t) k).owner o j = true ∧ has (owed t (.row k)) j = true := by
-          intro j x
-          obtain ⟨b, u, x⟩ := vague_bit x
-          cases sound with
-          | seek _ _ _ _ back _ _ _ =>
-            obtain ⟨kept, _, mine⟩ := (back.resolve_left gone).2.held j b x
-            have own := (f.row k _ here real).own
-            rw [owner] at u
-            exact ⟨by rw [undefined_of own, b, u, mine]; rfl, kept⟩
-        have loc : Near t ((Table.row t) k).owner o u' ((Table.row t) h).loc l a := fun j x => by
-          have := loc j x; rw [owner] at this; exact this.elim (fun x => .inl (blank_or.mpr (.inl (mine x).1))) id
-        have keeps : ∀ j, has ((Table.row t) h).loc j = true → has bankRegs j = true → has (owed t (.row k)) j = true :=
-          fun j x b => (keeps j x b).elim (fun x => (mine x).2) id
         have at' : t.rows[h]? = some ((Table.row t) h) := by
           cases e : t.rows[h]? with
           | none => unfold Table.row at kind; rw [e] at kind; cases kind
@@ -2101,26 +1833,12 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
         unfold handlerOk at ok
         rw [Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, within_iff, within_iff] at ok
         obtain ⟨⟨⟨names, mine⟩, back⟩, next⟩ := ok
-        have x31 : X 31 = A 31 := (same.2.1 31 (by decide)).resolve_left (by rw [tame_not same.1 (by decide)]; exact Bool.false_ne_true)
-        -- a register that no call may change is right
-        have firm : ∀ {j}, has ((Table.row t) h).loc j = true → has bankRegs j = false → has volatileRegs j = false → l j = a j := fun x b v =>
-          (loc _ x).resolve_left (by
-            rw [blank_plain b]
-            intro e; rw [quiet _ e] at v; cases v)
+        have x31 : X 31 = A 31 := same.1 31 (by decide)
         have names : ∀ j, has ((Table.row t) h).names j = true → l j = a j := by
           intro j e
           have := names j e
-          rw [has_and, has_or, has_diff, Bool.and_eq_true, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at this
-          refine firm this.1 (this.2.elim (fun z => ?_) (·.2)) ?_
-          · cases b : has bankRegs j with
-            | false => rfl
-            | true => rw [bank_frame b] at z; cases z
-          · cases v : has volatileRegs j with
-            | false => rfl
-            | true =>
-              rcases this.2 with z | z
-              · rw [volatile_frame v] at z; cases z
-              · rw [volatile_saved v] at z; cases z.1
+          rw [has_and, Bool.and_eq_true] at this
+          exact loc j this.1
         by_cases here' : ((Table.row t) h).address = q ∧ ∀ j, has ((Table.row t) h).names j = true → X 31 = l j
         · rw [ite_eq_left here', ite_eq_left ⟨here'.1, fun j e => by rw [← x31, here'.2 j e, names j e]⟩]
           generalize back' : brought t _ ((Table.row t) h) (some g) (given ((Table.row t) h) brings A) = B
@@ -2141,77 +1859,52 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
             split
             · exact this
             · rw [over_out (by rw [has_and, b, Bool.and_false])]; exact this
-          have own : ∀ j, has ((passedRegs ||| bankRegs) &&& ~~~((Table.row t) h).toLocal) j = true →
-              (has volatileRegs j && (!has restoredRegs j || U j)) = true ∨ X j = over frameRegs a (over restoredRegs B A) j := by
+          have own : ∀ j, has ((resumedRegs ||| bankRegs) &&& ~~~((Table.row t) h).toLocal) j = true → X j = over frameRegs a B j := by
             intro j e
             rw [has_diff, has_or, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at e
-            have free : has frameRegs j = false := e.1.elim (out_of passed_plain) (out_of bank_plain)
+            have free : has frameRegs j = false := e.1.elim (out_of resumed_plain) (out_of bank_plain)
             rw [over_out free]
-            cases z : has restoredRegs j with
-            | true =>
-              rw [over_in z]
-              cases b : has bankRegs j with
-              | false =>
-                rw [shown j b]
-                refine (same.2.1 j ((has_diff _ _ _).trans (by rw [z, b]; rfl))).imp (fun u => ?_) id
-                rw [same.1 j u, u, Bool.or_true]; rfl
-              | true =>
-                -- longjmp: the unwinder brings none of bankRegs in Ctx
-                have zero : ((Table.row t) h).toLocal = 0#128 := by
-                  refine pad.1.1.resolve_left fun x => ?_
-                  rw [x, b] at e; cases e.2
-                refine .inr ?_
-                rw [← back']
-                unfold brought
-                dsimp only
-                rw [ite_eq_left zero]
-                unfold given
-                split
-                · rename_i v'
-                  rw [ite_eq_left zero, over_in b]; exact same.2.2 v' rfl j b
-                · exact absurd ⟨zero, .inl rfl⟩ jumped
+            cases b : has bankRegs j with
             | false =>
-              refine .inl ?_
-              rcases e.1 with e | e
-              · rw [within_iff.mp (show within (passedRegs &&& ~~~restoredRegs) volatileRegs = true by decide) j (by rw [has_diff, e, z]; rfl)]; rfl
-              · rw [bank_restored j e] at z; cases z
-          refine ⟨rfl, goes (E := E') ((Table.row t) h) fit.next next ?_ ?_ ?_ (fun j e => (own j e).imp (fun x => blank_or.mpr (.inr x)) id) (fun j e _ => own j e)
-            (fun j e => by rw [has_zero] at e; cases e) ?_ rest⟩
+              rw [shown j b]
+              exact same.1 j (e.1.resolve_right (by rw [b]; exact Bool.false_ne_true))
+            | true =>
+              -- longjmp: the unwinder brings none of bankRegs in Ctx
+              have zero : ((Table.row t) h).toLocal = 0#128 := by
+                refine pad.1.1.resolve_left fun x => ?_
+                rw [x, b] at e; cases e.2
+              rw [← back']
+              unfold brought
+              dsimp only
+              rw [ite_eq_left zero]
+              unfold given
+              split
+              · rename_i v'
+                rw [ite_eq_left zero, over_in b]; exact same.2 v' rfl j b
+              · exact absurd ⟨zero, .inl rfl⟩ jumped
+          refine ⟨rfl, goes (E := E') ((Table.row t) h) fit.next next ?_ ?_ own (fun j e _ => own j e)
+            (fun j e => by rw [has_zero] at e; cases e) (by rw [owner]; exact copies) ?_ rest⟩
           · rw [owner]; exact real
-          · intro j e; rw [Bool.and_eq_true] at e; exact e.1
           · intro j e
             rw [has_and, has_or, Bool.and_eq_true, Bool.or_eq_true] at e
-            rw [owner]
             rcases e.2 with z | z
-            · refine .inr ?_
-              have b : has bankRegs j = false := by rw [← Bool.not_eq_true]; intro b; rw [bank_frame b] at z; cases z
-              have v : has volatileRegs j = false := by rw [← Bool.not_eq_true]; intro v; rw [volatile_frame v] at z; cases z
-              rw [over_in z]
-              exact firm e.1 b v
+            · rw [over_in z]; exact loc j e.1
             · have b := mine j z
               have keep := keeps j e.1 b
-              refine (loc j e.1).imp (fun u => ?_) (fun u => ?_)
-              · rcases blank_or.mp u with u | u
-                · refine blank_or.mpr (.inl ?_)
-                  unfold undefined at u ⊢
-                  split at u
-                  · cases u
-                  · rw [Bool.and_eq_true] at u ⊢; exact ⟨u.1, by dsimp only; rw [u.2, keep]; rfl⟩
-                · rw [tame_not quiet (bank_saved j b)] at u; cases u
-              · rw [over_out (bank_frame b), over_in (bank_restored j b), u]
-                refine Classical.byContradiction fun ne => unwound ⟨fun zero => (by rw [zero, has_zero] at z; cases z), j, ?_, fun x => ne x.symm⟩
-                rw [has_and, keep, bank_saved j b]; rfl
+              rw [over_out (bank_frame b), loc j e.1]
+              refine Classical.byContradiction fun ne => unwound ⟨fun zero => (by rw [zero, has_zero] at z; cases z), j, ?_, fun x => ne x.symm⟩
+              rw [has_and, keep, bank_saved j b]; rfl
           · rw [owner]; exact owes
         · rw [ite_eq_right here', ite_eq_right (fun e => here' ⟨e.1, fun j n => by rw [x31, e.2 j n, names j n]⟩)]
-          refine ⟨rfl, .seek same (.row here real quiet outs go res handler' owes rest) ?_⟩
+          refine ⟨rfl, .seek same (.row here real outs go res handler' owes copies rest) ?_⟩
           rcases handler_of back with e | ⟨s, e, o⟩
           · exact .inl e
-          · exact .inr ⟨fun j x => (s j x).imp id fun x => by rw [o, owner]; exact loc j x, fun j x b => (s j x).imp id fun x => keeps j x b, e, by rw [o, owner]⟩
+          · exact .inr ⟨fun j x => loc j (s j x), fun j x b => keeps j (s j x) b, e, by rw [o, owner]⟩
   | outside same sub never frames =>
-    rename_i h0 L X A loose n m cs as R O U S
+    rename_i h0 L X A n m cs as R O S D Z
     -- what the callee keeps and what the environment leaves
-    have both : ∀ {j : Nat} {v D : Nat → V}, has bankRegs j = false → v j = D j → over carriedRegs X v j = over savedRegs A D j := by
-      intro j v D z h
+    have both : ∀ {j : Nat} {v : Nat → V}, has bankRegs j = false → over carriedRegs X v j = over savedRegs A v j := by
+      intro j v z
       cases e : has savedRegs j with
       | true =>
         have c := (saved_cases e).resolve_right (by rw [z]; exact Bool.false_ne_true)
@@ -2221,133 +1914,128 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
           cases c : has carriedRegs j with
           | false => rfl
           | true => rw [carried_saved j c] at e; cases e
-        rw [over_out c, over_out e, h]
-    have none : Tame fun _ => false := fun _ h => by cases h
+        rw [over_out c, over_out e]
     cases u with
     | go _ _ => exact rfl
     | stop => exact rfl
-    | throw m' stores says q v' junk =>
+    | throw m' stores says q v' =>
       unfold cStep armStep
       dsimp only
       refine match_unless fun _ => match_unless fun _ => ?_
-      exact ⟨rfl, .unwind (carry_eq ⟨none, fun j h => .inr (over_in h).symm, fun _ e j _ => by cases e; rfl⟩) frames⟩
-    | ret m' stores says v' junk =>
-      have shown := told.shown
-      unfold cStep at shown ⊢
-      unfold armStep
-      dsimp only at shown ⊢
+      exact ⟨rfl, .unwind (carry_eq ⟨fun _ _ => rfl, fun _ e j _ => by cases e; rfl⟩) frames⟩
+    | ret m' stores says v' =>
+      unfold cStep armStep
+      dsimp only
       refine match_unless fun loud => match_unless fun _ => ?_
       have n0 : n = false := by
         cases n with
         | false => rfl
         | true => exact absurd (never rfl) loud
       subst n0
-      have less : ∀ {j}, has unsetRegs j = true → ∀ x : Bool,
-          (if x = true then unsets (~~~resultRegs) (unsets (~~~resultRegs) fun _ => false) else unsets (~~~resultRegs) fun _ => false) j = true := by
-        intro j z x
-        have v := unset_volatile j z
-        have r : has (~~~resultRegs) j = true := within_iff.mp (show within unsetRegs (~~~resultRegs) = true by decide) j z
-        cases x with
-        | true => rw [ite_eq_left rfl]; exact unsets_new v r
-        | false => rw [ite_eq_right Bool.false_ne_true]; exact unsets_new v r
-      refine returns (s := { (⟨.outside h0, A, loose, m, as, O, U, S⟩ : Arm V B) with mem := m', void := _ }) f frames
-        (by cases loose <;> exact tame_unsets) rfl (fun fr rest eq x29 => ?_) (fun _ _ _ _ j h => ?_) (fun j h => by rw [has_zero] at h; cases h) shown
-      · dsimp only at eq
-        subst eq
-        have s31 : ∀ {j} {D : Nat → V}, has savedRegs j = true → over savedRegs A D j = A j := fun h => over_in h
-        cases sound with
-        | outside back keep link =>
-          have loud : ((Table.contract t) h0).never ≠ 1 := silent_never (Bool.eq_false_iff.mpr loud)
-          exact link.paid loud (fun j k n => by
-            have s : has savedRegs j = true := k.elim (keep.resolve_left (fun e => by cases e) j) (·.2)
-            rw [over_in s]; exact back j s n) (fun x => x29 (by rw [has_or, x]; rfl))
-      · have z := sub j h
-        rcases passed_cases z with e | e
-        · exact .inr (both (out_of arguments_plain (passed_arguments j z)) (by rw [over_in e]))
-        · exact .inl (less e loose)
-    | call m' stores says q v' junk =>
-      have shown := told.shown
-      unfold cStep at shown ⊢
-      unfold armStep
-      dsimp only at shown ⊢
+      refine returns (s := { (⟨.outside h0, A, m, as, O, S, Z⟩ : Arm V B) with mem := m' }) f frames
+        (fun fr rest eq x29 => ?_) (fun _ _ _ _ j h => both (sub j h)) (fun j h => by rw [has_zero] at h; cases h)
+      dsimp only at eq
+      subst eq
+      cases sound with
+      | outside back keep link =>
+        have loud : ((Table.contract t) h0).never ≠ 1 := silent_never (Bool.eq_false_iff.mpr loud)
+        exact link.paid loud (fun j k n => by
+          have s : has savedRegs j = true := k.elim (keep.resolve_left (fun e => by cases e) j) (·.2)
+          rw [over_in s]; exact back j s n) (fun x => x29 (by rw [has_or, x]; rfl))
+    | call m' stores says q v' =>
+      unfold cStep armStep
+      dsimp only
       refine match_unless fun _ => ?_
       cases e : w.resolve q with
       | none => exact breach_ok
       | some h =>
-        rw [e] at shown
-        dsimp only at shown ⊢
-        have sees : Agree argumentRegs (over carriedRegs X v') (over savedRegs A (over argumentRegs v' junk)) :=
-          fun j h => both (out_of arguments_plain h) (by rw [over_in h])
+        dsimp only
         refine match_unless fun _ => ?_
-        exact enter f (ptr := true) (n := false) (mode := .outside h0) (R := fun j => has resultRegs j = true) (fun e => by cases e) none (fun j h => .inr (sees j h)) (fun e => by cases e)
-          (fun e => by cases e) (fun _ => rfl) (fun j h => .inr ⟨results_passed j h, .inl (.inr (sees j (passed_arguments j (results_passed j h))))⟩)
-          (fun _ _ _ e => by cases e; rfl) shown (.outside (fun _ h => h) sub never frames)
-  | run stands owes frames =>
-    rename_i k L X A loose n m cs as R E p O U S
+        have callback : ∀ j, over carriedRegs X v' j = over carriedRegs A v' j := by
+          intro j
+          cases z : has carriedRegs j with
+          | true => rw [over_in z, over_in z, same j z]
+          | false => rw [over_out z, over_out z]
+        exact enter f (ptr := true) (n := false) (mode := .outside h0) (R := fun j => has passedRegs j = true) (fun e => by cases e)
+          (fun j _ => callback j) (fun e => by cases e) (fun e => by cases e)
+          (fun j h => ⟨fun _ => ⟨f.pointer.2.2.2.2.1.1 j h, callback j⟩, fun e => by cases e⟩)
+          (fun _ _ _ e => by cases e; rfl) (.outside (fun _ h => h) sub never frames)
+  | run stands copies owes frames =>
+    rename_i k L X A n m cs as R E p O S D Z₀
+    unfold cStep armStep
+    dsimp only
+    rw [stands.row]
+    dsimp only
     cases u with
     | stop => exact rfl
-    | ret _ _ _ _ _ => exact rfl
-    | call _ _ _ _ _ _ => exact rfl
-    | throw _ _ _ _ _ _ => exact rfl
+    | ret _ _ _ _ => exact rfl
+    | call _ _ _ _ _ => exact rfl
+    | throw _ _ _ _ _ => exact rfl
     | go i others =>
-      obtain ⟨here, real, tame, loc, slot, kept, old⟩ := stands
+      obtain ⟨here, real, loc, slot, kept, old⟩ := stands
       have fit := f.row k _ here real
-      obtain ⟨frame, names, sets, ok⟩ := row_cases fit.ok
+      obtain ⟨frame, names, sets, rule, ok⟩ := row_cases fit.ok
       have fr := framed frame
-      have mine : ∀ j, has (Table.vague t k) j = true → blank t ((Table.row t) k).owner O U j = true := by
-        intro j h
-        obtain ⟨b, u, x⟩ := vague_bit h
-        cases sound with
-        | run _ _ holds _ _ => exact blank_or.mpr (.inl (by rw [undefined_of fit.own, b, u, (holds.held j b x).2]; rfl))
-      have loc : Near t ((Table.row t) k).owner O U ((Table.row t) k).loc L A := fun j h => (loc j h).elim (fun x => .inl (mine j x)) id
-      have slot : Near t ((Table.row t) k).owner O U ((Table.row t) k).slot X A := fun j h => (slot j h).elim (fun x => .inl (mine j x)) id
-      have read : g.read = over ((Table.row t) k).load X L := by rw [told.read]; unfold finds; dsimp only; rw [here]
+      have bytes := told k i others _ rfl rfl here
+      dsimp only at bytes
+      have done := fun Z z lo (holds : Anchored w ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) k) A Z z S O) (link : Linked t w S ((Table.row t) k).owner Z lo as) =>
+        settled (m := m) (i := i) f placed here real holds
+      dsimp only
+      refine match_unless fun _ => match_unless fun knows => match_unless fun fits => match_unless fun calm => ?_
       -- the statement sees the instruction's inputs and computes the same
-      have sees : w.pick ((Table.row t) k).names (over ((Table.row t) k).load X L) =
-          w.pick ((Table.row t) k).names (lax (some g.read) (blank t ((Table.row t) k).owner O U) A) := by
+      have sees : w.pick ((Table.row t) k).names (over ((Table.row t) k).load X L) = w.pick ((Table.row t) k).names A := by
         refine pick_eq fun j h => ?_
         have n := names j h
         rw [has_and, Bool.and_eq_true] at n
-        rw [lax_some]
-        by_cases u : blank t ((Table.row t) k).owner O U j = true
-        · rw [ite_eq_left u, read]
-        · rw [ite_eq_right u]; exact (loads loc slot j n.1).resolve_left u
-      have same := faith k _ here (fun j h => by have := names j h; rw [has_and, Bool.and_eq_true] at this; exact this.2) sets
-        (lax (some g.read) (blank t ((Table.row t) k).owner O U) A) m i
+        exact loads loc slot j n.1
+      have same := faith k _ here (fun j h => by have := names j h; rw [has_and, Bool.and_eq_true] at this; exact this.2) sets A m i
+        (Classical.not_not.mp knows)
       dsimp only at same
       rw [← sees] at same
-      have bytes := told.bytes k i others _ rfl rfl here
-      have shown := told.shown
-      dsimp only at bytes
-      have done := fun Z z lo (holds : Anchored w ((Table.contract t) ((Table.row t) k).owner) ((Table.row t) k) A Z z S O U) (link : Linked t w S ((Table.row t) k).owner Z lo as) =>
-        settled (v := some g.read) (m := m) (i := i) f placed here real holds
-      unfold cStep at shown ⊢
-      unfold armStep
-      dsimp only [Option.map] at shown ⊢
-      rw [here] at shown ⊢
-      dsimp only at shown ⊢
-      refine match_unless fun _ => match_unless fun knows => match_unless fun fits => match_unless fun calm => ?_
-      have same := same (Classical.not_not.mp knows)
       -- what is back when sp is where it was at the entry
       have back : ((Table.row t) k).base = entrySp → has ((Table.row t) k).writes 31 = false →
           (∀ j, has bankRegs j = true → has ((Table.contract t) ((Table.row t) k).owner).keeps j = true → (Row.held ((Table.row t) k)).testBit j = true) →
           ∃ Z lo, Linked t w S ((Table.row t) k).owner Z lo as ∧ Paid t ((Table.row t) k).owner (over ((Table.row t) k).writes (fun j =>
-            (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads (lax (some g.read) (blank t ((Table.row t) k).owner O U) A)) m i) j).getD
-              ((w.arm k (w.pick ((Table.row t) k).reads (lax (some g.read) (blank t ((Table.row t) k).owner O U) A)) m i).regs j)) A) Z ∧
+            (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads A) m i) j).getD
+              ((w.arm k (w.pick ((Table.row t) k).reads A) m i).regs j)) A) Z ∧
             over ((Table.row t) k).writes (fun j =>
-            (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads (lax (some g.read) (blank t ((Table.row t) k).owner O U) A)) m i) j).getD
-              ((w.arm k (w.pick ((Table.row t) k).reads (lax (some g.read) (blank t ((Table.row t) k).owner O U) A)) m i).regs j)) A 31 = Z 31 := by
+            (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads A) m i) j).getD
+              ((w.arm k (w.pick ((Table.row t) k).reads A) m i).regs j)) A 31 = Z 31 := by
         intro b free held
         cases sound with
-        | @run _ _ Z _ _ _ _ _ _ z lo _ _ holds _ link =>
-          exact ⟨Z, lo, link, done Z z lo holds link fits calm b free held⟩
+        | @run _ _ _ _ _ _ _ z lo _ _ holds _ link =>
+          exact ⟨Z₀, lo, link, done Z₀ z lo holds link fits calm b free held⟩
+      -- A copy stands for the load only where the frame still holds that entry value.
+      have restored : ∀ j, has (((Table.row t) k).direct &&& bankRegs) j = true →
+          D j = (found ((Table.row t) k) S (w.place k (w.pick ((Table.row t) k).reads A) m i) j).getD
+            ((w.arm k (w.pick ((Table.row t) k).reads A) m i).regs j) := by
+        intro j copy
+        obtain ⟨part, valid⟩ := rule.resolve_left (fun e => by rw [e, has_zero] at copy; cases copy)
+        have ok := valid j copy
+        rw [has_and, has_and, Bool.and_eq_true, Bool.and_eq_true] at ok
+        rw [has_and, Bool.and_eq_true] at copy
+        have b := copy.2
+        have moved := ok.1.1
+        unfold Row.moving at moved
+        rw [wide_bit (wide_lt moved), moved_bit b] at moved
+        have set := sets j ok.2
+        have atHome : (Row.held ((Table.row t) k)).testBit j = true := by
+          rw [Row.held, Nat.testBit_or, Bool.or_eq_true, gets_bit b]
+          exact .inr ⟨moved, set⟩
+        cases sound with
+        | run _ _ holds _ _ =>
+          have e := effect fr.acts fr.leaves holds (fr.known.imp id (fun ok => known_of placed here ok holds m i fits))
+            (fun b x n h => calm ⟨b, x, n, h⟩)
+          have restored := (e.held j b atHome).1
+          rw [over_in set] at restored
+          exact (copies part j ok.1.2).trans restored.symm
       clear done fits calm
-      generalize w.place k _ m i = at' at same back ⊢
-      generalize w.c k (w.pick ((Table.row t) k).names (over ((Table.row t) k).load X L)) m i = outc at same shown bytes ⊢
-      generalize w.arm k _ m i = outa at same back ⊢
+      generalize w.place k _ m i = at' at same back restored ⊢
+      generalize w.c k (w.pick ((Table.row t) k).names (over ((Table.row t) k).load X L)) m i = outc at same bytes ⊢
+      generalize w.arm k _ m i = outa at same back restored ⊢
       obtain ⟨u, m', taken, q⟩ := outc
       obtain ⟨y, m'', _, _⟩ := outa
-      dsimp only at same shown bytes back ⊢
+      dsimp only at same bytes back restored ⊢
       obtain ⟨e1, e2, e4, same⟩ := same
       subst e1; subst e2
       have mem : written ((Table.row t) k) (some g) at' m'' = m' := by
@@ -2359,24 +2047,36 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
         · rename_i no; exact (e4 x no).symm
       rw [mem]
       clear e4 mem bytes
-      have same : ∀ j, has ((Table.row t) k).sets j = true → has (Row.moving ((Table.row t) k)) j = false → u j = (found ((Table.row t) k) S at' j).getD (y j) := by
+      have same : ∀ j, has ((Table.row t) k).sets j = true → (has (Row.moving ((Table.row t) k)) j = false ∨ has ((Table.row t) k).direct j = true) →
+          over (((Table.row t) k).direct &&& bankRegs) D u j = (found ((Table.row t) k) S at' j).getD (y j) := by
         intro j h n
-        have still : ∀ o, ¬ Moves ((Table.row t) k) o j := fun o m => by
-          unfold Row.moving at n
-          rw [wide_bit (Nat.lt_trans (bank_lt m.1) (by decide)), (moved_bit m.1).mpr (m.2.elim (fun x => .inl x.2) (fun x => .inr x.2))] at n
-          cases n
-        unfold found
-        rw [ite_eq_right (still 0), ite_eq_right (still 8)]
-        exact same j h
-      have done := left_by (O := O) (U := U) (q := fun j => (found ((Table.row t) k) S at' j).isSome) fit.own loc slot kept sets same
-      generalize over ((Table.row t) k).store (over ((Table.row t) k).sets u (over ((Table.row t) k).load X L))
-        (over ((Table.row t) k).spoil u X) = X' at done shown ⊢
-      generalize over ((Table.row t) k).sets u (over ((Table.row t) k).load X L) = L' at done shown ⊢
+        cases d : has (((Table.row t) k).direct &&& bankRegs) j with
+        | true => rw [over_in d]; exact restored j d
+        | false =>
+          rw [over_out d]
+          have n : has (Row.moving ((Table.row t) k)) j = false := by
+            rcases n with n | n
+            · exact n
+            rw [has_and, n, Bool.true_and] at d
+            cases e : has (Row.moving ((Table.row t) k)) j with
+            | false => rfl
+            | true =>
+              unfold Row.moving at e
+              rw [wide_bit (wide_lt e), Nat.testBit_or, first_bit, second_bit, d, Bool.and_false, Bool.and_false] at e
+              cases e
+          have still : ∀ o, ¬ Moves ((Table.row t) k) o j := fun o m => by
+            unfold Row.moving at n
+            rw [wide_bit (Nat.lt_trans (bank_lt m.1) (by decide)), (moved_bit m.1).mpr (m.2.elim (fun x => .inl x.2) (fun x => .inr x.2))] at n
+            cases n
+          unfold found
+          rw [ite_eq_right (still 0), ite_eq_right (still 8)]
+          exact same j h d
+      have done := left_by (y := w.junk) (raw := u) loc slot kept sets same
+      generalize over ((Table.row t) k).store (over ((Table.row t) k).sets (over (((Table.row t) k).direct &&& bankRegs) D u) (over ((Table.row t) k).writes w.junk (over ((Table.row t) k).load X L)))
+        (over ((Table.row t) k).spoil u X) = X' at done ⊢
+      generalize over ((Table.row t) k).sets (over (((Table.row t) k).direct &&& bankRegs) D u) (over ((Table.row t) k).writes w.junk (over ((Table.row t) k).load X L)) = L' at done ⊢
       generalize over ((Table.row t) k).writes (fun j => (found ((Table.row t) k) S at' j).getD (y j)) A = A' at done back ⊢
-      generalize (fun j => if has ((Table.row t) k).writes j = true then (found ((Table.row t) k) S at' j).isSome else O j) = O' at done ⊢
-      have tame' : Tame (fun j => !has ((Table.row t) k).writes j && U j) := fun j h => by
-        dsimp only at h; rw [Bool.and_eq_true] at h; exact tame j h.2
-      generalize (fun j => !has ((Table.row t) k).writes j && U j) = U' at done tame' ⊢
+      generalize (fun j => if has ((Table.row t) k).writes j = true then (found ((Table.row t) k) S at' j).isSome else O j) = O'
       have old : ∀ j, has (Row.holds ((Table.row t) k)) j = true →
           Held ((Table.contract t) ((Table.row t) k).owner) E X' as j := by
         intro j h
@@ -2385,48 +2085,29 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
         rw [has_diff, Bool.and_eq_true] at o
         obtain ⟨early, since⟩ := old j o.1
         exact ⟨early, fun s e f rest eq => by rw [done.holds j h]; exact since s e f rest eq⟩
-      -- what the callee may read is right, or as little to it as to this function
-      have pass : ∀ {j}, has (Row.passed ((Table.row t) k) ((Table.contract t) ((Table.row t) k).owner) ((Table.contract t) ((Table.row t) k).callee)) j = true →
-          blank t ((Table.row t) k).callee O' U' j = true ∨ X' j = A' j := by
-        intro j h
-        unfold Row.passed at h
-        rw [has_diff, Bool.and_eq_true, Bool.not_eq_true'] at h
-        refine (done.slot j h.1).imp (fun x => ?_) id
-        rw [blank_or] at x ⊢
-        refine x.imp (fun x => ?_) id
-        rw [undefined_of fit.own] at x
-        simp only [Bool.and_eq_true] at x
-        have l : j < 64 := Nat.lt_trans (bank_lt x.1.1) (by decide)
-        rw [wide_bit l, Nat.testBit_and, x.1.2, Bool.true_and, nt_bit (first_lt _) l, first_bit, Bool.not_eq_false', Bool.and_eq_true] at h
-        rw [undefined_of fit.callee, x.1.1, h.2.1, x.2]; rfl
-      have right : ∀ {j}, has bankRegs j = false → has (Row.after ((Table.row t) k)) j = true → U' j = true ∨ L' j = A' j := fun b h => by
-        have := done.loc _ h; rwa [blank_plain b] at this
       rcases ok with ⟨k0, ok⟩ | ⟨k1, ok⟩ | ⟨k2, ok⟩ | ⟨k3, ok⟩ | ⟨k5, _⟩ | k4
       · rw [ite_eq_left k0, ite_eq_left k0]
         unfold flowOk at ok
         rw [Bool.and_eq_true] at ok
         cases taken with
-        | true => exact ⟨rfl, goes ((Table.row t) k) fit.next ok.1 real tame' done.loc done.slot done.kept old owes frames⟩
-        | false => exact ⟨rfl, goes ((Table.row t) k) fit.other ok.2 real tame' done.loc done.slot done.kept old owes frames⟩
+        | true => exact ⟨rfl, goes ((Table.row t) k) fit.next ok.1 real done.loc done.slot done.kept old copies owes frames⟩
+        | false => exact ⟨rfl, goes ((Table.row t) k) fit.other ok.2 real done.loc done.slot done.kept old copies owes frames⟩
       · have n0 : ¬ ((Table.row t) k).kind = 0 := by omega
-        rw [ite_eq_right n0, ite_eq_left k1] at shown
         rw [ite_eq_right n0, ite_eq_right n0, ite_eq_left k1, ite_eq_left k1]
         unfold callOk at ok
         simp only [Bool.and_eq_true] at ok
-        obtain ⟨⟨⟨⟨⟨handler, inn⟩, args⟩, res⟩, free⟩, next⟩ := ok
+        obtain ⟨⟨⟨⟨handler, inn⟩, args⟩, res⟩, next⟩ := ok
         have inn := within_iff.mp inn
         have args := within_iff.mp args
         have res := within_iff.mp res
-        have fresh : Under ((Table.row t) k).unset volatileRegs := fun j h => by
-          have := apart_of free h
-          simp only [has_or, Bool.or_eq_false_iff] at this
-          exact volatile_not (m := savedRegs ||| frameRegs) (fun _ h => h) (by rw [has_or, this.1.1, this.1.2]; rfl) (has_lt h)
         have ow := owed_row here fit.callee
-        have handler : ((Table.row t) k).other = nowhere ∨ Pad t k ((Table.row t) k).other O' U' L' A' := by
-          refine (handler_of handler).imp id fun ⟨a, b, c⟩ => ⟨fun j h => (a j h).imp id fun this => ?_, fun j h x => (a j h).imp id fun this => ?_, b, c⟩
-          · rw [has_and, Bool.and_eq_true] at this
-            rw [c]; exact done.loc j this.1
-          · rw [has_and, has_or, has_not, x, Bool.not_true, Bool.and_false, Bool.or_false, Bool.and_eq_true] at this
+        have handler : ((Table.row t) k).other = nowhere ∨ Pad t k ((Table.row t) k).other L' A' := by
+          refine (handler_of handler).imp id fun ⟨a, b, c⟩ => ⟨fun j h => ?_, fun j h x => ?_, b, c⟩
+          · have := a j h
+            rw [has_and, Bool.and_eq_true] at this
+            exact done.loc j this.1
+          · have := a j h
+            rw [has_and, has_or, has_not, x, Bool.not_true, Bool.and_false, Bool.or_false, Bool.and_eq_true] at this
             rw [ow]; exact this.2
         have direct : ∀ j, has ((Table.row t) k).toLocal j = true ∨ has ((Table.row t) k).toSlot j = true →
             has ((Table.contract t) ((Table.row t) k).callee).ret j = true ∧ has ((Table.contract t) ((Table.row t) k).callee).ret j = true ∧ has frameRegs j = false := by
@@ -2435,89 +2116,57 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
           exact ⟨h, h, out_of (plain f fit.callee).1 (by rw [has_or, h, Bool.or_true])⟩
         -- the caller goes on with what the contract leaves valid
         have stack : Frames t (((Table.contract t) ((Table.row t) k).callee).never == 1)
-            (fun j => has ((Table.contract t) ((Table.row t) k).callee).out j = true ∧ ((U' j = true ∨ X' j = A' j) ∨ has (loses ((Table.contract t) ((Table.row t) k).callee)) j = true))
-            ((Table.contract t) ((Table.row t) k).callee).ret (⟨.row k, L', false, fun _ => false, fun _ => false⟩ :: cs) (⟨.row k, A', loose, O', U'⟩ :: as) := by
-          refine .row (E := E) here real tame' (fun j h => h.1) ?_ direct handler owes frames
+            (fun j => has ((Table.contract t) ((Table.row t) k).callee).out j = true ∧ (X' j = A' j ∨ has ((Table.contract t) ((Table.row t) k).callee).fresh j = true))
+            ((Table.contract t) ((Table.row t) k).callee).ret (⟨.row k, L', fun _ => false, D⟩ :: cs) (⟨.row k, A', O', Z₀⟩ :: as) := by
+          refine .row (E := E) here real (fun j h => h.1) ?_ direct handler owes copies frames
           intro never
           rw [Bool.or_eq_true] at next
           rcases next with e | next
           · rw [never] at e; cases e
           obtain ⟨owner, nl, ns, nk, no⟩ := follows_next next
-          have both : ∀ (m : Mask) (j : Nat), has ((m ||| loses ((Table.contract t) ((Table.row t) k).callee)) &&& ((Table.contract t) ((Table.row t) k).callee).out |||
+          have both : ∀ (m : Mask) (j : Nat), has ((m ||| ((Table.contract t) ((Table.row t) k).callee).fresh) &&& ((Table.contract t) ((Table.row t) k).callee).out |||
               ((Table.row t) k).toSlot) j = true → has frameRegs j = false ∧
-              ((has m j = true → (U' j = true ∨ X' j = A' j) ∨ has (loses ((Table.contract t) ((Table.row t) k).callee)) j = true) → has ((Table.row t) k).toSlot j = true ∨
-                has ((Table.contract t) ((Table.row t) k).callee).out j = true ∧ ((U' j = true ∨ X' j = A' j) ∨ has (loses ((Table.contract t) ((Table.row t) k).callee)) j = true)) := by
+              ((has m j = true → X' j = A' j) → has ((Table.row t) k).toSlot j = true ∨
+                has ((Table.contract t) ((Table.row t) k).callee).out j = true ∧ (X' j = A' j ∨ has ((Table.contract t) ((Table.row t) k).callee).fresh j = true)) := by
             intro m j h
             simp only [has_or, has_and, Bool.or_eq_true, Bool.and_eq_true] at h
             rcases h with ⟨a, b⟩ | a
-            · exact ⟨out_of (plain f fit.callee).1 (by rw [has_or, b, Bool.true_or]), fun old => .inr ⟨b, a.elim old .inr⟩⟩
+            · exact ⟨out_of (plain f fit.callee).1 (by rw [has_or, b, Bool.true_or]), fun old => .inr ⟨b, a.imp old id⟩⟩
             · exact ⟨(direct j (.inr a)).2.2, fun _ => .inl a⟩
-          have vague : ∀ {j}, has (Row.vague ((Table.row t) ((Table.row t) k).next) ((Table.contract t) ((Table.row t) k).owner)) j = true →
-              has (Table.vague t ((Table.row t) k).next) j = true := fun h => by unfold Table.vague; rw [owner]; exact h
-          refine ⟨fit.next, owner, fresh, fun j h => ?_, fun j h => ?_,
-            fun j h => ⟨(both _ j (nk j h)).1, fun e => (both _ j (nk j h)).2 (fun x => .inl (done.kept j x e))⟩, no⟩
-          · have h := nl j h
-            rw [has_or, has_or, has_or, has_and, has_or, Bool.or_eq_true, Bool.or_eq_true, Bool.or_eq_true, Bool.and_eq_true, Bool.or_eq_true] at h
-            rcases h with ((⟨a, b⟩ | a) | u) | v
-            · exact .inr (.inr (.inr ⟨by rw [ow]; exact b, done.loc j a⟩))
-            · exact .inr (.inr (.inl a))
-            · exact .inr (.inl u)
-            · exact .inl (vague v)
-          · have h := ns j h
-            rw [has_or, has_or, Bool.or_eq_true, Bool.or_eq_true] at h
-            rcases h with (h | h) | h
-            · refine .inr (.inr ?_)
-              by_cases u : undefined t ((Table.row t) k).owner O' j = true ∧ has (owed t (.row k)) j = true
-              · exact .inl u
-              · refine .inr ⟨(both _ j h).1, (both _ j h).2 fun m => ?_⟩
-                rcases done.slot j m with x | x
-                · rcases blank_or.mp x with x | x
-                  · have b : has bankRegs j = true := by
-                      cases b : has bankRegs j with
-                      | true => rfl
-                      | false => rw [undefined_plain b] at x; cases x
-                    refine .inr ?_
-                    unfold loses
-                    rw [has_diff, b, Bool.true_and, Bool.not_eq_true']
-                    exact Bool.eq_false_iff.mpr fun e => u ⟨x, by rw [ow]; exact e⟩
-                  · exact .inl (.inl x)
-                · exact .inl (.inr x)
-            · exact .inr (.inl h)
-            · exact .inl (vague h)
+          refine ⟨fit.next, owner, fun j h => ?_, fun j h => ⟨(both _ j (ns j h)).1, (both _ j (ns j h)).2 (done.slot j)⟩,
+            fun j h => ⟨(both _ j (nk j h)).1, fun e => (both _ j (nk j h)).2 (fun x => done.kept j x e)⟩, no⟩
+          have h := nl j h
+          rw [has_or, has_and, has_or, Bool.or_eq_true, Bool.and_eq_true, Bool.or_eq_true] at h
+          rcases h with ⟨a, b⟩ | a
+          · exact .inr ⟨by rw [ow]; exact b, done.loc j a⟩
+          · exact .inl a
         by_cases ptr : ((Table.row t) k).callee = nowhere
-        · rw [ite_eq_left ptr] at shown
-          rw [ite_eq_left ptr, ite_eq_left ptr]
+        · rw [ite_eq_left ptr, ite_eq_left ptr]
           cases e : w.resolve q with
           | none => exact breach_ok
           | some h =>
-            rw [e] at shown
-            obtain ⟨_, _, nev, pin, pout, _, pret, _⟩ := f.pointer
-            have none := loses_pointer f
-            rw [show ((Table.row t) k).callee = 0 from ptr] at inn stack pass
-            rw [pin] at inn
-            rw [nev, pout, pret] at stack
-            exact enter f (n := false) (fun e => by cases e) tame'
-              (fun j h => ((pass (inn j (by rw [has_or, Bool.or_eq_true]; exact .inl h))).imp (fun x => by
-                rw [blank_plain (out_of arguments_plain h)] at x ⊢; exact x) id))
-              (fun e => by cases e) (fun e => by cases e) (fun _ => rfl) (fun j h => .inr ⟨h.1, .inl (h.2.resolve_right (none j))⟩)
-              (fun _ _ _ e => by cases e; rfl) shown stack
-        · rw [ite_eq_right ptr] at shown
-          rw [ite_eq_right ptr, ite_eq_right ptr]
-          refine enter f (fun _ => fit.callee) tame' (fun j h => pass (inn j (by rw [has_or, Bool.or_eq_true]; exact .inl h)))
-            ?_ (fun e => ⟨rfl, beq_iff_eq.mp e⟩) (fun e => by cases e) (fun j h => .inr ⟨h.1, h.2.imp id fun g => ⟨rfl, g⟩⟩) (fun _ _ _ e => by cases e; rfl) shown stack
+            obtain ⟨_, _, nev, _, _, _, pret, _, _, _, pfresh⟩ := f.pointer
+            rw [show ((Table.row t) k).callee = 0 from ptr] at inn stack
+            rw [nev, pret, pfresh] at stack
+            exact enter f (ptr := true) (n := false) (fun e => by cases e)
+              (fun j h => done.slot j (inn j (by rw [has_or, Bool.or_eq_true]; exact .inl h)))
+              (fun e => by cases e) (fun e => by cases e)
+              (fun j h => ⟨fun _ => ⟨h.1, h.2.resolve_right (by rw [has_zero]; exact Bool.false_ne_true)⟩, fun e => by cases e⟩)
+              (fun _ _ _ e => by cases e; rfl) stack
+        · rw [ite_eq_right ptr, ite_eq_right ptr]
+          refine enter f (ptr := false) (fun _ => fit.callee) (fun j h => done.slot j (inn j (by rw [has_or, Bool.or_eq_true]; exact .inl h)))
+            ?_ (fun e => ⟨rfl, beq_iff_eq.mp e⟩) (fun j h => ⟨fun e => by (cases e), fun _ => ⟨h.1, h.2⟩⟩)
+            (fun _ _ _ e => by cases e; rfl) stack
           intro _ j h
-          have b : has bankRegs j = false := out_of (plain f fit.callee).2 (by rw [has_or, h, Bool.true_or])
           cases d : has ((Table.row t) k).direct j with
           | true =>
             rw [over_in d]
-            exact right b (args j (by rw [has_and, h, d]; rfl))
+            exact done.loc j (args j (by rw [has_and, h, d]; rfl))
           | false =>
             rw [over_out d]
-            have := pass (inn j (by rw [has_or, has_and, has_not, h, d, decide_eq_true (has_lt h)]; simp))
-            rwa [blank_plain b] at this
+            exact done.slot j (inn j (by rw [has_or, has_diff, h, d]; simp))
       · have n0 : ¬ ((Table.row t) k).kind = 0 := by omega
         have n1 : ¬ ((Table.row t) k).kind = 1 := by omega
-        rw [ite_eq_right n0, ite_eq_right n1, ite_eq_left k2] at shown
         rw [ite_eq_right n0, ite_eq_right n0, ite_eq_right n1, ite_eq_right n1, ite_eq_left k2, ite_eq_left k2]
         unfold retOk at ok
         simp only [Bool.and_eq_true, beq_iff_eq] at ok
@@ -2529,52 +2178,36 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
         subst n0
         obtain ⟨held, b, free⟩ := fr.back k2
         obtain ⟨Z, lo, link, paid, level⟩ := back b free held
-        have void : ∀ {j}, U' j = true → (if loose = true then unsets (~~~resultRegs) U' else U') j = true := by
-          intro j h
-          cases loose with
-          | false => rw [ite_eq_right Bool.false_ne_true]; exact h
-          | true => rw [ite_eq_left rfl]; exact unsets_old tame' h
         refine match_unless fun _ => ?_
-        refine returns (s := (⟨_, A', loose, m', as, O', U', _⟩ : Arm V B)) f frames (by dsimp only; split <;> first | exact tame_unsets | exact tame') rfl ?_ ?_ ?_ shown
+        refine returns (s := (⟨_, A', m', as, O', _, Z₀⟩ : Arm V B)) f frames ?_ ?_ ?_
         · intro f' rest' eq x29
           dsimp only at eq
           subst eq
           exact link.paid (by omega) paid (fun x => x29 (by rw [has_or, x]; rfl))
         · intro f' rest' eq x29 j h
           dsimp only at eq
-          rcases owes.slots j h with ⟨l, z⟩ | ⟨o, e⟩
-          · refine .inl ?_
-            subst l
-            dsimp only
-            rw [ite_eq_left rfl]
-            exact unsets_new (unset_volatile j z) (within_iff.mp (show within unsetRegs (~~~resultRegs) = true by decide) j z)
+          obtain ⟨o, e⟩ := owes.slots j h
           · have := within_iff.mp out j o
             rw [has_or, has_diff, has_or, has_diff, has_and, has_and, has_and, Bool.or_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.or_eq_true,
               Bool.and_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at this
             rcases this with ⟨this, own⟩ | ⟨this, own⟩
-            case inr =>
-              refine (done.slot j this).imp (fun u => ?_) id
-              exact void ((blank_or.mp u).resolve_left fun u => undef_kept f fit.own (inner_kind fit.ok) u own)
+            case inr => exact done.slot j this
             have e := e.resolve_right (by rw [Bool.not_eq_true'] at own; rw [own]; exact Bool.false_ne_true)
             rcases this with this | ⟨⟨⟨this, a⟩, b'⟩, z⟩
-            · exact (done.kept j this e).imp void id
+            · exact done.kept j this e
             · obtain ⟨early, since⟩ := old j this
               have s : has (((Table.contract t) ((Table.row t) k).owner).keeps &&& savedRegs &&& ~~~bankRegs) j = true := by
                 rw [has_diff, has_and, a, b', z]; rfl
-              refine .inr ?_
               rw [since s e f' rest' eq]
               have v : has (vow t ((Table.row t) k).owner) j = true := by unfold vow; rw [fit.own]; dsimp only; rw [ite_eq_left early]; exact s
               rcases carried_two (show has carriedRegs j = true by unfold carriedRegs; rw [has_diff, b', z]; rfl) with c | c
               · subst c; exact (x29 (by rw [has_or, v, Bool.or_true])).symm
               · subst c; subst eq; rw [level]; exact link.head.symm
         · intro j h
-          have r := within_iff.mp ret j (owes.result j h)
-          rw [has_and, Bool.and_eq_true] at r
-          exact (right (out_of (within_iff.mp (show within resultRegs (~~~bankRegs) = true by decide)) r.2) r.1).imp void id
+          exact done.loc j (within_iff.mp ret j (owes.result j h))
       · have n0 : ¬ ((Table.row t) k).kind = 0 := by omega
         have n1 : ¬ ((Table.row t) k).kind = 1 := by omega
         have n2 : ¬ ((Table.row t) k).kind = 2 := by omega
-        rw [ite_eq_right n0, ite_eq_right n1, ite_eq_right n2, ite_eq_left k3] at shown
         rw [ite_eq_right n0, ite_eq_right n0, ite_eq_right n1, ite_eq_right n1, ite_eq_right n2, ite_eq_right n2, ite_eq_left k3, ite_eq_left k3]
         unfold tailOk at ok
         simp only [Bool.and_eq_true, beq_iff_eq] at ok
@@ -2589,35 +2222,30 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
           | false => rfl
           | true => have := owes.result j e; rw [noret, has_zero] at this; cases this
         -- the callee leaves what this function's caller relies on
-        have kept : ∀ j, R j → loose = true ∧ has unsetRegs j = true ∨
-            has ((Table.contract t) ((Table.row t) k).callee).out j = true ∧ ((U' j = true ∨ X' j = A' j) ∨ has (loses ((Table.contract t) ((Table.row t) k).callee)) j = true) := by
+        have kept : ∀ j, R j → has ((Table.contract t) ((Table.row t) k).callee).out j = true ∧ (X' j = A' j ∨
+            has ((Table.contract t) ((Table.row t) k).callee).fresh j = true) := by
           intro j h
-          rcases owes.slots j h with x | ⟨o, e⟩
-          · exact .inl x
-          · have := out j o
-            rw [has_and, has_or, has_diff, has_and, has_or, Bool.and_eq_true, Bool.or_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at this
-            refine .inr ⟨this.2, ?_⟩
-            rcases this.1 with ⟨x, own⟩ | ⟨x, own⟩
-            · exact .inl (done.kept j x (e.resolve_right (by rw [own]; exact Bool.false_ne_true)))
-            · exact x.imp (fun x => (done.slot j x).imp (fun u => (blank_or.mp u).resolve_left fun u => undef_kept f fit.own (inner_kind fit.ok) u own) id) id
+          obtain ⟨o, e⟩ := owes.slots j h
+          have := out j o
+          rw [has_and, has_or, has_diff, has_and, has_or, Bool.and_eq_true, Bool.or_eq_true, Bool.and_eq_true, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at this
+          refine ⟨this.2, ?_⟩
+          rcases this.1 with ⟨x, own⟩ | ⟨x, own⟩
+          · exact .inl (done.kept j x (e.resolve_right (by rw [own]; exact Bool.false_ne_true)))
+          · exact x.imp (done.slot j) id
         by_cases ptr : ((Table.row t) k).callee = nowhere
-        · rw [ite_eq_left ptr] at shown
-          rw [ite_eq_left ptr, ite_eq_left ptr]
-          obtain ⟨_, _, _, pin, pout, _, _, _⟩ := f.pointer
-          rw [show ((Table.row t) k).callee = 0 from ptr] at inn kept pass
-          rw [pin] at inn
-          rw [pout] at kept
-          have same : ∀ j, has argumentRegs j = true → U' j = true ∨ X' j = A' j := fun j h => by
-            have := pass (inn j h); rwa [blank_plain (out_of arguments_plain h)] at this
+        · rw [ite_eq_left ptr, ite_eq_left ptr]
+          obtain ⟨_, _, _, pin, _, _, _, _, _, _, pfresh⟩ := f.pointer
+          rw [show ((Table.row t) k).callee = 0 from ptr] at inn kept
+          rw [pfresh] at kept
+          have same : Agree ((Table.contract t) 0).inn X' A' := fun j h => done.slot j (inn j h)
           cases e : w.resolve q with
           | none =>
             dsimp only
             split
-            · exact ⟨rfl, .unwind (carry_eq ⟨tame', fun j h => same j (within_iff.mp (show within shownRegs argumentRegs = true by decide) j h), fun _ e => by cases e⟩) frames⟩
+            · exact ⟨rfl, .unwind (carry_eq ⟨fun j h => same j (pin j (resumed_arguments j h)), fun _ e => by cases e⟩) frames⟩
             · exact breach_ok
           | some h =>
-            rw [e] at shown
-            dsimp only at shown ⊢
+            dsimp only
             refine match_unless fun loud => match_unless fun lands' => ?_
             have n0 : n = false := by
               cases n with
@@ -2627,13 +2255,13 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
             obtain ⟨below, _, tail⟩ := (fr.tail k3).resolve_left (fun e => lands' (by unfold lands; rw [fit.own]; dsimp only; rw [e.2]; rfl))
             obtain ⟨⟨_, held⟩, b⟩ := tail.resolve_right (fun e => by have := e.1; rw [show ((Table.row t) k).callee = 0 from ptr, f.pointer.2.2.2.2.2.2.2.2.1] at this; cases this)
             obtain ⟨Z, lo, link, _, level⟩ := back b (below_free below b) held
-            exact enter f (fun e => by cases e) tame' (fun j h => (same j h).imp (fun x => blank_or.mpr (.inr x)) id) (fun e => by cases e) (fun e => by cases e) (fun _ => rfl)
-              (fun j h => (kept j h).imp (fun x => ⟨rfl, x.2⟩) fun x => ⟨x.1, .inl (x.2.resolve_right (loses_pointer f j))⟩)
-              (fun _ f' rest' e => by subst e; rw [level]; exact link.head) shown frames
-        · rw [ite_eq_right ptr] at shown
-          rw [ite_eq_right ptr, ite_eq_right ptr]
-          refine enter f (fun _ => fit.callee) tame' (fun j h => pass (inn j h)) ?_ ?_ (fun e => by cases e)
-            (fun j h => (kept j h).imp id fun x => ⟨x.1, x.2.imp id fun g => ⟨rfl, g⟩⟩) ?_ shown (frames_ret frames pz)
+            have zero : ∀ {j}, ¬ has 0#128 j = true := by intro j; rw [has_zero]; exact Bool.false_ne_true
+            exact enter f (ptr := true) (fun e => by cases e) same (fun e => by cases e) (fun e => by cases e)
+              (fun j h => ⟨fun _ => have x := kept j h; ⟨x.1, x.2.resolve_right zero⟩, fun e => by cases e⟩)
+              (fun _ f' rest' e => by subst e; rw [level]; exact link.head) frames
+        · rw [ite_eq_right ptr, ite_eq_right ptr]
+          refine enter f (ptr := false) (fun _ => fit.callee) (fun j h => done.slot j (inn j h)) ?_ ?_
+            (fun j h => ⟨fun e => by (cases e), fun _ => ⟨(kept j h).1, (kept j h).2⟩⟩) ?_ (frames_ret frames pz)
           · intro _ j h; rw [noargs, has_zero] at h; cases h
           · intro e
             have own1 := owes.never e
@@ -2655,44 +2283,74 @@ theorem step (f : Facts t) (faith : Faithful t w) {c : Emitted V B} {a : Arm V B
         rw [ite_eq_right n0, ite_eq_right n0, ite_eq_right n1, ite_eq_right n1, ite_eq_right n2, ite_eq_right n2, ite_eq_right n3, ite_eq_right n3]
         exact breach_ok
 
--- The junk that makes the original program the emitted one: what that has in the same places.
-open Classical in
-noncomputable def mirror (t : Table) (w : World V B I) (c : Emitted V B) (u : Input V B I W) : Junk V B where
-  read := finds t c
-  shown := match cStep t w c u with
-    | .next c' _ => c'.slots
-    | _ => c.slots
-  bytes := match c.mode, u with
-    | .run k, .go i _ => match t.rows[k]? with
-      | some r => (w.c k (w.pick r.names (over r.load c.slots c.locals)) c.mem i).mem
-      | none => c.mem
-    | _, _ => c.mem
+-- What the statement at hand reads is the original's.
+theorem reads_same (f : Facts t) {c : Emitted V B} {a : Arm V B} (rel : Rel t c a) {k : Nat} {r : Row}
+    (mode : c.mode = .run k) (row : t.rows[k]? = some r) :
+    a.mode = .run k ∧ ∀ j, has r.names j = true → finds t c j = a.regs j := by
+  cases rel with
+  | run stands _ owes _ =>
+    cases mode
+    refine ⟨rfl, fun j hj => ?_⟩
+    have e := row_of row
+    subst e
+    have := (row_cases (f.row _ _ row stands.real).ok).2.1 j hj
+    rw [has_and, Bool.and_eq_true] at this
+    have := loads stands.loc stands.slot j this.1
+    unfold finds; dsimp only; rw [row]; exact this
+  | outside _ _ _ _ => cases mode
+  | unwind _ _ => cases mode
+  | seek _ _ _ => cases mode
 
-theorem mirror_told {c : Emitted V B} {u : Input V B I W} : Told t w c u (cStep t w c u) (mirror t w c u) := by
-  refine ⟨rfl, fun c' e h => ?_, fun k i others r mode input row => ?_⟩
-  · unfold mirror; dsimp only; rw [h]
-  · unfold mirror; dsimp only; rw [mode, input]; dsimp only; rw [row]
+theorem saveBytes_told (f : Facts t) {c : Emitted V B} {a : Arm V B} (rel : Rel t c a) {u : Input V B I W} :
+    Told t w c u (saveBytes t w a u) := by
+  intro k i others r mode input row
+  obtain ⟨atRow, equal⟩ := reads_same f rel mode row
+  unfold finds at equal
+  rw [mode] at equal
+  dsimp only at equal
+  rw [row] at equal
+  have same : c.mem = a.mem := by cases rel <;> rfl
+  unfold saveBytes
+  rw [atRow, input]
+  dsimp only
+  rw [row, same, pick_eq (show Agree r.names (over r.load c.slots c.locals) a.regs from equal)]
 
--- The original program with the emitted one's junk goes with it step by step, unless a breach ends it.
+noncomputable def policy (t : Table) (w : World V B I) (env : List (Event V B W) → Input V B I W) (a : Arm V B) (n : Nat) :
+    Option (Junk B) := match registers t w env a n with
+  | (h, .at a') => some (saveBytes t w a' (env h))
+  | _ => none
+
+theorem policy_eq (env : List (Event V B W) → Input V B I W) (a : Arm V B) (n : Nat) :
+    original t w env a n (policy t w env a) = registers t w env a n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    unfold original registers at ih ⊢
+    unfold run
+    rw [ih]
+    split
+    · rename_i h a' e
+      have p : policy t w env a n = some (saveBytes t w a' (env h)) := by unfold policy registers; rw [e]
+      rw [p]
+    · rfl
+
 theorem along (f : Facts t) (faith : Faithful t w) (placed : Placed t w) (env : List (Event V B W) → Input V B I W) {c : Emitted V B} {a : Arm V B}
-    (rel : Rel t c a) (sound : Sound t w a) : ∃ junk : Nat → Option (Junk V B), ∀ n,
-      (∃ h c' a', emitted t w env c n = (h, .at c') ∧ original t w env a n junk = (h, .at a') ∧ Rel t c' a' ∧ Sound t w a') ∨
-      (∃ h e, emitted t w env c n = (h, .ended e) ∧ original t w env a n junk = (h, .ended e) ∧ e ≠ .bad) ∨
-      ∃ b, (original t w env a n junk).2 = .ended (.breach b) := by
-  refine ⟨fun n => match emitted t w env c n with
-    | (h, .at c') => some (mirror t w c' (env h))
-    | _ => none, fun n => ?_⟩
+    (rel : Rel t c a) (sound : Sound t w a) : ∀ n,
+      (∃ h c' a', emitted t w env c n = (h, .at c') ∧ registers t w env a n = (h, .at a') ∧ Rel t c' a' ∧ Sound t w a') ∨
+      (∃ h e, emitted t w env c n = (h, .ended e) ∧ registers t w env a n = (h, .ended e) ∧ e ≠ .bad) ∨
+      ∃ b, (registers t w env a n).2 = .ended (.breach b) := by
+  intro n
   induction n with
   | zero => exact .inl ⟨[], c, a, rfl, rfl, rel, sound⟩
   | succ n ih =>
-    unfold emitted original at ih ⊢
+    unfold emitted registers at ih ⊢
     unfold run
     rcases ih with ⟨h, c', a', ec, ea, rel, sound⟩ | ⟨h, e, ec, ea, no⟩ | ⟨b, ea⟩
     · rw [ec, ea]
       dsimp only
-      have m := step f faith rel placed sound (env h) _ mirror_told
-      have s := frames_step f placed sound (env h, some (mirror t w c' (env h)))
-      generalize armStep t w a' (env h, some (mirror t w c' (env h))) = x at m s ⊢
+      have m := step f faith rel placed sound (env h) _ (saveBytes_told f rel)
+      have s := frames_step f placed sound (env h, some (saveBytes t w a' (env h)))
+      generalize armStep t w a' (env h, some (saveBytes t w a' (env h))) = x at m s ⊢
       generalize cStep t w c' (env h) = y at m ⊢
       cases x with
       | breach b => exact .inr (.inr ⟨b, rfl⟩)
@@ -2722,15 +2380,15 @@ def Spotted {S : Type} (m : S → Mode V) : Out S V B W → Prop
 theorem spotted_unless {S : Type} {m : S → Mode V} {c : Prop} {_ : Decidable c} {o o' : Out S V B W} (h : Spotted m o) (h' : Spotted m o') :
     Spotted m (if c then o else o') := by split <;> assumption
 
-theorem enter_spot {g : Nat} {ptr loose known : Bool} {left : Option (Nat → V)} {says : Option W} {s : Arm V B} :
-    Spotted Arm.mode (armEnter t w g ptr loose known left says s) := by
+theorem enter_spot {g : Nat} {ptr known : Bool} {says : Option W} {s : Arm V B} :
+    Spotted Arm.mode (armEnter t w g ptr known says s) := by
   unfold armEnter
   split
   · exact spotted_unless trivial trivial
   · exact spotted_unless trivial (spotted_unless (spotted_unless trivial rfl) (spotted_unless trivial (spotted_unless trivial rfl)))
 
-theorem return_spot {m : Mask} {left : Option (Nat → V)} {says : Option W} {s : Arm V B} {regs : Nat → V} :
-    Spotted Arm.mode (armReturn t w m left says s regs) := by
+theorem return_spot {m : Mask} {says : Option W} {s : Arm V B} {regs : Nat → V} :
+    Spotted Arm.mode (armReturn t w m says s regs) := by
   unfold armReturn
   split
   · trivial
@@ -2740,20 +2398,22 @@ theorem return_spot {m : Mask} {left : Option (Nat → V)} {says : Option W} {s 
     · exact rfl
     · split <;> first | trivial | exact rfl
 
-theorem arm_spot {a : Arm V B} {u : Input V B I W × Option (Junk V B)} : Spotted Arm.mode (armStep t w a u) := by
+theorem arm_spot {a : Arm V B} {u : Input V B I W × Option (Junk B)} : Spotted Arm.mode (armStep t w a u) := by
   unfold armStep
   dsimp only
   split
   · split
+    · trivial
     · split
-      · trivial
-      · refine spotted_unless trivial (spotted_unless trivial (spotted_unless trivial (spotted_unless trivial (spotted_unless rfl (spotted_unless (spotted_unless ?_ enter_spot)
-          (spotted_unless (spotted_unless trivial return_spot) (spotted_unless (spotted_unless ?_ enter_spot) trivial)))))))
+      · refine spotted_unless trivial (spotted_unless trivial (spotted_unless trivial (spotted_unless trivial (spotted_unless rfl (spotted_unless (spotted_unless ?_ ?_)
+          (spotted_unless (spotted_unless trivial return_spot) (spotted_unless (spotted_unless ?_ ?_) trivial)))))))
         · split <;> first | trivial | exact enter_spot
+        · exact enter_spot
         · split
           · exact spotted_unless rfl trivial
           · exact spotted_unless trivial (spotted_unless trivial enter_spot)
-    · trivial
+        · exact enter_spot
+      · trivial
   · split
     · trivial
     · trivial
@@ -2793,53 +2453,35 @@ theorem run_spot {S U : Type} {m : S → Mode V} {step : S → Input V B I W × 
     · rename_i r no
       exact absurd e (no h s')
 
--- What the statement at hand reads is the original's, or nobody has set it.
-theorem reads_near (f : Facts t) {c : Emitted V B} {a : Arm V B} (rel : Rel t c a) (sound : Sound t w a) {k : Nat} {r : Row}
-    (mode : c.mode = .run k) (row : t.rows[k]? = some r) : a.mode = .run k ∧ ∀ j, has r.names j = true →
-      finds t c j = a.regs j ∨ blank t r.owner a.own a.void j = true := by
-  cases rel with
-  | @run k' L X A _ _ _ _ _ _ _ _ O U _ stands owes _ =>
-    cases mode
-    refine ⟨rfl, fun j hj => ?_⟩
-    have e := row_of row
-    subst e
-    have ok := row_cases (f.row _ _ row stands.real).ok
-    have := ok.2.1 j hj
-    rw [has_and, Bool.and_eq_true] at this
-    cases sound with
-    | run _ _ holds _ _ =>
-      have near : ∀ {m : Mask} {x y : Nat → V}, Said t k O U m x y → Near t ((Table.row t) k).owner O U m x y := fun h j m => (h j m).elim (fun x => by
-        obtain ⟨b, u, x⟩ := vague_bit x
-        exact .inl (blank_or.mpr (.inl (by rw [undefined_of (f.row _ _ row stands.real).own, b, u, (holds.held j b x).2]; rfl)))) id
-      have := loads (near stands.loc) (near stands.slot) j this.1
-      refine this.symm.imp (fun x => ?_) id
-      unfold finds; dsimp only; rw [row]; exact x
-  | outside _ _ _ _ => cases mode
-  | unwind _ _ => cases mode
-  | seek _ _ _ => cases mode
-
 theorem sound (h : accept t = true) : Refines t := by
-  intro V B I W w faith placed env g regs locals slots loose m same a arm c
+  intro V B I W w faith placed env g regs locals slots m same a arm c
   have f := facts h
-  obtain ⟨junk, go⟩ := along f faith placed env (.outside (n := false) (R := fun _ => False) same (fun _ h => h.elim) (fun e => by cases e) .nil :
-    Rel t (⟨.outside g, locals, slots, m, []⟩ : Emitted V B) a) (.outside (Z := regs) (s := 0) (fun _ _ _ => rfl) (.inl rfl) .nil)
-  -- the original with that junk has the emitted program's events
-  have both : ∀ n, Spared t w env a n → (∃ h c' a', c n = (h, .at c') ∧ arm n junk = (h, .at a') ∧ Rel t c' a' ∧ Sound t w a') ∨
-      ∃ h e, c n = (h, .ended e) ∧ arm n junk = (h, .ended e) ∧ e ≠ .bad := fun n spared => by
-    rcases go n with x | x | ⟨b, ea⟩
-    · exact .inl x
-    · exact .inr x
-    · have ea : (arm n junk).2 = _ := ea
-      exact absurd (show (decides (arm n junk)).2 = some (.breach b) by unfold decides; rw [ea]) (spared junk b)
-  have alike : ∀ n, Spared t w env a n → (c n).1 = (arm n junk).1 ∧ decides (c n) = decides (arm n junk) ∧ (decides (c n)).2 ≠ some .bad := fun n spared => by
-    rcases both n spared with ⟨h, c', a', ec, ea, _, _⟩ | ⟨h, e, ec, ea, no⟩
-    · rw [ec, ea]; exact ⟨rfl, rfl, fun e => by cases e⟩
-    · rw [ec, ea]; exact ⟨rfl, rfl, fun e' => no (by cases e'; rfl)⟩
-  refine ⟨⟨junk, fun n spared => ⟨(alike n spared).1, (alike n spared).2.1, (alike n spared).2.2, fun c' k r at' mode row => ?_⟩⟩, fun n spared calm => ?_⟩
-  · rcases both n spared with ⟨h, c1, a1, ec, ea, rel, sound⟩ | ⟨h, e, ec, ea, no⟩
-    · rw [ec] at at'; cases at'
-      exact ⟨a1, by rw [ea], reads_near f rel sound mode row⟩
-    · rw [ec] at at'; cases at'
+  let junk := policy t w env a
+  have go := along f faith placed env (.outside (n := false) (R := fun _ => False) same (fun _ h => h.elim) (fun e => by cases e) .nil :
+    Rel t (⟨.outside g, locals, slots, m, [], slots⟩ : Emitted V B) a) (.outside (Z := regs) (s := 0) (fun _ _ _ => rfl) (.inl rfl) .nil)
+  have exactRun : ∀ n, (∀ b, (decides (registers t w env a n)).2 ≠ some (.breach b)) →
+      (c n).1 = (registers t w env a n).1 ∧ decides (c n) = decides (registers t w env a n) ∧
+        (decides (c n)).2 ≠ some .bad ∧ Reads t (c n).2 (registers t w env a n).2 := by
+    intro n spared
+    rcases go n with ⟨h, c', a', ec, ea, rel, _⟩ | ⟨h, e, ec, ea, no⟩ | ⟨b, ea⟩
+    · change c n = _ at ec
+      rw [ec, ea]
+      refine ⟨rfl, rfl, (fun e => by cases e), ?_⟩
+      intro state k r at' mode row
+      cases at'
+      exact ⟨a', rfl, reads_same f rel mode row⟩
+    · change c n = _ at ec
+      rw [ec, ea]
+      exact ⟨rfl, rfl, fun e' => no (by cases e'; rfl), fun _ _ _ e => by cases e⟩
+    · exact absurd (show (decides (registers t w env a n)).2 = some (.breach b) by unfold decides; rw [ea]) (spared b)
+  have alike : ∀ n, Spared t w env a n → (c n).1 = (arm n junk).1 ∧ decides (c n) = decides (arm n junk) ∧
+      (decides (c n)).2 ≠ some .bad ∧ Reads t (c n).2 (arm n junk).2 := by
+    intro n spared
+    have eq : arm n junk = registers t w env a n := policy_eq env a n
+    rw [eq]
+    exact exactRun n (fun b => by rw [← eq]; exact spared junk b)
+  refine ⟨exactRun, ⟨junk, alike⟩, ?_⟩
+  intro n spared calm
   have steady : decides (arm n junk) = decides (arm n untouched) := calm junk
   have same := alike n spared
   refine ⟨same.2.1.trans steady, fun i e e' he he' => ⟨fun x => ?_, fun j => ?_⟩, fun c' k r at' mode row => ?_⟩
@@ -2849,41 +2491,38 @@ theorem sound (h : accept t = true) : Refines t := by
   · by_cases eq : e.seen j = e'.seen j
     · exact .inl eq
     · exact .inr ⟨junk, e, by rw [← same.1]; exact he, eq⟩
-  · rcases both n spared with ⟨h, c1, a1, ec, ea, rel, sound⟩ | ⟨h, e, ec, ea, no⟩
-    · rw [ec] at at'
-      cases at'
-      obtain ⟨mode1, near⟩ := reads_near f rel sound mode row
-      -- the original as it is is at the same place
-      have ended : (decides (arm n untouched)).2 = none := by rw [← steady, ea]; rfl
-      have sights : (arm n untouched).1.map Event.sight = h.map Event.sight := by
-        have := congrArg Prod.fst steady; rw [ea] at this; exact this.symm
-      cases real : arm n untouched with
-      | mk h' now =>
-        rw [real] at ended sights
-        cases now with
-        | ended e => cases ended
-        | «at» a' =>
-          have one := run_spot (m := Arm.mode) (fun _ _ => arm_spot) (show run (armStep t w) env junk a n = (h, .at a1) from ea)
-          have two := run_spot (m := Arm.mode) (fun _ _ => arm_spot) (show run (armStep t w) env untouched a n = (h', .at a') from real)
-          have mode' : a'.mode = .run k := by
-            rcases one with ⟨rfl, rfl⟩ | ⟨h1, e1, rfl, s1⟩
-            · cases mode1
-            · rcases two with ⟨rfl, _⟩ | ⟨h2, e2, rfl, s2⟩
-              · rw [List.map_append] at sights; exact absurd sights.symm (by simp)
-              · rw [List.map_append, List.map_append] at sights
-                have last := (List.append_inj' sights rfl).2
-                have last : e2.sight = e1.sight := (List.cons.inj last).1
-                rw [last, s1, mode1] at s2
-                cases q : a'.mode with
-                | run k' => rw [q] at s2; cases s2; rfl
-                | outside _ => rw [q] at s2; cases s2
-                | unwind _ _ => rw [q] at s2; cases s2
-                | seek _ _ _ => rw [q] at s2; cases s2
-          refine ⟨a', rfl, mode', fun j hj => ?_⟩
-          by_cases eq : a1.regs j = a'.regs j
-          · exact (near j hj).imp (fun x => x.trans eq) fun x => ⟨junk, a1, by rw [ea], .inl x⟩
-          · exact .inr ⟨junk, a1, by rw [ea], .inr eq⟩
-    · rw [ec] at at'; cases at'
+  · obtain ⟨a1, state, mode1, near⟩ := same.2.2.2 c' k r at' mode row
+    obtain ⟨h, ea⟩ : ∃ h, arm n junk = (h, .at a1) := ⟨(arm n junk).1, by rw [← state]⟩
+    -- the original as it is is at the same place
+    have ended : (decides (arm n untouched)).2 = none := by rw [← steady, ea]; rfl
+    have sights : (arm n untouched).1.map Event.sight = h.map Event.sight := by
+      have := congrArg Prod.fst steady; rw [ea] at this; exact this.symm
+    cases real : arm n untouched with
+    | mk h' now =>
+      rw [real] at ended sights
+      cases now with
+      | ended e => cases ended
+      | «at» a' =>
+        have one := run_spot (m := Arm.mode) (fun _ _ => arm_spot) (show run (armStep t w) env junk a n = (h, .at a1) from ea)
+        have two := run_spot (m := Arm.mode) (fun _ _ => arm_spot) (show run (armStep t w) env untouched a n = (h', .at a') from real)
+        have mode' : a'.mode = .run k := by
+          rcases one with ⟨rfl, rfl⟩ | ⟨h1, e1, rfl, s1⟩
+          · cases mode1
+          · rcases two with ⟨rfl, _⟩ | ⟨h2, e2, rfl, s2⟩
+            · rw [List.map_append] at sights; exact absurd sights.symm (by simp)
+            · rw [List.map_append, List.map_append] at sights
+              have last := (List.append_inj' sights rfl).2
+              have last : e2.sight = e1.sight := (List.cons.inj last).1
+              rw [last, s1, mode1] at s2
+              cases q : a'.mode with
+              | run k' => rw [q] at s2; cases s2; rfl
+              | outside _ => rw [q] at s2; cases s2
+              | unwind _ _ => rw [q] at s2; cases s2
+              | seek _ _ _ => rw [q] at s2; cases s2
+        refine ⟨a', rfl, mode', fun j hj => ?_⟩
+        by_cases eq : a1.regs j = a'.regs j
+        · exact .inl ((near j hj).trans eq)
+        · exact .inr ⟨junk, a1, by rw [ea], eq⟩
 
 end Simulation
 end Proof

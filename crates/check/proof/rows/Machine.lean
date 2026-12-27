@@ -489,16 +489,15 @@ structure Contract.Small (c : Contract) : Prop where
   kind : c.kind < 18446744073709551616
   never : c.never < 18446744073709551616
   early : c.early < 18446744073709551616
-  undef : c.undef < 18446744073709551616
   saves : c.saves < 18446744073709551616
   part : c.part < 18446744073709551616
   lands : c.lands < 18446744073709551616
   quiet : c.quiet < 18446744073709551616
   home : ∀ j, c.home j < 18446744073709551616
 
-theorem decode_row {bs : List AllocByte} {vs : List Val} {o0 o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12 o13 o14 o15 o16 o17 o18 o19 o20 o21 o22 o23 o24 o25 o26 o27 o28 o29 o30 : Nat}
-    (h : decodeStructFieldsV2 profileV2TargetEndian bs [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25, o26, o27, o28, o29, o30]
-      ([.int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false]) = .ok (some vs)) : ∃ r : Row, Row.Small r ∧ Val.tuple vs = rowVal r := by
+theorem decode_row {bs : List AllocByte} {vs : List Val} {o0 o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12 o13 o14 o15 o16 o17 o18 o19 o20 o21 o22 o23 o24 o25 o26 o27 o28 o29 : Nat}
+    (h : decodeStructFieldsV2 profileV2TargetEndian bs [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25, o26, o27, o28, o29]
+      ([.int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false]) = .ok (some vs)) : ∃ r : Row, Row.Small r ∧ Val.tuple vs = rowVal r := by
   obtain ⟨b0, t0, e0, l0, h⟩ := fields_cons h
   obtain ⟨b1, t1, e1, l1, h⟩ := fields_cons h
   obtain ⟨b2, t2, e2, l2, h⟩ := fields_cons h
@@ -529,17 +528,16 @@ theorem decode_row {bs : List AllocByte} {vs : List Val} {o0 o1 o2 o3 o4 o5 o6 o
   obtain ⟨b27, t27, e27, l27, h⟩ := fields_cons h
   obtain ⟨b28, t28, e28, l28, h⟩ := fields_cons h
   obtain ⟨b29, t29, e29, l29, h⟩ := fields_cons h
-  obtain ⟨b30, t30, e30, l30, h⟩ := fields_cons h
   have last := fields_nil h
-  refine ⟨⟨b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20, b21.toNat, b22.toNat, b23.toNat, b24.toNat, b25.toNat, b26.toNat, b27.toNat, b28.toNat, b29.toNat, b30.toNat⟩, ⟨l0, l1, l2, l3, l4, l5, l21, l22, l23, l24, l25, l26, l27, l28, l29, l30⟩, ?_⟩
-  rw [e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29, e30, last]
+  refine ⟨⟨b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4.toNat, b5.toNat, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20.toNat, b21.toNat, b22.toNat, b23.toNat, b24.toNat, b25.toNat, b26.toNat, b27.toNat, b28.toNat, b29.toNat⟩, ⟨l0, l1, l2, l3, l4, l5, l20, l21, l22, l23, l24, l25, l26, l27, l28, l29⟩, ?_⟩
+  rw [e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29, last]
   unfold rowVal mask
   dsimp only
   rw [← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of, ← word_of]
 
-theorem decode_contract {bs : List AllocByte} {vs : List Val} {o0 o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12 o13 o14 o15 o16 o17 o18 o19 o20 o21 o22 o23 o24 o25 o26 o27 o28 o29 o30 o31 o32 : Nat}
-    (h : decodeStructFieldsV2 profileV2TargetEndian bs [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25, o26, o27, o28, o29, o30, o31, o32]
-      ([.int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false]) = .ok (some vs)) : ∃ r : Contract, Contract.Small r ∧ Val.tuple vs = contractVal r := by
+theorem decode_contract {bs : List AllocByte} {vs : List Val} {o0 o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11 o12 o13 o14 o15 o16 o17 o18 o19 o20 o21 o22 o23 o24 o25 o26 o27 o28 o29 o30 o31 : Nat}
+    (h : decodeStructFieldsV2 profileV2TargetEndian bs [o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15, o16, o17, o18, o19, o20, o21, o22, o23, o24, o25, o26, o27, o28, o29, o30, o31]
+      ([.int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i128 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false, .int .i64 false]) = .ok (some vs)) : ∃ r : Contract, Contract.Small r ∧ Val.tuple vs = contractVal r := by
   obtain ⟨b0, t0, e0, l0, h⟩ := fields_cons h
   obtain ⟨b1, t1, e1, l1, h⟩ := fields_cons h
   obtain ⟨b2, t2, e2, l2, h⟩ := fields_cons h
@@ -572,11 +570,10 @@ theorem decode_contract {bs : List AllocByte} {vs : List Val} {o0 o1 o2 o3 o4 o5
   obtain ⟨b29, t29, e29, l29, h⟩ := fields_cons h
   obtain ⟨b30, t30, e30, l30, h⟩ := fields_cons h
   obtain ⟨b31, t31, e31, l31, h⟩ := fields_cons h
-  obtain ⟨b32, t32, e32, l32, h⟩ := fields_cons h
   have last := fields_nil h
-  refine ⟨⟨b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4, b5, b6, b7, b8, b9, b10.toNat, b11.toNat, b12.toNat, b13.toNat, b14.toNat, fun j => match j with | 19 => b15.toNat | 20 => b16.toNat | 21 => b17.toNat | 22 => b18.toNat | 23 => b19.toNat | 24 => b20.toNat | 25 => b21.toNat | 26 => b22.toNat | 27 => b23.toNat | 28 => b24.toNat | 40 => b25.toNat | 41 => b26.toNat | 42 => b27.toNat | 43 => b28.toNat | 44 => b29.toNat | 45 => b30.toNat | 46 => b31.toNat | 47 => b32.toNat | _ => 0⟩, ⟨l0, l1, l2, l3, l10, l11, l12, l13, l14, fun j => by dsimp only; split <;> first | assumption | decide⟩, ?_⟩
-  rw [e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29, e30, e31, e32, last]
-  rw [word_of b0, word_of b1, word_of b2, word_of b3, word_of b10, word_of b11, word_of b12, word_of b13, word_of b14, word_of b15, word_of b16, word_of b17, word_of b18, word_of b19, word_of b20, word_of b21, word_of b22, word_of b23, word_of b24, word_of b25, word_of b26, word_of b27, word_of b28, word_of b29, word_of b30, word_of b31, word_of b32]
+  refine ⟨⟨b0.toNat, b1.toNat, b2.toNat, b3.toNat, b4, b5, b6, b7, b8, b9, b10.toNat, b11.toNat, b12.toNat, b13.toNat, fun j => match j with | 19 => b14.toNat | 20 => b15.toNat | 21 => b16.toNat | 22 => b17.toNat | 23 => b18.toNat | 24 => b19.toNat | 25 => b20.toNat | 26 => b21.toNat | 27 => b22.toNat | 28 => b23.toNat | 40 => b24.toNat | 41 => b25.toNat | 42 => b26.toNat | 43 => b27.toNat | 44 => b28.toNat | 45 => b29.toNat | 46 => b30.toNat | 47 => b31.toNat | _ => 0⟩, ⟨l0, l1, l2, l3, l10, l11, l12, l13, fun j => by dsimp only; split <;> first | assumption | decide⟩, ?_⟩
+  rw [e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15, e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29, e30, e31, last]
+  rw [word_of b0, word_of b1, word_of b2, word_of b3, word_of b10, word_of b11, word_of b12, word_of b13, word_of b14, word_of b15, word_of b16, word_of b17, word_of b18, word_of b19, word_of b20, word_of b21, word_of b22, word_of b23, word_of b24, word_of b25, word_of b26, word_of b27, word_of b28, word_of b29, word_of b30, word_of b31]
   rfl
 
 theorem struct_fields {l : StructLayout} {fs : List MirTy} {bs : List AllocByte} {v : Val}
@@ -816,18 +813,18 @@ def D.kind : D → K
 def D.fields : D → List D
   | .row r => [.word .i64 r.kind, .word .i64 r.next, .word .i64 r.other, .word .i64 r.callee, .word .i64 r.owner, .word .i64 r.address,
       .mask r.names, .mask r.sets, .mask r.reads, .mask r.writes, .mask r.load, .mask r.store, .mask r.spoil, .mask r.direct,
-      .mask r.toLocal, .mask r.toSlot, .mask r.loc, .mask r.slot, .mask r.kept, .mask r.old, .mask r.unset, .word .i64 r.base, .word .i64 r.made,
+      .mask r.toLocal, .mask r.toSlot, .mask r.loc, .mask r.slot, .mask r.kept, .mask r.old, .word .i64 r.base, .word .i64 r.made,
       .word .i64 r.low, .word .i64 r.high, .word .i64 r.moves, .word .i64 r.a, .word .i64 r.b, .word .i64 r.c, .word .i64 r.d, .word .i64 r.bank]
   | .contract c => [.word .i64 c.entry, .word .i64 c.kind, .word .i64 c.never, .word .i64 c.early, .mask c.inn, .mask c.out,
-      .mask c.args, .mask c.ret, .mask c.keeps, .mask c.unset, .word .i64 c.undef, .word .i64 c.saves, .word .i64 c.part, .word .i64 c.lands, .word .i64 c.quiet,
+      .mask c.args, .mask c.ret, .mask c.keeps, .mask c.fresh, .word .i64 c.saves, .word .i64 c.part, .word .i64 c.lands, .word .i64 c.quiet,
       .word .i64 (c.home 19), .word .i64 (c.home 20), .word .i64 (c.home 21), .word .i64 (c.home 22), .word .i64 (c.home 23), .word .i64 (c.home 24), .word .i64 (c.home 25),
       .word .i64 (c.home 26), .word .i64 (c.home 27), .word .i64 (c.home 28), .word .i64 (c.home 40), .word .i64 (c.home 41), .word .i64 (c.home 42),
       .word .i64 (c.home 43), .word .i64 (c.home 44), .word .i64 (c.home 45), .word .i64 (c.home 46), .word .i64 (c.home 47)]
   | _ => []
 
 def K.fields : K → List K
-  | .row => List.replicate 6 (.word .i64) ++ List.replicate 15 .mask ++ List.replicate 10 (.word .i64)
-  | .contract => List.replicate 4 (.word .i64) ++ List.replicate 6 .mask ++ List.replicate 23 (.word .i64)
+  | .row => List.replicate 6 (.word .i64) ++ List.replicate 14 .mask ++ List.replicate 10 (.word .i64)
+  | .contract => List.replicate 4 (.word .i64) ++ List.replicate 6 .mask ++ List.replicate 22 (.word .i64)
   | _ => []
 
 def half : IntWidth → Bool
@@ -1093,15 +1090,15 @@ theorem field_ok {d f : D} {k : Nat} (h : at? d.fields k = some f) (fits : d.Fit
     have s : Row.Small r := fits
     have m := at_mem h
     simp only [D.fields, List.mem_cons, List.not_mem_nil, or_false] at m
-    rcases m with m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m <;> subst m <;>
+    rcases m with m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m <;> subst m <;>
       first | trivial | exact ⟨rfl, s.kind⟩ | exact ⟨rfl, s.next⟩ | exact ⟨rfl, s.other⟩ | exact ⟨rfl, s.callee⟩ | exact ⟨rfl, s.owner⟩ | exact ⟨rfl, s.address⟩ | exact ⟨rfl, s.base⟩ | exact ⟨rfl, s.made⟩ | exact ⟨rfl, s.low⟩ | exact ⟨rfl, s.high⟩ | exact ⟨rfl, s.moves⟩ | exact ⟨rfl, s.a⟩ | exact ⟨rfl, s.b⟩ | exact ⟨rfl, s.c⟩ | exact ⟨rfl, s.d⟩ | exact ⟨rfl, s.bank⟩
   | contract c =>
     refine ⟨?_, _, rfl, get _ rfl⟩
     have s : Contract.Small c := fits
     have m := at_mem h
     simp only [D.fields, List.mem_cons, List.not_mem_nil, or_false] at m
-    rcases m with m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m <;> subst m <;>
-      first | trivial | exact ⟨rfl, s.entry⟩ | exact ⟨rfl, s.kind⟩ | exact ⟨rfl, s.never⟩ | exact ⟨rfl, s.early⟩ | exact ⟨rfl, s.undef⟩ | exact ⟨rfl, s.saves⟩ | exact ⟨rfl, s.part⟩ | exact ⟨rfl, s.lands⟩ | exact ⟨rfl, s.quiet⟩ | exact ⟨rfl, s.home _⟩
+    rcases m with m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m | m <;> subst m <;>
+      first | trivial | exact ⟨rfl, s.entry⟩ | exact ⟨rfl, s.kind⟩ | exact ⟨rfl, s.never⟩ | exact ⟨rfl, s.early⟩ | exact ⟨rfl, s.saves⟩ | exact ⟨rfl, s.part⟩ | exact ⟨rfl, s.lands⟩ | exact ⟨rfl, s.quiet⟩ | exact ⟨rfl, s.home _⟩
   | _ => cases h
 
 -- An expression evaluates to what `den` says.

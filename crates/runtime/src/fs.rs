@@ -779,12 +779,15 @@ fn adopt(fd: i32, flags: i32, to_end: bool) -> Result<u64, i32> {
     Ok(f)
 }
 
+#[cfg(target_family = "wasm")]
+crate::switches! { ONE_CLOSE = "tip-log-closed-once" }
+
 // A tick can unlock many tips: with a spare descriptor OPFS flushes the log once.
 #[cfg(target_family = "wasm")]
 #[unsafe(export_name = "wrap__ZN3Map14updateEntitiesEb")]
 extern "C" fn update_entities(c: &mut Ctx, real: Real) {
     let t = thread(c);
-    if unsafe { (*t).log_batch } != 0 {
+    if unsafe { (*t).log_batch } != 0 || !ONE_CLOSE.on() {
         return real(c);
     }
     unsafe { (*t).log_batch = -1 };

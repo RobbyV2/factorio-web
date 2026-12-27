@@ -1,0 +1,13 @@
+tags = ["tested-byte-for-byte", "drawing", "skips-work", "fewer-instructions"]
+# Tested, not proven.
+replace = "draw.cpp"
+
+[functions]
+_ZN16DrawCommandBatch17flushSpritesBatchEb = "4fd8cc85a09b81a1f9c1588ec4668fb334b1478c7bef41f60944c41da5772f3e"
+_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj = "a3bba1fb30eeba2a5d342fd2235f8e79ffea21d11ad36809b432691fa7d08464"
+_ZN17GraphicsInterface12bindBindingsERK12DrawBindings = "7c4f44c5beb9570931b916051cb9827103318ef5a6d5a6fb9fbf6877e6f2418f"
+_ZN23GraphicsInterfaceOpenGL11bindTextureEjRK19PipelineStateObjectPK11VideoBitmapPK12SamplerState = "af5c75e14cb59f7f19d144e6bef677673de0e1d1545fb3b8ddfd7b4123596980"
+
+[[copy]]
+function = "_ZN16DrawCommandBatch17flushSpritesBatchEb"
+change = [{ old = 'L+134c:x9 = MEM(U64, x19, 536);', new = 'L+134c:from_list(c, sp, x27, x26, x20, x8); x9 = MEM(U64, x19, 536);' }]

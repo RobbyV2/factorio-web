@@ -24,7 +24,10 @@ async function compileGame() {
   return WebAssembly.compileStreaming(new Response(response.body, response));
 }
 
-function prepare(scope, build, signal) {
+const installError = (e) => e.name == 'QuotaExceededError'
+  ? 'Not enough storage to install the game. Free up disk space and try again.' : e.message;
+
+function prepare(scope, build, signal, finish, overlap) {
   return new Promise((resolve, reject) => {
     const worker = new Worker('loader.js');
     const listeners = new AbortController();
@@ -41,12 +44,13 @@ function prepare(scope, build, signal) {
       }, { signal: listeners.signal });
     }
     let playing = false;
+    const fail = (e) => playing ? finish(installError(e)) : reject(e);
     worker.onmessage = ({ data }) => {
       if (data.progress && !playing) {
         if (data.progress.stored == data.progress.total) status.textContent = 'Preparing game';
         else report('Loading', data.progress);
       }
-      if (data.error) reject(data.error);
+      if (data.error) fail(data.error);
       if (data.paused) console.warn('Background installation paused:', data.paused);
       if (data.ready) {
         playing = true;
@@ -63,9 +67,9 @@ function prepare(scope, build, signal) {
     };
     worker.onerror = (e) => {
       stop();
-      reject(new Error(e.message || 'Could not load the installer.'));
+      fail(new Error(e.message || 'Could not load the installer.'));
     };
-    worker.postMessage({ scope, build, stream: !localStorage.getItem(fullInstall) });
+    worker.postMessage({ scope, build, stream: !localStorage.getItem(fullInstall), overlap });
   });
 }
 
@@ -104,10 +108,10 @@ function network() {
   const saved = relayAddress(localStorage.getItem('relay'));
   if (!saved) localStorage.removeItem('relay');
   let relay = saved?.href ?? own;
-  const useRelay = (value, fromLink = false) => {
+  const useRelay = (value, fromLink = false, invalid = alert) => {
     const url = relayAddress(value);
     if (!url) {
-      alert('Enter a ws:// or wss:// address without a login or fragment. Use the separate login fields in Settings → Relay.');
+      invalid('Enter a ws:// or wss:// address without a login or fragment. Use the separate login fields in Settings → Relay.');
       return false;
     }
     if (url.href != relay && (fromLink || url.hostname != location.hostname) &&
@@ -281,7 +285,19 @@ async function start() {
     if (controller) throw new Error('The page is not cross-origin isolated.');
     return reload();
   }
-  if (await prepare(registration.scope, await installed, running.signal)) return reload();
+  const finish = (message) => {
+    if (running.signal.aborted) return;
+    running.abort();
+    try {
+      reload(message);
+    } catch (e) {
+      // If the history entry cannot be saved, the error stays visible.
+      end(message ?? e.message);
+    }
+  };
+  const overlap = (navigator.deviceMemory ?? 8) > 4 && !localStorage.getItem('memoryLimit');
+  const image = overlap ? fetch('image.bin').then((r) => r.ok ? r.arrayBuffer() : null).catch(() => null) : null;
+  if (await prepare(registration.scope, await installed, running.signal, finish, overlap)) return reload();
   status.textContent = 'Starting Factorio';
   // Firefox asks the player, so only once. Chromium decides silently and may agree later.
   const noticed = localStorage.getItem('storageNotice');
@@ -298,17 +314,9 @@ async function start() {
   const restart = JSON.parse(sessionStorage.getItem('arguments') ?? '[]');
   sessionStorage.removeItem('arguments');
   if (server && !restart.length) restart.push('--mp-connect', server);
-  const finish = (message) => {
-    if (running.signal.aborted) return;
-    running.abort();
-    try {
-      reload(message);
-    } catch (e) {
-      // If the history entry cannot be saved, the error stays visible.
-      end(message ?? e.message);
-    }
-  };
+  if (running.signal.aborted) return;
   window.Module = {
+    imageBytes: image,
     onFirstFrame: () => { status.textContent = ''; },
     onPlaying: playSession(running.signal),
     openedFiles,
@@ -341,6 +349,4 @@ async function start() {
   document.body.append(script);
 }
 
-start().catch((e) => {
-  end(e.name == 'QuotaExceededError' ? 'Not enough storage to install the game. Free up disk space and try again.' : e.message);
-});
+start().catch((e) => end(installError(e)));

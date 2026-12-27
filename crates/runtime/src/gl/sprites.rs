@@ -7,6 +7,8 @@ const TRIANGLES: u32 = 4;
 const FLOAT: u32 = 0x1406;
 const STRIDE: usize = 24;
 
+crate::switches! { REMEMBERED = "remembered-sprite-inputs" }
+
 // lets GL calls without pending work skip the lock
 static PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -39,6 +41,10 @@ impl Sprites {
             targets: BTreeSet::new(),
             queries: BTreeSet::new(),
         }
+    }
+
+    pub(super) fn usable(&self, texture: u32) -> bool {
+        self.queries.is_empty() && !self.targets.contains(&texture)
     }
 }
 
@@ -103,7 +109,8 @@ impl State {
         if mode != TRIANGLES || kind != UNSIGNED_INT || count <= 0 {
             return None;
         }
-        let inputs = self.sprites.inputs.or_else(|| self.sprite_inputs())?;
+        let known = self.sprites.inputs.filter(|_| REMEMBERED.on());
+        let inputs = known.or_else(|| self.sprite_inputs())?;
         let tex = self.units[inputs.unit].textures[0];
         if tex == 0 || self.sprites.targets.contains(&tex) {
             return None;
@@ -140,7 +147,17 @@ impl State {
         true
     }
 
-    fn flush_sprites(&mut self) {
+    pub(super) fn flush_sprites(&mut self) {
+        self.flush_pairs();
+        self.flush_records();
+        PENDING.store(false, Ordering::Relaxed);
+    }
+
+    pub(super) fn records_pending(&self) {
+        PENDING.store(true, Ordering::Relaxed);
+    }
+
+    fn flush_pairs(&mut self) {
         if self.sprites.run.is_empty() {
             return;
         }
@@ -208,7 +225,6 @@ impl State {
         }
         self.sprites.run.clear();
         self.sprites.inputs = None;
-        PENDING.store(false, Ordering::Relaxed);
     }
 }
 
@@ -236,6 +252,7 @@ pub(super) extern "C" fn bind_texture(target: u32, texture: u32) {
         }
         s.flush_sprites();
         if target == TEXTURE_2D && mesa().is_some() {
+            s.records.invalidate(s.unit);
             s.unit_at(s.unit).textures[0] = texture;
         }
         false
@@ -256,6 +273,7 @@ pub(super) extern "C" fn bind_sampler(unit: u32, sampler: u32) {
             }
             s.flush_sprites();
             if mesa().is_some() {
+                s.records.invalidate(u);
                 s.unit_at(u).sampler = sampler;
             }
             false
@@ -269,6 +287,9 @@ pub(super) extern "C" fn bind_sampler(unit: u32, sampler: u32) {
 
 pub(super) extern "C" fn delete_samplers(n: i32, samplers: P) {
     STATE.with(|s| {
+        for &id in names(n, samplers) {
+            s.records.forget(id, true);
+        }
         for u in &mut s.units {
             if names(n, samplers).contains(&u.sampler) {
                 u.sampler = 0;
@@ -282,6 +303,7 @@ pub(super) extern "C" fn delete_textures(n: i32, textures: P) {
     STATE.with(|s| {
         for id in names(n, textures) {
             s.sprites.targets.remove(id);
+            s.records.forget(*id, false);
             for u in &mut s.units {
                 if u.textures[0] == *id {
                     u.textures[0] = 0;

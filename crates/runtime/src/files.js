@@ -65,7 +65,7 @@ addToLibrary({
     })().finally(() => (pack.opening = null))),
 
   _data_list__sig: 'vppp',
-  _data_list__deps: ['$gamePacks', '$soundCache', '$holdPacks', '$opfsAnswer', '$stringToNewUTF8'],
+  _data_list__deps: ['$gamePacks', '$soundCache', '$holdPacks', 'holds_packs', '$opfsAnswer', '$stringToNewUTF8'],
   _data_list: (ctx, list, out) =>
     opfsAnswer(ctx, out, async () => {
       const [text, [count, packs, , start, sounds = []], root] = await Promise.all([
@@ -81,7 +81,7 @@ addToLibrary({
         gamePacks.push(unique.get(hash));
       }
       for (const [length, ...entry] of sounds) soundCache.set(length, entry);
-      holdPacks(start).catch((e) => err(`Reading ahead failed: ${e.message}`));
+      if (_holds_packs()) holdPacks(start).catch((e) => err(`Reading ahead failed: ${e.message}`));
       {{{ makeSetValue('list', 0, 'stringToNewUTF8(text)', '*') }}};
     }),
 
@@ -139,15 +139,36 @@ addToLibrary({
   $holdPacks__deps: ['$gamePacks', '$openPack', '$readPack', 'data_hold', 'data_reached', 'malloc', 'free'],
   $holdPacks: async (count) => {
     const ahead = 4, behind = 4, end = performance.now() + 30000;
-    const held = [];
+    const held = [], opening = [];
+    const limit = Math.min(count, 64);
+    const running = () => (_data_reached() >>> 0) < 64 && performance.now() < end;
+    const wait = () => new Promise((ok) => setTimeout(ok, 5));
     const release = (n) => { while (held.length > n) _data_hold(held.shift(), {{{ to64('0') }}}); };
     setTimeout(release, 30000, 0);
-    for (let i = 0; i < Math.min(count, 64); i++) {
-      while (i > _data_reached() + ahead && performance.now() < end) await new Promise((ok) => setTimeout(ok, 5));
+    for (let i = 0; i < limit; i++) {
+      while (i > _data_reached() + ahead && running()) await wait();
+      if (!running()) break;
+      const last = Math.min(i, _data_reached()) + ahead;
+      while (opening.length < limit && opening.length <= last) {
+        const next = gamePacks[opening.length];
+        opening.push(Promise.resolve(openPack(next)).catch((e) => {
+          err(`Opening a startup pack failed: ${e.message}`);
+          return false;
+        }));
+      }
       const pack = gamePacks[i];
-      if (!(await openPack(pack)) || performance.now() >= end) break;
+      if (!(await opening[i]) && !(await openPack(pack))) {
+        // A foreground read can catch up to the download. Resume with the next pack.
+        while (!pack.access && _data_reached() <= i && running()) await wait();
+        if (!pack.access) continue;
+      }
+      if (!running()) break;
       const bytes = _malloc(pack.size);
       if (!bytes) break;
+      if (!running()) {
+        _free(bytes);
+        break;
+      }
       try {
         readPack(i, 0, HEAPU8.subarray(bytes, bytes + pack.size));
       } catch (e) {
@@ -232,8 +253,19 @@ addToLibrary({
       files.delete(id);
     }
   },
-  $homeUnlock__deps: ['$home', '$homeForget'],
+  $homeSeed__deps: ['$home'],
+  $homeSeed: async (id) => {
+    const entry = home.handles.get(id);
+    const size = entry.seed;
+    // The installer holds this lock until the verified cache replaces the empty file.
+    await navigator.locks.request('seeds:' + new URL('.', location.href).href, { mode: 'shared' }, async () => {
+      if ((await entry.handle.getFile()).size != size) throw new Error('Incomplete game cache');
+      delete entry.seed;
+    });
+  },
+  $homeUnlock__deps: ['$home', '$homeForget', '$homeSeed'],
   $homeUnlock: async (id) => {
+    if (home.handles.get(id)?.seed) await homeSeed(id);
     const file = home.snapshots.has(id) && (await home.handles.get(id).handle.getFile());
     homeForget(id);
     if (file) home.snapshots.set(id, { file });
@@ -276,8 +308,16 @@ addToLibrary({
   _home_list__deps: ['$home', '$homeEntry', '$homeRecover', '$opfsAnswer', '$stringToNewUTF8'],
   _home_list: (ctx, list, out) =>
     opfsAnswer(ctx, out, async () => {
-      const opfs = await navigator.storage.getDirectory();
-      const root = await opfs.getDirectoryHandle('web_user', { create: true });
+      const key = 'seeds:' + new URL('.', location.href).href;
+      const [caches, root] = await Promise.all([
+        fetch('packs.json').then((r) => r.json()).then(([, packs, seeds]) =>
+          new Map(seeds.map(([path, start, end]) => [path, packs.slice(start, end)])),
+        ).catch((e) => {
+          err(`Finding the caches failed: ${e.message}`);
+          return navigator.locks.request(key, { mode: 'shared' }, () => new Map());
+        }),
+        navigator.storage.getDirectory().then((dir) => dir.getDirectoryHandle('web_user', { create: true })),
+      ]);
       const lines = [];
       const walk = async (dir, path, parent) => {
         await homeRecover(dir, path);
@@ -290,7 +330,20 @@ addToLibrary({
           const id = homeEntry(parent, handle.name, handle);
           if (handle.kind == 'file') {
             const file = await handle.getFile();
-            lines.push(`0 ${file.size} ${file.lastModified} ${at}\n`);
+            let size = file.size;
+            const parts = caches.get(at);
+            if (parts) {
+              home.caches.add(id);
+              if (!size && parts.length > 1) {
+                if (await navigator.locks.request(key, { ifAvailable: true }, (lock) => !!lock)) {
+                  size = (await handle.getFile()).size;
+                } else {
+                  size = parts.reduce((sum, [, bytes]) => sum + bytes, 0);
+                  home.handles.get(id).seed = size;
+                }
+              }
+            }
+            lines.push(`0 ${size} ${file.lastModified} ${at}\n`);
           } else {
             lines.push(`${at}/\n`);
             await walk(handle, `${at}/`, id);
@@ -301,10 +354,6 @@ addToLibrary({
       await walk(root, '', 0);
       const text = lines.join('');
       {{{ makeSetValue('list', 0, 'stringToNewUTF8(text)', '*') }}};
-      fetch('packs.json').then((r) => r.json()).then(([, , seeds]) => {
-        const find = (path) => path.split('/').reduce((parent, name) => home.names.get(`${parent}/${name}`), 0);
-        for (const [path] of seeds) home.caches.add(find(path));
-      }).catch((e) => err(`Finding the caches failed: ${e.message}`));
     }),
 
   _home_insert__sig: 'vpipip',
@@ -356,10 +405,11 @@ addToLibrary({
     }),
 
   _home_open__sig: 'vpiip',
-  _home_open__deps: ['$home', '$homeAhead', '$homeUnlock', '$opfsAnswer', '$opfsRetry'],
+  _home_open__deps: ['$home', '$homeAhead', '$homeUnlock', '$homeSeed', 'by_handle', '$opfsAnswer', '$opfsRetry'],
   _home_open: (ctx, id, write, out) =>
     opfsAnswer(ctx, out, async () => {
-      const { handle } = home.handles.get(id);
+      const { handle, seed } = home.handles.get(id);
+      if (seed) await homeSeed(id);
       if (home.caches.delete(id)) {
         homeAhead([...home.caches]).catch((e) => err(`Reading ahead failed: ${e.message}`));
         home.caches.clear();
@@ -371,7 +421,7 @@ addToLibrary({
       if (!write) {
         // In Chromium 60-140 MB/s through a blob, 1.4-2.8 GB/s through a handle
         const file = await handle.getFile();
-        const sync = file.size >= 16 << 20 && (await handle.createSyncAccessHandle({ mode: 'read-only' }).catch(() => null));
+        const sync = file.size >= 16 << 20 && _by_handle() && (await handle.createSyncAccessHandle({ mode: 'read-only' }).catch(() => null));
         return void home.snapshots.set(id, sync ? { sync } : { file });
       }
       await homeUnlock(id);

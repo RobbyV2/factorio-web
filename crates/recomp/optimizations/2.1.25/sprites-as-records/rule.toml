@@ -1,0 +1,12 @@
+tags = ["tested-byte-for-byte", "tested-pixel-for-pixel", "tested-by-planted-mistakes", "drawing", "skips-work", "merges-calls", "webgpu-only", "safe-relaxed", "differs-in-draw-times"]
+replace = "records.cpp"
+
+[functions]
+_Z26renderSpriteDrawOrderRangeI20RenderSpriteIdentityEjPK4PairImP15SpriteDrawOrderES6_OT_ = "b55e4484109bc1902e21117567bcc7da07bfa7d5dbddf78e18fd0e8467c3e8cb"
+_ZN16DrawCommandBatch10drawSpriteE9BlendMode12SamplingModePK11VideoBitmapffff7Color32fffffff12DrawingFlags16SpriteEffectData17SpriteEffectData214GraphicsEffect = "6df80cfa79da3d684489e93a758c15460f0840c6136d30a395e60995f794dcf9"
+_ZN16DrawCommandBatch17flushSpritesBatchEb = "4fd8cc85a09b81a1f9c1588ec4668fb334b1478c7bef41f60944c41da5772f3e"
+_ZN10DrawEngine12drawEntitiesERKSt6vectorIPK9DrawQueueSaIS3_EEN11RenderLayer4EnumES9_ = "5861a5a50235600ceeb88785f66c0525f870c1a3c74866f4717aae5d3c57eb9a"
+
+[[copy]] # its loop over one list is the range function again
+function = "_ZN10DrawEngine12drawEntitiesERKSt6vectorIPK9DrawQueueSaIS3_EEN11RenderLayer4EnumES9_"
+change = [{ old = "L+3dc:BARRIER; x21 = x24 + (x23 << 4);", new = "L+3dc:BARRIER; x21 = x24 + (x23 << 4); c->x[0] = x24; c->x[1] = x21; c->x[29] = x29; c->sp = sp; w_@_Z26renderSpriteDrawOrderRangeI20RenderSpriteIdentityEjPK4PairImP15SpriteDrawOrderES6_OT_(c); x28 = (u32)x23 - (u32)c->x[0]; goto L+34c;" }]

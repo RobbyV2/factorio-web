@@ -1,5 +1,5 @@
 use crate::{ENOENT, fs};
-use alloc::{collections::BTreeSet, string::String, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeSet, string::String, vec::Vec};
 
 // GPU compression reads every sprite back, which WebGL2 cannot do.
 const DEFAULT: &str = include_str!("config.ini");
@@ -9,10 +9,21 @@ const REQUIRED: [&str; 3] = [
     "gpu-accelerated-mipmap-compression",
 ];
 
+crate::switches! { MIPMAPS = "mipmaps-compressed-on-the-gpu" }
+
+fn defaults() -> Cow<'static, str> {
+    let key = "gpu-accelerated-mipmap-compression=";
+    match MIPMAPS.on() {
+        true => DEFAULT.into(),
+        false => (DEFAULT.replace(&[key, "true"].concat(), &[key, "false"].concat())).into(),
+    }
+}
+
 pub(crate) fn install(file: &[u8]) -> Result<(), i32> {
+    let defaults = defaults();
     let old = match fs::load(file) {
         Ok(old) => old,
-        Err(ENOENT) => return fs::save(file, DEFAULT.as_bytes(), false),
+        Err(ENOENT) => return fs::save(file, defaults.as_bytes(), false),
         Err(e) => return Err(e),
     };
     match update(&old) {
@@ -22,7 +33,7 @@ pub(crate) fn install(file: &[u8]) -> Result<(), i32> {
             if !old.is_empty() {
                 fs::save(&[file, b".bak"].concat(), &old, false)?;
             }
-            fs::save(file, DEFAULT.as_bytes(), false)
+            fs::save(file, defaults.as_bytes(), false)
         }
     }
 }
@@ -42,8 +53,9 @@ fn update(old: &[u8]) -> Option<String> {
     let mut section = "";
     let mut graphics = None;
     let mut seen = BTreeSet::new();
+    let defaults = defaults();
     let default = |key: &str| {
-        DEFAULT
+        defaults
             .lines()
             .find(|line| line.split_once('=').is_some_and(|(k, _)| k == key))
             .unwrap()

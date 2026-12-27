@@ -41,6 +41,7 @@ ssize_t _home_write(uint32_t id, const uint8_t* buf, size_t len, double offset);
 int _home_truncate(uint32_t id, double size);
 int _home_flush(uint32_t id);
 int wasmfs_create_directory(const char* path, mode_t mode, wasmfs::backend_t backend);
+bool in_memory(void);
 }
 
 namespace wasmfs {
@@ -339,7 +340,7 @@ struct HomeDir : Dir {
   }
   std::shared_ptr<Directory> insertDirectory(const std::string& name, mode_t mode) override {
     std::shared_ptr<Directory> made;
-    if (depth == int(std::size(scratch))) {
+    if (in_memory() && depth == int(std::size(scratch))) {
       static backend_t memory = createMemoryBackend();
       made = memory->createDirectory(mode);
     } else if (int child = insert(id, name, true); child >= 0) {

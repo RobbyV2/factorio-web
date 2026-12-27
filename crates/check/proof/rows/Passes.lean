@@ -254,7 +254,7 @@ theorem contracts_pass (past : Bool) {k : Nat} (hk : k < limit)
   refine take_contract g (k := k) rfl rfl rfl rfl l ?_
   refine test_ok (x := Nat.ble n.toNat c.entry) rfl (fun near => ?_) (fun far => ret_ok ?_)
   · have near : c.entry < t.rows.length := Nat.lt_of_not_le (fun l => by rw [g.count, Nat.ble_eq.mpr l] at near; cases near)
-    have step : Table.contractAccepted t k = contractOk c k (Table.row t c.entry) := by
+    have step : Table.contractAccepted t k = contractOk ((Table.contract t) 0) c k (Table.row t c.entry) := by
       unfold Table.contractAccepted; dsimp only; rw [ite_eq_left (Nat.blt_eq.mpr near)]
     refine take_row g (k := c.entry) rfl rfl rfl rfl near ?_
     refine test_ok (contract_means _ _ _ _ _ _ _ _ _ _) (fun bad => ret_ok ?_) (fun good => ?_)
@@ -348,14 +348,14 @@ theorem row_typed {r : Row} (s : Row.Small r) : checkValV2 (rowVal r) Captured.t
   typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <|
   typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <|
   typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <|
-  typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (word_typed s.base) <| typed_cons (word_typed s.made) <| typed_cons (word_typed s.low) <|
+  typed_cons (mask_typed _) <| typed_cons (word_typed s.base) <| typed_cons (word_typed s.made) <| typed_cons (word_typed s.low) <|
   typed_cons (word_typed s.high) <| typed_cons (word_typed s.moves) <| typed_cons (word_typed s.a) <| typed_cons (word_typed s.b) <|
   typed_cons (word_typed s.c) <| typed_cons (word_typed s.d) <| typed_cons (word_typed s.bank) <| rfl
 
 theorem contract_typed {c : Contract} (s : Contract.Small c) : checkValV2 (contractVal c) Captured.ty_1 = true :=
   typed_cons (word_typed s.entry) <| typed_cons (word_typed s.kind) <| typed_cons (word_typed s.never) <|
   typed_cons (word_typed s.early) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <|
-  typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (word_typed s.undef) <| typed_cons (word_typed s.saves) <|
+  typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (mask_typed _) <| typed_cons (word_typed s.saves) <|
   typed_cons (word_typed s.part) <| typed_cons (word_typed s.lands) <| typed_cons (word_typed s.quiet) <| typed_cons (word_typed (s.home _)) <|
   typed_cons (word_typed (s.home _)) <| typed_cons (word_typed (s.home _)) <| typed_cons (word_typed (s.home _)) <|
   typed_cons (word_typed (s.home _)) <| typed_cons (word_typed (s.home _)) <| typed_cons (word_typed (s.home _)) <|
@@ -423,17 +423,17 @@ theorem given {q : Query} (h : ValidEntryArgsV2 Captured.body_0 q) :
   obtain ⟨ref1, _⟩ := ref_valid refs
   obtain ⟨rows, len0, all0⟩ := collect (P := fun k (r : Row) => (Row.Small r ∧ ∀ args, Ev args base (.arg 0) (.slicePtr p n) →
       Reads args base Captured.ty_0 0 k (rowVal r)) ∧ ∃ a, p.allocId = some a ∧
-      loadIndirectV2 base Captured.ty_0 ⟨a, p.offsetBytes.toNat + k * 368⟩ = .ok (some (rowVal r))) (n := n.toNat) (by
+      loadIndirectV2 base Captured.ty_0 ⟨a, p.offsetBytes.toNat + k * 352⟩ = .ok (some (rowVal r))) (n := n.toNat) (by
     intro k l
-    obtain ⟨a, v, id, fits, load, addr⟩ := slice_get (size := 368) (al := 4) small' rfl (by decide) rfl rfl rfl rfl ref0 l
+    obtain ⟨a, v, id, fits, load, addr⟩ := slice_get (size := 352) (al := 4) small' rfl (by decide) rfl rfl rfl rfl ref0 l
     obtain ⟨bs, dec⟩ := loaded_value load
     obtain ⟨r, sm, rfl⟩ := row_value dec
     exact ⟨r, ⟨sm, fun _ arg => reads_of arg rfl rfl rfl id fits load addr (row_typed sm) rfl⟩, a, id, load⟩)
   obtain ⟨contracts, len1, all1⟩ := collect (P := fun k (c : Contract) => (Contract.Small c ∧ ∀ args, Ev args base (.arg 1) (.slicePtr s m) →
       Reads args base Captured.ty_1 1 k (contractVal c)) ∧ ∃ a, s.allocId = some a ∧
-      loadIndirectV2 base Captured.ty_1 ⟨a, s.offsetBytes.toNat + k * 320⟩ = .ok (some (contractVal c))) (n := m.toNat) (by
+      loadIndirectV2 base Captured.ty_1 ⟨a, s.offsetBytes.toNat + k * 304⟩ = .ok (some (contractVal c))) (n := m.toNat) (by
     intro k l
-    obtain ⟨a, v, id, fits, load, addr⟩ := slice_get (size := 320) (al := 4) small' rfl (by decide) rfl rfl rfl rfl ref1 l
+    obtain ⟨a, v, id, fits, load, addr⟩ := slice_get (size := 304) (al := 4) small' rfl (by decide) rfl rfl rfl rfl ref1 l
     obtain ⟨bs, dec⟩ := loaded_value load
     obtain ⟨c, sm, rfl⟩ := contract_value dec
     exact ⟨c, ⟨sm, fun _ arg => reads_of arg rfl rfl rfl id fits load addr (contract_typed sm) rfl⟩, a, id, load⟩)

@@ -1,14 +1,8 @@
-//! Reads the emitted C back and compares every statement with its Arm instruction: which registers it uses, whether it finds
-//! their values where it looks, and where control goes next. `just prove rows` proves that a table `rows::check` accepts has
-//! this property; that the table is the text's, and that a statement computes the right value from its registers, is
-//! tested. Listed, not covered: registers the Arm code reads though its calling convention leaves them unset, and
-//! instructions where the C stops. Counted, not covered: stores that could hit a saved register (`Breach` in Spec.lean).
 pub mod arm;
 pub mod frame;
 #[macro_use]
 pub mod proof;
 mod region;
-mod stray;
 mod table;
 mod text;
 
@@ -22,13 +16,13 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use recomp::{Insert, Program};
 
-use arm::{Flow, LINK, NZCV};
+use arm::LINK;
 use frame::Lanes;
 use proof::rows::{
     self, ARGUMENTS, BANK, CALL, Contract, ENTRY, FLOW, FP, FRAME, GPR, HANDLER, LOCALS, PAIR,
-    PASSED, PLACE, RESULTS, RET, Row, SAVED, SP, TAIL, TOP,
+    PASSED, PLACE, RESUMED, RET, Row, SAVED, SCRATCH, SP, TAIL, TOP,
 };
-use text::{Binary, Function, REGISTERS, Target};
+use text::{Binary, Function, Target, halved};
 
 struct Image<'a>(&'a Program<'a>, &'a [Insert]);
 
@@ -104,9 +98,9 @@ fn outside(name: &str) -> (Contract, bool) {
         "sin" | "cos" | "tan" | "sqrt" | "exp" | "log" | "floor" | "ceil" | "sinf" | "cosf"
         | "sqrtf" | "expf" | "logf" => 1 << 32 | 1 << 64,
         "pow" | "atan2" | "fmod" | "powf" | "atan2f" => 0x3 << 32 | 0x3 << 64,
-        _ => rows::ARGUMENTS,
+        _ => 0xff_0000_00ff_e000_01ff,
     };
-    let throws = read == rows::ARGUMENTS;
+    let throws = read == 0xff_0000_00ff_e000_01ff;
     let never = matches!(
         name,
         "abort"
@@ -125,7 +119,9 @@ fn outside(name: &str) -> (Contract, bool) {
     );
     let contract = Contract {
         never: u64::from(never),
-        inn: read | rows::SAVED & !BANK,
+        inn: halved(read) | rows::SAVED & !BANK,
+        out: SCRATCH | SAVED & !BANK,
+        fresh: SCRATCH,
         ..POINTER
     };
     (contract, throws)
@@ -275,7 +271,7 @@ fn entry(s: &Source, a: u64) -> Result<Function> {
     );
     let call = Row {
         next: 3,
-        to_slot: u128::from(returns),
+        to_slot: halved(u128::from(returns)),
         ..text::blank(rows::CALL)
     };
     Ok(Function {
@@ -316,8 +312,8 @@ fn row_ok(r: Row, next: Row, other: Row, own: Contract, callee: Contract) -> boo
     true
 }
 
-fn contract_ok(c: Contract, k: u64, entry: Row) -> bool {
-    contract!(c, k, entry)
+fn contract_ok(c: Contract, k: u64, entry: Row, pointer: Contract) -> bool {
+    contract!(c, k, entry, pointer)
 }
 
 const POINTER: Contract = Contract {
@@ -330,8 +326,7 @@ const POINTER: Contract = Contract {
     args: 0,
     ret: 0,
     keeps: SAVED,
-    unset: 0,
-    undef: 0,
+    fresh: 0,
     saves: 0,
     part: 0,
     lands: 0,
@@ -439,8 +434,7 @@ fn certify(
         (r.local, r.slot, r.kept, r.old) = (!0, !0, !0, !0);
         [r.a, r.b, r.c, r.d, r.bank] = [u64::MAX; 5];
     }
-    let idle = u128::from(own.undef & first[4]);
-    (f[1].local, f[1].slot) = (own.args | idle | own.unset, own.inn | idle | own.unset);
+    (f[1].local, f[1].slot) = (own.args, own.inn);
     f[1].old = if own.early == 1 { !0 } else { 0 };
     [f[1].a, f[1].b, f[1].c, f[1].d, f[1].bank] = first;
     let lead = |f: &mut [Row], t: u64, [local, slot, kept, old]: [u128; 4], p: Certificate| {
@@ -448,19 +442,13 @@ fn certify(
         let bank = [n.a, n.b, n.c, n.d, n.bank];
         let before = ([n.local, n.slot, n.kept, n.old], bank);
         let places = meet(bank, p);
-        let idle = u128::from(own.undef & places[4]);
-        let mask = [
-            n.local & (local | idle),
-            n.slot & (slot | idle),
-            n.kept & kept,
-            n.old & old,
-        ];
+        let mask = [n.local & local, n.slot & slot, n.kept & kept, n.old & old];
         [n.local, n.slot, n.kept, n.old] = mask;
         [n.a, n.b, n.c, n.d, n.bank] = places;
-        (t != 0 && before != (mask, places), places[4] != bank[4])
+        t != 0 && before != (mask, places)
     };
     let handler = |local| [local, !0, !0, !0];
-    let (mut due, mut next, mut again) = (vec![true; f.len()], 1, false);
+    let (mut due, mut next) = (vec![true; f.len()], 1);
     due[0] = false;
     loop {
         while let Some(k) = frame::sweep(&mut due, &mut next) {
@@ -473,12 +461,10 @@ fn certify(
                 r.bank &= !all;
                 f[k].bank = r.bank;
             }
-            after!(r, own, loaded, local, slot, kept, old);
+            after!(r, loaded, local, slot, kept, old);
             let _ = loaded;
             let mut lead = |t: u64, m: [u128; 4], p: Certificate| {
-                let (changed, less) = lead(f, t, m, p);
-                due[t as usize] |= changed;
-                again |= changed && less && own.undef != 0;
+                due[t as usize] |= lead(f, t, m, p);
             };
             match r.kind {
                 rows::FLOW => {
@@ -494,14 +480,14 @@ fn certify(
                     let pad = if c.quiet == 1 { [u64::MAX; 5] } else { places };
                     lead(r.other, handler(local & (c.keeps | !BANK)), pad);
                     if c.never == 0 {
-                        let local = local & (c.keeps | FRAME) | r.to_local | r.unset;
-                        let left = |m| (m | BANK & !c.keeps) & c.out | r.to_slot;
-                        lead(r.next, [local, left(slot) | r.unset, left(kept), 0], places);
+                        let local = local & (c.keeps | FRAME) | r.to_local;
+                        let left = |m| (m | c.fresh) & c.out | r.to_slot;
+                        lead(r.next, [local, left(slot), left(kept), 0], places);
                     }
                 }
                 rows::HANDLER => {
                     lead(r.other, handler(r.local), onward(&r, lanes, 0, !0));
-                    let set = (PASSED | BANK) & !r.to_local;
+                    let set = (RESUMED | BANK) & !r.to_local;
                     let places = match r.to_local {
                         0 => onward(&r, lanes, !(SP | FP), !own.saves),
                         _ => onward(&r, lanes, !(SAVED as u64), !0),
@@ -521,9 +507,6 @@ fn certify(
             let places = onward(&r, lanes, !(keeps & SAVED as u64), keeps);
             lead(f, r.other, [!0; 4], places);
             due[r.other as usize] = true;
-        } else if std::mem::take(&mut again) {
-            // what follows from being the caller's still falls with it
-            due[1..].fill(true);
         } else {
             break;
         }
@@ -538,47 +521,10 @@ fn certify(
     }
 }
 
-const ALL: u128 = REGISTERS | NZCV;
-// BANK and the upper halves of v8-v15: where the Arm code decides whether the value at an entry is read
-const TRACKED: u128 = BANK | 0xff00 << 64;
-
-// Who goes by AAPCS64, which leaves every register but those of ARGUMENTS and BANK unset at an entry and those of PASSED and
-// BANK after a call. Two functions without unwind information, which are written in assembly, may agree on more.
-struct Abi {
-    // functions whose address is taken
-    addressed: Vec<bool>,
-    // compiled functions and outside code
-    compiled: Vec<bool>,
-    // compiled functions that begin there, and are not the rest of one
-    begins: Vec<bool>,
-    // setjmp, if the program has its own, which saves registers its caller may not know
-    saves: Vec<bool>,
-}
-
-impl Abi {
-    // The registers that are unset after a call, unless the callee leaves them alone.
-    fn unset(&self, r: &Row, callee: &Contract) -> u128 {
-        let own = self.compiled[r.owner as usize] || self.compiled[r.callee as usize];
-        if own {
-            ALL & !(PASSED | BANK | callee.keeps)
-        } else {
-            0
-        }
-    }
-}
-
 // What the frame analysis says of a function's registers of BANK.
 #[derive(Default)]
 struct Saves {
-    // by row, in order: those a save reads or a restore loads, whose value means nothing to the function
-    own: Vec<(u32, u128)>,
-    // all it saves
-    all: u128,
     lanes: Lanes,
-    // by row, those the C saves itself
-    made: Vec<(u32, u128)>,
-    // up to where it reads its caller's frame
-    stack: i32,
     reached: frame::Reached,
 }
 
@@ -588,43 +534,13 @@ struct Demand {
     inn: u128,
     // slots each callee must keep
     outs: Vec<(u64, u128)>,
-    // registers it reads though they are unset at its entry or after a call: the row there, that of the call, and which.
-    // A compiler does so in a choice whose outcome cannot depend on them.
-    unset: Vec<(usize, usize, u128)>,
     // registers it takes from Ctx at a row without a use for them
     spare: Vec<(usize, u128)>,
-}
-
-impl Demand {
-    // The registers of BANK it finds unset at its entry, and has to leave as they are.
-    fn undef(&self, own: &Contract) -> u64 {
-        let entry = self.unset.iter().filter(|u| u.0 == 1);
-        entry.fold(0, |m, u| m | u.2 & BANK & own.keeps) as u64
-    }
-
-    // Names the others where nothing has set them: in the contract and in the rows of the calls.
-    fn name(&self, f: &mut [Row], contracts: &mut [Contract]) {
-        let id = f[1].owner as usize;
-        contracts[id].undef = self.undef(&contracts[id]);
-        contracts[id].unset = 0;
-        f.iter_mut().for_each(|r| r.unset = 0);
-        for &(k, call, m) in &self.unset {
-            match k {
-                1 => contracts[id].unset |= m & !BANK,
-                _ => f[call].unset |= m,
-            }
-        }
-    }
 }
 
 // The registers of BANK a row moves.
 fn moved(r: &Row) -> u128 {
     u128::from(r.moves & LOCALS | r.moves >> PAIR & LOCALS)
-}
-
-// What it only saves it has no use for.
-fn uses(r: &Row) -> u128 {
-    r.reads & !(moved(r) & !r.writes)
 }
 
 // The rows that reload all registers where control comes back from the unwinder or a longjmp.
@@ -633,79 +549,53 @@ fn resumes(f: &[Row]) -> BTreeSet<u64> {
     handlers.map(|r| r.next).collect()
 }
 
-fn demand(f: &[Row], own: &Contract, contracts: &[Contract], abi: &Abi, saves: &Saves) -> Demand {
-    // before each row: locals needed, slots needed, slots that must be kept, and registers of TRACKED that the Arm code
-    // goes on to read, itself or in what it calls or returns to
-    let mut need = vec![[0u128; 4]; f.len()];
-    let begins = abi.begins[f[1].owner as usize];
-    // what is left in Ctx of a register that is not kept is right by itself
-    let given = BANK & !own.keeps;
-    let back = |need: &[[u128; 4]], r: &Row| {
-        let c = callee(contracts, r);
-        match c.never {
-            1 => [0; 4],
-            _ => need[r.next as usize].map(|m| m & !abi.unset(r, &c)),
-        }
+fn demand(f: &[Row], own: &Contract, contracts: &[Contract]) -> Demand {
+    trim_periodically();
+    // before each row: locals needed, slots needed and slots that must be kept
+    let mut need = vec![[0u128; 3]; f.len()];
+    let back = |need: &[[u128; 3]], r: &Row, c: &Contract| match c.never {
+        1 => [0; 3],
+        _ => need[r.next as usize],
     };
-    let after = |need: &[[u128; 4]], r: &Row| match r.kind {
+    let after = |need: &[[u128; 3]], r: &Row| match r.kind {
         rows::FLOW => {
             let (a, b) = (need[r.next as usize], need[r.other as usize]);
-            [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+            [a[0] | b[0], a[1] | b[1], a[2] | b[2]]
         }
         rows::CALL => {
-            let (c, next) = (callee(contracts, r), back(need, r));
-            let less = !(r.to_slot | BANK & !c.keeps);
-            let handler = need[r.other as usize];
+            let c = callee(contracts, r);
+            let (next, less) = (back(need, r, &c), !(r.to_slot | c.fresh));
             [
-                next[0] & !r.to_local | c.args & r.direct | handler[0],
+                next[0] & !r.to_local | c.args & r.direct | need[r.other as usize][0],
                 next[1] & less | c.inn | c.args & !r.direct,
                 next[2] & less,
-                next[3] & c.keeps | c.inn & TRACKED | handler[3],
             ]
         }
-        rows::RET => [
-            own.ret,
-            own.out & given,
-            own.out & !given,
-            own.out & TRACKED,
-        ],
+        rows::RET => [own.ret, own.out & own.fresh, own.out & !own.fresh],
         rows::HANDLER => {
-            let (next, other) = (need[r.next as usize], need[r.other as usize]);
-            let pad = |k: usize| next[k] & r.to_local | other[k];
-            [pad(0), 0, 0, pad(3)]
+            let local = need[r.next as usize][0] & r.to_local | need[r.other as usize][0];
+            [local, 0, 0]
         }
         rows::TAIL => {
             let c = callee(contracts, r);
-            let slots = c.inn | own.out & given & c.keeps;
-            [0, slots, own.out & !given, (c.inn | own.out) & TRACKED]
+            let slots = c.inn | own.out & own.fresh & !c.fresh;
+            [0, slots, own.out & !own.fresh]
         }
-        _ => [0; 4],
+        _ => [0; 3],
     };
-    // a value brought back from the frame is that of the entry
-    let mut asked;
     let resumes = resumes(f);
     let mut spare = Vec::new();
     loop {
         let mut changed = false;
-        asked = 0;
         spare.clear();
-        let mut own = saves.own.iter().rev().peekable();
         for (k, r) in f.iter().enumerate().skip(1).rev() {
-            let [local, slot, kept, read] = after(&need, r);
-            let mine = own.next_if(|s| s.0 as usize == k).map_or(0, |s| s.1);
-            asked |= read & mine & r.writes;
-            let reads = uses(r) & TRACKED & !(mine | if begins { saves.all } else { 0 });
+            let [local, slot, kept] = after(&need, r);
             let local = (local | r.store & (slot | kept)) & !r.sets | r.names;
             if r.load & !local != 0 && !resumes.contains(&(k as u64)) {
                 spare.push((k, r.load & !local));
             }
             let less = !(r.writes | r.store);
-            let before = [
-                local & !r.load,
-                slot & less | local & r.load,
-                kept & less,
-                read & !r.writes | reads,
-            ];
+            let before = [local & !r.load, slot & less | local & r.load, kept & less];
             changed |= need[k] != before;
             need[k] = before;
         }
@@ -713,86 +603,26 @@ fn demand(f: &[Row], own: &Contract, contracts: &[Contract], abi: &Abi, saves: &
             break;
         }
     }
-    asked |= need[1][3];
     let mut found = Demand {
         inn: need[1][1],
         outs: Vec::new(),
-        unset: Vec::new(),
         spare,
     };
-    let mut open = |k: usize, call: usize, locals: u128, slots: u128| {
-        let [local, slot, kept, _] = need[k];
-        // a slot it only passes on is as right as its caller's
-        let slot = if k == 1 { slot } else { slot | kept };
-        let m = local & locals | slot & slots;
-        if m != 0 {
-            found.unset.push((k, call, m));
+    for r in f {
+        found.inn |= r.direct & BANK;
+        if !matches!(r.kind, CALL | TAIL) {
+            continue;
         }
-    };
-    // what neither AAPCS64 nor the caller gives a value: of TRACKED, what the Arm code has no use for
-    let stray = ALL & !(ARGUMENTS | BANK);
-    let idle = TRACKED & !asked;
-    if abi.saves[f[1].owner as usize] {
-        open(1, 0, 0, BANK);
-        found.inn &= !BANK;
-    } else if abi.addressed[f[1].owner as usize] {
-        open(1, 0, stray | idle, stray);
-        found.inn &= !ALL | ARGUMENTS | BANK;
-    } else {
-        let none = if begins { stray & REGISTERS } else { 0 };
-        open(1, 0, none | idle, 0);
-    }
-    for (k, r) in f.iter().enumerate().filter(|(_, r)| r.kind == CALL) {
-        let c = callee(contracts, r);
-        if c.never == 0 {
-            let m = abi.unset(r, &c);
-            open(r.next as usize, k, m, m);
-        }
-    }
-    for r in f.iter().filter(|r| r.callee != 0) {
         let m = match r.kind {
             rows::TAIL => own.out,
             _ => {
-                let next = back(&need, r);
+                let next = back(&need, r, &callee(contracts, r));
                 next[1] | next[2]
             }
         };
         found.outs.push((r.callee, m & !r.to_slot));
     }
     found
-}
-
-// The registers a function takes from its caller: those the Arm code, or what it calls, reads before it writes them. After
-// a call of compiled code only what that restores still holds something of the caller's.
-fn takes(f: &[Row], takes: &[u128], contracts: &[Contract], abi: &Abi) -> u128 {
-    let mut need = vec![0u128; f.len()];
-    loop {
-        let mut changed = false;
-        for (k, r) in f.iter().enumerate().skip(1).rev() {
-            let (next, other) = (need[r.next as usize], need[r.other as usize]);
-            let after = match r.kind {
-                rows::FLOW => next | other,
-                rows::CALL => {
-                    let c = callee(contracts, r);
-                    let left = match (c.never, abi.unset(r, &c)) {
-                        (1, _) => 0,
-                        (_, 0) => next,
-                        _ => next & c.keeps & SAVED,
-                    };
-                    takes[r.callee as usize] | left | other
-                }
-                rows::HANDLER => next & SAVED | other,
-                rows::TAIL => takes[r.callee as usize],
-                _ => 0,
-            };
-            let before = uses(r) | after & !r.writes;
-            changed |= need[k] != before;
-            need[k] = before;
-        }
-        if !changed {
-            return need[1];
-        }
-    }
 }
 
 // The rows control can reach, and whether the function can return.
@@ -848,9 +678,11 @@ fn registers(m: u128) -> String {
         0..32 => format!("x{k}"),
         32..64 => format!("d{}", k - 32),
         64..96 => format!("v{}.hi", k - 64),
-        _ => "nzcv".into(),
+        96 => "nzcv".into(),
+        k @ 118..126 => format!("w{}", k - 118),
+        k => format!("form{k}"),
     };
-    (0..97)
+    (0..128)
         .filter(|k| m >> k & 1 != 0)
         .map(name)
         .collect::<Vec<String>>()
@@ -859,8 +691,7 @@ fn registers(m: u128) -> String {
 
 // The first condition of `rows::row` a rejected row fails, for the report.
 fn why(r: &Row, own: &Contract, c: &Contract) -> String {
-    after!(r, own, loaded, local, slot, kept, old);
-    let given = BANK & !own.keeps;
+    after!(r, loaded, local, slot, kept, old);
     let (writes, saved) = (r.writes as u64, r.bank >> PAIR & LOCALS);
     let (one, two) = (r.moves & LOCALS, r.moves >> PAIR & LOCALS);
     let (moves, second) = (one | two, r.low + 8);
@@ -890,13 +721,13 @@ fn why(r: &Row, own: &Contract, c: &Contract) -> String {
         rows::CALL | rows::TAIL => {
             checks.push((
                 "callee reads a stale slot:",
-                (c.inn | c.args & !r.direct) & !(slot & !u128::from(own.undef & !c.undef)),
+                (c.inn | c.args & !r.direct) & !slot,
             ));
             checks.push(("passes a stale local:", c.args & r.direct & !local));
             if r.kind == rows::TAIL {
                 checks.push((
                     "tail call loses a slot its caller reads:",
-                    own.out & !((kept & !given | (slot | BANK & !c.keeps) & given) & c.out),
+                    own.out & !((kept & !own.fresh | (slot | c.fresh) & own.fresh) & c.out),
                 ));
                 if c.part == 0 && !(r.callee == 0 && own.lands == 1) {
                     checks.push(("jumps away without restoring:", own.keeps & BANK & !held));
@@ -904,7 +735,7 @@ fn why(r: &Row, own: &Contract, c: &Contract) -> String {
             }
         }
         rows::RET => {
-            let kept = (kept | old & own.keeps & SAVED & !BANK) & !given | slot & given;
+            let kept = (kept | old & own.keeps & SAVED & !BANK) & !own.fresh | slot & own.fresh;
             checks.push(("returns with a stale slot:", own.out & !kept));
             checks.push(("returns a stale local:", own.ret & !local));
             checks.push(("returns without restoring:", own.keeps & BANK & !held));
@@ -925,7 +756,7 @@ fn why(r: &Row, own: &Contract, c: &Contract) -> String {
     )
 }
 
-fn files(out: &Path) -> Result<Vec<PathBuf>> {
+pub fn translated_files(out: &Path) -> Result<Vec<PathBuf>> {
     let mut files: Vec<_> = fs::read_dir(out)?
         .map(|e| Ok(e?.path()))
         .collect::<Result<_>>()?;
@@ -947,8 +778,6 @@ struct Body<'a> {
     at: &'a mut [u64],
     elided: BTreeMap<u64, u128>,
     saves: Saves,
-    // whether a rule's block stands for some of its Arm code, and may read less
-    edited: bool,
 }
 
 // What dispatch.c holds pointers to.
@@ -967,6 +796,7 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
     let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
     let (mut group, mut table) = ("", BTreeMap::new());
     let (mut wrapped, mut taken) = (HashSet::new(), Vec::new());
+    let mut within = HashMap::new();
     for line in dispatch.lines() {
         if let Some(rest) = line.strip_prefix("static void group_") {
             group = rest.split('(').next().context("group")?;
@@ -1011,20 +841,39 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
         } else if let Some((name, rest)) = line
             .strip_prefix("void ")
             .and_then(|l| l.split_once("(Ctx *c) { "))
-            .filter(|l| l.0.starts_with("w_"))
+            .filter(|l| l.0.starts_with('w'))
         {
             let (wrapper, f) = rest
                 .strip_suffix("); }")
                 .and_then(|r| r.split_once("(c, "))
                 .context("wrapper")?;
             let symbol = wrapper.strip_prefix("wrap_").context("wrapper")?;
-            let a = address(name).context("wrapper")?;
+            let (level, entry) = name[1..].split_once('_').context("wrapper")?;
+            let a = u64::from_str_radix(entry, 16)?;
+            let (n, symbol) = match level {
+                "" => (1, symbol),
+                _ => {
+                    let n = level.parse::<u32>()?;
+                    ensure!(n >= 2 && n.to_string() == level, "wrapper {line}");
+                    (n, symbol.strip_suffix(&format!("_{n}")).context("wrapper")?)
+                }
+            };
             ensure!(
-                f == format!("f_{a:x}")
+                name.ends_with(&format!("_{a:x}"))
                     && image.0.names.get(symbol).is_some_and(|t| t.contains(&a)),
                 "wrapper {line}"
             );
-            wrapped.insert(f);
+            // Wrappers are emitted inside out, ending at the entry w_<address>.
+            match within.insert(a, (n, name)) {
+                Some((inner, next)) => ensure!(
+                    n.checked_add(1) == Some(inner) && f == next,
+                    "wrapper {line}"
+                ),
+                None => {
+                    ensure!(f == format!("f_{a:x}"), "wrapper {line}");
+                    wrapped.insert(f);
+                }
+            }
         } else if let Some((_, rest)) = line.split_once("static void syms(void) {") {
             for pair in rest.trim_end_matches('}').split_terminator(';') {
                 let Some((_, a)) = pair.split_once(" = 0x") else {
@@ -1036,6 +885,10 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
             }
         }
     }
+    ensure!(
+        within.values().all(|&(n, _)| n == 1),
+        "incomplete wrapper chain"
+    );
     ensure!(!table.is_empty(), "no dispatch table");
     Ok(Pointers {
         table,
@@ -1063,156 +916,6 @@ fn graph(bodies: &[Body], contracts: usize) -> (Vec<Vec<u32>>, Vec<u32>) {
         }
     }
     (callers, index)
-}
-
-// A place where registers are read that nothing has set: the body, the address of the call before it or of the entry, the
-// registers, and what depends on them, if anything does.
-type Place = (usize, u64, u128, Option<stray::Why>);
-
-// What it takes to decide that.
-struct Places<'a> {
-    code: stray::Code<'a, Image<'a>>,
-    table: &'a [Body<'a>],
-    contracts: &'a [Contract],
-    throws: &'a [bool],
-    first: &'a [Option<frame::State>],
-    callers: &'a [Vec<u32>],
-    // functions whose address is taken
-    addressed: &'a [bool],
-}
-
-impl Places<'_> {
-    fn states(&self, b: &Body) -> Vec<Option<frame::State>> {
-        let Some(first) = self.first[b.id] else {
-            return vec![None; b.rows.len()];
-        };
-        let (bin, contracts) = (self.code.bin, self.contracts);
-        frame::states(b.rows, b.at, bin, first, contracts, self.throws).1
-    }
-
-    fn open(&self, b: &Body, unset: &[(usize, usize, u128)]) -> Vec<Place> {
-        let states = self.states(b);
-        let place = |&(k, _, m): &(usize, usize, u128)| {
-            let at = b.at[k] & !1;
-            let Some(frame) = states[k] else {
-                return (b.id, at, m, Some((at, "where nothing leads")));
-            };
-            // at the entry, or after the call at that address
-            let (first, open, fresh) = match k {
-                1 => (at, false, !0),
-                _ => (at + 4, frame::points(&states), RESULTS),
-            };
-            let s = stray::State::unset(m, frame, open, fresh);
-            let end = self.code.follow(first, s);
-            let why = end.and_then(|end| self.returned(b, end, 0));
-            (b.id, at, m, why.err())
-        };
-        unset.iter().map(place).collect()
-    }
-
-    // Whether nothing depends on what the body returns so to its callers.
-    fn returned(
-        &self,
-        b: &Body,
-        end: Option<stray::State>,
-        depth: usize,
-    ) -> Result<(), stray::Why> {
-        let own = self.contracts[b.id];
-        let read = own.out | own.ret | if own.kind == 1 { RESULTS } else { 0 };
-        let Some(end) = end.filter(|s| s.loose() & read != 0) else {
-            return Ok(());
-        };
-        if self.addressed[b.id] || depth == 8 {
-            let what = match end.upper(read) {
-                true => "returned behind a pointer, bits 32 to 63",
-                false => "returned behind a pointer",
-            };
-            return Err((b.at[1] & !1, what));
-        }
-        for &g in &self.callers[b.id] {
-            let g = &self.table[g as usize];
-            let states = self.states(g);
-            for (k, r) in g.rows.iter().enumerate() {
-                if r.callee as usize != b.id {
-                    continue;
-                }
-                let a = g.at[k] & !1;
-                let i = self.code.bin.word(a).and_then(arm::decode);
-                let calls = i.is_some_and(|i| matches!(arm::facts(a, &i).flow, Flow::Call(_)));
-                let end = match states[r.next as usize].filter(|_| r.kind == CALL && calls) {
-                    Some(frame) => {
-                        let s = end.returned(frame, frame::points(&states), own.keeps);
-                        self.code.follow(a + 4, s)?
-                    }
-                    // it returns what it is returned
-                    None => Some(end.clone()),
-                };
-                self.returned(g, end, depth + 1)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-// Where the Arm code goes that the instruction itself does not say.
-struct Ways {
-    // by address of a call or jump, the contract of whom the C calls there
-    callees: HashMap<u64, u32>,
-    // the cases of jump tables
-    tables: HashMap<u64, Vec<u64>>,
-}
-
-impl Ways {
-    fn new(image: &Image, bodies: &[Body], names: &[String]) -> Self {
-        let (mut callees, mut tables) = (HashMap::new(), HashMap::new());
-        let found: Vec<_> = bodies
-            .par_iter()
-            .map(|b| {
-                let (mut calls, mut cases) = (Vec::new(), Vec::new());
-                for (k, r) in b.rows.iter().enumerate().skip(1) {
-                    let a = b.at[k] & !1;
-                    if r.callee != 0 {
-                        calls.push((a, r.callee as u32));
-                    }
-                    // br
-                    if b.at[k] & 1 == 0
-                        && r.kind == FLOW
-                        && image
-                            .word(a)
-                            .is_some_and(|w| w & 0xffff_fc1f == 0xd61f_0000)
-                    {
-                        cases.push((a, table(b, k, names)));
-                    }
-                }
-                (calls, cases)
-            })
-            .collect();
-        for (calls, cases) in found {
-            callees.extend(calls);
-            tables.extend(cases);
-        }
-        Self { callees, tables }
-    }
-}
-
-// Where the rows of a jump table at row k lead.
-fn table(b: &Body, k: usize, names: &[String]) -> Vec<u64> {
-    let (at, mut to) = (b.at[k] & !1, Vec::new());
-    let (mut seen, mut work) = (BTreeSet::from([0]), vec![k]);
-    while let Some(k) = work.pop() {
-        if !seen.insert(k) {
-            continue;
-        }
-        let r = &b.rows[k];
-        if b.at[k] & !1 != at {
-            to.push(b.at[k] & !1);
-        } else if r.kind == TAIL {
-            to.extend(address(&names[r.callee as usize]));
-        } else if r.kind == FLOW {
-            work.extend([r.next as usize, r.other as usize]);
-        }
-    }
-    to
 }
 
 // Why a function or a piece of one may not leave out its saves: another piece or a callee gets at one by its place.
@@ -1286,20 +989,15 @@ fn restore(
         let turn = bodies.par_iter_mut().enumerate().filter(|(k, _)| due[*k]);
         let found = turn.filter_map(|(k, b)| {
             let first = first[b.id]?;
+            trim_periodically();
             let found = frame::keeps(b.rows, b.at, image, first, contracts, throws, &b.elided);
             Some((k, b.id, found))
         });
         let mut next = BTreeSet::new();
         let found: Vec<_> = found.collect();
         for (k, id, mut f) in found {
-            let all = f.own.iter().fold(0, |m, s| m | s.1);
-            let (own, stack) = (f.own, f.stack);
             bodies[k].saves = Saves {
-                own,
-                all,
-                stack,
                 lanes: f.lanes,
-                made: Vec::new(),
                 reached: f.reached,
             };
             homes[id] = f.homes;
@@ -1410,6 +1108,56 @@ fn leave(bodies: &[Body], contracts: &mut [Contract], callers: &[Vec<u32>]) {
     }
 }
 
+// Starting with no valid slots, find the values every exit provides. The final check tests each promise again.
+fn supplied(table: &mut [Body], contracts: &mut [Contract], callers: &[Vec<u32>]) {
+    for b in table.iter() {
+        let c = &mut contracts[b.id];
+        c.fresh = arm::NZCV | BANK & !c.keeps;
+        c.out |= SCRATCH;
+    }
+    let mut due = vec![true; table.len()];
+    while due.contains(&true) {
+        let additions: Vec<_> = table
+            .par_iter_mut()
+            .zip(&due)
+            .filter(|(_, dirty)| **dirty)
+            .filter_map(|(b, _)| {
+                let c = &contracts[b.id];
+                certify(
+                    b.rows,
+                    c,
+                    contracts,
+                    &b.saves.lanes,
+                    [ENTRY, 0, 0, 0, LOCALS],
+                );
+                let exits = b.rows.iter().filter(|r| matches!(r.kind, RET | TAIL));
+                let more = exits.fold(SCRATCH & !c.fresh, |fresh, r| {
+                    after!(r, loaded, local, slot, kept, old);
+                    let _ = (kept, old);
+                    let tail = if r.kind == TAIL {
+                        callee(contracts, r).fresh
+                    } else {
+                        0
+                    };
+                    fresh & (slot | tail)
+                });
+                (more != 0).then_some((b.id, more))
+            })
+            .collect();
+        due.fill(false);
+        for (id, more) in additions {
+            contracts[id].fresh |= more;
+            for k in &callers[id] {
+                due[*k as usize] = true;
+            }
+        }
+    }
+    for b in table.iter() {
+        let c = &mut contracts[b.id];
+        c.out = if c.kind == 1 { PASSED } else { 0 };
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub functions: usize,
@@ -1435,12 +1183,7 @@ pub struct Report {
     pub symbols: (usize, usize, usize),
     // functions with registers AAPCS64 makes a callee restore that they are not shown to
     pub breaks: Vec<(String, String)>,
-    // where functions read registers that AAPCS64 leaves unset and something may depend on that: the function, the call or
-    // its entry, which registers, and what may depend on them
-    pub unset: Vec<(String, u64, String, String)>,
-    // the same where nothing does
-    pub idle: Vec<(String, u64, String)>,
-    // where the C takes registers from Ctx that it has no use for or that its locals still hold
+    pub stale: Vec<(String, u64, String)>,
     pub spare: Vec<(String, u64, String)>,
     // saves the C leaves out or makes of another value, whose bytes are indeterminate, and what restores a register
     pub saves: Vec<(String, u64, String)>,
@@ -1481,7 +1224,7 @@ impl fmt::Display for Report {
         )?;
         writeln!(
             f,
-            "saves          {} places: saves the C leaves out or makes of another value, and restores",
+            "saves          {} places: omitted saves and restores",
             self.saves.len()
         )?;
         for (n, what) in &self.assumed {
@@ -1504,17 +1247,6 @@ impl fmt::Display for Report {
         for (name, m) in &self.breaks {
             writeln!(f, "does not restore {m}: {name}")?;
         }
-        writeln!(
-            f,
-            "unset registers may decide something in {} functions, at their entry or after {} calls, and nothing at {} places",
-            self.unset
-                .iter()
-                .map(|u| &u.0)
-                .collect::<BTreeSet<_>>()
-                .len(),
-            self.unset.len(),
-            self.idle.len()
-        )?;
         for name in &self.lands {
             writeln!(f, "jumps to landing pads: {name}")?;
         }
@@ -1589,11 +1321,30 @@ fn assumed(all: &[Row], contracts: &[Contract]) -> Vec<(usize, &'static str)> {
     ]
 }
 
+fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+fn trim_periodically() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static BODIES: AtomicUsize = AtomicUsize::new(0);
+    if BODIES.fetch_add(1, Ordering::Relaxed).is_multiple_of(2048) {
+        trim();
+    }
+}
+
 // Checks every emitted function. `inserts` are the edits of the rules the C was translated with, from the rule files.
 pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
+    trim();
     let image = Image(p, inserts);
     let clock = std::time::Instant::now();
-    let done = |what: &str| eprintln!("{:6.1} s  {what}", clock.elapsed().as_secs_f32());
+    let done = |what: &str| {
+        trim();
+        eprintln!("{:6.1} s  {what}", clock.elapsed().as_secs_f32());
+    };
     // what every macro and helper of the emitted text means is the translator's rt.h, not whatever lies beside the text
     ensure!(
         fs::read_to_string(out.join("rt.h"))? == recomp::RT_H,
@@ -1602,9 +1353,10 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
     let dispatch = fs::read_to_string(out.join("dispatch.c"))?;
     let Pointers {
         table,
-        wrapped: mut pointed,
+        wrapped,
         taken,
     } = pointers(&image, &dispatch)?;
+    let mut pointed = wrapped;
     pointed.extend(table.values());
     let unwinds = |name: &str| {
         let at = p.names.get(UNWINDER);
@@ -1620,7 +1372,7 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
     let mut edits: BTreeSet<usize> = BTreeSet::new();
     // The rows of all functions, by turns read and moved here to hold them once.
     let (mut all, mut ats) = (Vec::<Row>::new(), Vec::<u64>::new());
-    for files in files(out)?.chunks(8) {
+    for files in translated_files(out)?.chunks(8) {
         let read: Vec<Vec<Read>> = files
             .par_iter()
             .map(|f| file(&image, f).with_context(|| f.display().to_string()))
@@ -1642,7 +1394,7 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
             };
             match f {
                 Ok(mut f) => {
-                    (c.args, c.ret) = (f.args, u128::from(f.returns));
+                    (c.args, c.ret) = (halved(f.args), halved(u128::from(f.returns)));
                     c.early = u64::from(f.early);
                     if f.typed {
                         signatures.insert(name.clone(), f.signature.clone());
@@ -1663,13 +1415,14 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
                     parsed.push((id, start, f));
                 }
                 Err(e) => {
-                    c.keeps = SAVED;
+                    (c.keeps, c.out, c.fresh) = (SAVED, SCRATCH, SCRATCH);
                     rejected.insert(id, format!("text: {e:#}"));
                 }
             }
             contracts.push(c);
             names.push(name);
         }
+        trim();
     }
     if rejected.is_empty()
         && let Some((_, e)) = (inserts.iter().enumerate()).find(|(n, _)| !edits.contains(n))
@@ -1732,22 +1485,6 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
     {
         bail!("no code for {}", names_at(p, *a));
     }
-    let place = |id: usize| address(&names[id]).filter(|_| contracts[id].kind != 2);
-    let compiled = |a: u64| p.unwind.range(..=a).next_back().is_some_and(|u| a < u.1.0);
-    let abi = Abi {
-        addressed: (0..names.len())
-            .map(|id| place(id).is_some_and(|a| addressed.contains(&a)))
-            .collect(),
-        compiled: (0..names.len())
-            .map(|id| place(id).is_none_or(compiled))
-            .collect(),
-        begins: (0..names.len())
-            .map(|id| place(id).is_some_and(|a| p.unwind.contains_key(&a)))
-            .collect(),
-        saves: (0..names.len())
-            .map(|id| place(id).is_some_and(|a| p.setjmp.contains(&a)))
-            .collect(),
-    };
     let mut bodies: Vec<Body> = Vec::with_capacity(parsed.len());
     let (mut later, mut later_at) = (&mut all[..], &mut ats[..]);
     let mut ends = parsed
@@ -1761,6 +1498,14 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
         let (rows, at);
         (rows, later) = later.split_at_mut(len);
         (at, later_at) = later_at.split_at_mut(len);
+        // a program's own is taken for the C library's: it stores registers that mean nothing to its caller
+        if address(&names[id]).is_some_and(|a| p.setjmp.contains(&a)) {
+            contracts[id] = Contract {
+                inn: 1 | SAVED & !BANK,
+                ..outside("setjmp").0
+            };
+            continue;
+        }
         for (k, t, signature) in &f.calls {
             rows[*k].callee = match t {
                 Target::Pointer => 0,
@@ -1799,7 +1544,6 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
             at,
             elided: f.elided,
             saves: Saves::default(),
-            edited: !f.inserts.is_empty(),
         });
     }
 
@@ -1912,30 +1656,24 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
             let kept = (keeps | !(r.names | r.sets)) as u64 & LOCALS;
             r.moves &= kept | kept << PAIR;
         }
-        // whether what the C saves itself is right shows once the locals are known
-        let rows = b.rows.iter_mut().enumerate();
-        let puts = rows.map(|(k, r)| (k as u32, r.names & moved(r) & !r.writes, r));
-        b.saves.made = (puts.filter(|p| p.1 != 0).map(|(k, m, r)| {
-            r.names &= !m;
-            (k, m)
-        }))
-        .collect();
     });
-    let ways = Ways::new(&image, &bodies, &names);
-    let stacks: HashMap<usize, i32> = bodies.iter().map(|b| (b.id, b.saves.stack)).collect();
     done("frames");
-    // A function that fails is taken as outside code without arguments, so that its callers do not fail for it.
+    // A function that fails is taken as outside code with the contract it had, so that its callers do not fail for it.
     let mut table = bodies;
-    // where: the function, its row there and the address
-    let mut unset: Vec<Place>;
+    // where: the function, the address and the registers
+    let mut stale = Vec::new();
     let mut spare: Vec<(usize, u64, u128)>;
+    let mut later_turn = false;
     loop {
+        contracts[0] = POINTER;
         for &id in rejected.keys() {
             let c = &mut contracts[id];
             if c.kind != 2 {
                 *c = Contract {
                     never: c.never,
-                    inn: SAVED & !BANK,
+                    inn: c.inn & ARGUMENTS | SAVED & !BANK,
+                    out: c.out & SCRATCH | SAVED & !BANK,
+                    fresh: c.fresh & SCRATCH,
                     keeps: c.keeps & SAVED,
                     quiet: c.quiet,
                     ..POINTER
@@ -1944,17 +1682,25 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
         }
         table.retain(|b| !rejected.contains_key(&b.id));
         for b in &mut table {
-            for &(k, m) in &b.saves.made {
-                b.rows[k as usize].names &= !m;
-            }
             let c = &mut contracts[b.id];
             c.inn = 0;
-            c.out = if c.kind == 1 { rows::RESULTS } else { 0 };
+            c.out = if c.kind == 1 { PASSED } else { 0 };
         }
         let (callers, index) = graph(&table, contracts.len());
         leave(&table, &mut contracts, &callers);
+        supplied(&mut table, &mut contracts, &callers);
         let mut work: Vec<u32> = (0..table.len() as u32).collect();
         let mut rounds = 0;
+        let pointers: Vec<_> = table
+            .iter()
+            .enumerate()
+            .filter_map(|(k, b)| {
+                b.rows
+                    .iter()
+                    .any(|r| r.callee == 0 && matches!(r.kind, CALL | TAIL))
+                    .then_some(k as u32)
+            })
+            .collect();
         while !work.is_empty() {
             let found: Vec<_> = work
                 .par_iter()
@@ -1963,22 +1709,40 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
                         table[k as usize].rows,
                         &contracts[table[k as usize].id],
                         &contracts,
-                        &abi,
-                        &table[k as usize].saves,
                     )
                 })
                 .collect();
             let mut next = BTreeSet::new();
+            let before = contracts[0];
             for (&k, Demand { inn, outs, .. }) in work.iter().zip(found) {
                 let id = table[k as usize].id;
                 if inn & !contracts[id].inn != 0 {
                     contracts[id].inn |= inn;
                     next.extend(&callers[id]);
+                    if contracts[id].kind == 1 {
+                        contracts[0].inn |= inn;
+                    }
                 }
                 for (g, m) in outs {
+                    if g == 0 {
+                        contracts[0].out |= m & SCRATCH;
+                    }
                     if m & !contracts[g as usize].out != 0 && index[g as usize] != u32::MAX {
                         contracts[g as usize].out |= m;
                         next.insert(index[g as usize]);
+                    }
+                }
+            }
+            if before.inn != contracts[0].inn {
+                next.extend(&pointers);
+            }
+            if before.out != contracts[0].out {
+                let mask = contracts[0].out;
+                for b in &table {
+                    let c = &mut contracts[b.id];
+                    if c.kind == 1 && mask & !c.out != 0 {
+                        c.out |= mask;
+                        next.insert(index[b.id]);
                     }
                 }
             }
@@ -1986,113 +1750,20 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
             rounds += 1;
         }
         done(&format!("contracts, {rounds} rounds"));
-        let mut taken = vec![0u128; contracts.len()];
-        for (t, c) in taken.iter_mut().zip(&contracts).filter(|t| t.1.kind == 2) {
-            *t = c.inn;
+        let found = table.par_iter().flat_map_iter(|b| {
+            let found = demand(b.rows, &contracts[b.id], &contracts).spare;
+            found
+                .into_iter()
+                .map(|(k, m)| (b.id, b.at[k] & !1, m))
+                .collect::<Vec<_>>()
+        });
+        spare = found.collect();
+        for b in &table {
+            contracts[b.id].fresh &= contracts[b.id].out;
         }
-        let mut work: Vec<u32> = (0..table.len() as u32).collect();
-        while !work.is_empty() {
-            let found = work.par_iter().map(|&k| {
-                let b = &table[k as usize];
-                let any = if b.edited { ARGUMENTS } else { 0 };
-                (b.id, takes(b.rows, &taken, &contracts, &abi) | any)
-            });
-            let mut next = BTreeSet::new();
-            for (id, m) in found.collect::<Vec<_>>() {
-                if m & !taken[id] != 0 {
-                    taken[id] |= m;
-                    next.extend(&callers[id]);
-                }
-            }
-            work = next.into_iter().collect();
-        }
-        done("arguments");
-        let known = |id: usize| {
-            // the unwinder takes the exception and reads what functions saved on the stack, but never comes back
-            let unwinder = unwinds(&names[id]);
-            let code = address(&names[id]).filter(|_| contracts[id].kind != 2 && !unwinder);
-            stray::Callee {
-                contract: contracts[id],
-                // what a compiled function reads of BANK though nobody passes it is a place of its own
-                takes: if unwinder {
-                    1
-                } else {
-                    taken[id] & (!BANK | contracts[id].inn)
-                },
-                compiled: abi.compiled[id],
-                throws: throws[id],
-                code,
-                stack: match unwinder {
-                    true => 0,
-                    false => stacks.get(&id).copied().unwrap_or(0),
-                },
-            }
-        };
-        let called = |a: u64| {
-            // a rule's block hides the calls it stands for, but not whom they go to
-            let named = || {
-                let i = arm::decode(image.word(a)?)?;
-                let to = match arm::facts(a, &i).flow {
-                    Flow::Call(to) => to?,
-                    Flow::Jump(to) | Flow::Branch(to) => to,
-                    _ => return None,
-                };
-                ids.get(&format!("f_{to:x}")).copied()
-            };
-            let id = ways.callees.get(&a).map(|&id| id as usize);
-            let callee = known(id.or_else(named)?);
-            Some(stray::Callee {
-                compiled: callee.compiled || compiled(a),
-                ..callee
-            })
-        };
-        let places = Places {
-            code: stray::Code {
-                bin: &image,
-                callee: &called,
-                tables: &ways.tables,
-                begins: &|a| p.symbols.contains_key(&a) || p.stubs.contains_key(&a),
-            },
-            table: &table,
-            contracts: &contracts,
-            throws: &throws,
-            first: &first,
-            callers: &callers,
-            addressed: &abi.addressed,
-        };
-        let found: Vec<_> = table
-            .par_iter()
-            .map(|b| {
-                let own = &contracts[b.id];
-                let found = demand(b.rows, own, &contracts, &abi, &b.saves);
-                let mut open = found.unset.clone();
-                if !b.saves.made.is_empty() {
-                    // what it saves though nothing has set it
-                    let mut rows = b.rows.to_vec();
-                    for &(k, m) in &b.saves.made {
-                        rows[k as usize].names |= m;
-                    }
-                    let all = demand(&rows, own, &contracts, &abi, &b.saves).unset;
-                    let old = u128::from(found.undef(own)) | !BANK;
-                    let saved = all.iter().filter(|u| u.0 == 1 && u.2 & !old != 0);
-                    open.extend(saved.map(|u| (1, 0, u.2 & !old)));
-                }
-                let open = match open.is_empty() {
-                    true => Vec::new(),
-                    false => places.open(b, &open),
-                };
-                (found, open)
-            })
-            .collect();
-        (unset, spare) = (Vec::new(), Vec::new());
-        for (b, (found, open)) in table.iter_mut().zip(found) {
-            found.name(b.rows, &mut contracts);
-            unset.extend(open);
-            spare.extend(found.spare.iter().map(|&(k, m)| (b.id, b.at[k] & !1, m)));
-        }
-        done("unset registers");
         // a part is entered with the frame of all who jump to it
-        let shared = |r: &Row| r.kind == TAIL && callee(&contracts, r).part == 1;
+        let parts: Vec<bool> = contracts.iter().map(|c| c.part == 1).collect();
+        let shared = |r: &Row| r.kind == TAIL && parts[r.callee as usize];
         let entered = |b: &Body| match first[b.id] {
             Some(s) if contracts[b.id].part == 1 => frame::entry(&s, contracts[b.id].saves),
             _ => [ENTRY, 0, 0, 0, LOCALS],
@@ -2101,37 +1772,26 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
         let mut due = vec![true; table.len()];
         while due.contains(&true) {
             let turn = table.par_iter_mut().zip(&firsts).zip(&due);
-            let jumps = turn.filter(|t| *t.1).flat_map_iter(|((b, first), _)| {
-                let lanes = &b.saves.lanes;
-                solve(b.rows, &contracts[b.id], &contracts, lanes, *first);
-                let jumps = b.rows.iter().filter(|r| shared(r));
-                let jumps =
-                    jumps.map(|r| (index[r.callee as usize] as usize, onward(r, lanes, 0, !0)));
-                jumps.collect::<Vec<_>>()
-            });
-            let jumps: Vec<_> = jumps.collect();
+            let turn = turn.enumerate().filter(|(_, t)| *t.1);
+            let found: Vec<_> = turn
+                .flat_map_iter(|(_, ((b, first), _))| {
+                    solve(b.rows, &contracts[b.id], &contracts, &b.saves.lanes, *first);
+                    let jumps = b.rows.iter().filter(|r| shared(r));
+                    let jumps = jumps.map(|r| {
+                        let to = index[r.callee as usize] as usize;
+                        (to, onward(r, &b.saves.lanes, 0, !0))
+                    });
+                    jumps.collect::<Vec<_>>()
+                })
+                .collect();
             due.fill(false);
-            for (k, places) in jumps {
-                let met = meet(firsts[k], places);
-                due[k] |= met != firsts[k];
-                firsts[k] = met;
+            for (to, places) in found {
+                let met = meet(firsts[to], places);
+                due[to] |= met != firsts[to];
+                firsts[to] = met;
             }
         }
-        for b in &mut table {
-            for &(k, m) in &b.saves.made {
-                let r = &mut b.rows[k as usize];
-                let right = m & (r.local & !r.load | r.load & r.slot);
-                r.names |= right;
-                let (wrong, id) = (m & !right, b.id);
-                if wrong != 0 && !unset.iter().any(|u| u.0 == id && wrong & !u.2 == 0) {
-                    let why = (
-                        b.at[k as usize] & !1,
-                        "saved from a local that is not right",
-                    );
-                    unset.push((id, b.at[k as usize] & !1, wrong, Some(why)));
-                }
-            }
-        }
+        done("contracts that hold");
         let entries: Vec<Row> = table.iter().map(|b| b.rows[1]).collect();
         let mut fresh: Vec<(usize, String)> = table
             .par_iter()
@@ -2156,8 +1816,8 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
                     ));
                 }
                 let why = || {
-                    let read = own.inn & !rows::ARGUMENTS;
-                    let lost = SAVED & !own.keeps;
+                    let read = own.inn & !contracts[0].inn;
+                    let lost = (SAVED & !own.keeps) | (contracts[0].out & !own.out);
                     let through = "behind a pointer it";
                     format!(
                         "contract: {through} reads {}, loses {}",
@@ -2165,7 +1825,7 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
                         registers(lost)
                     )
                 };
-                (!contract_ok(own, b.id as u64, b.rows[1])).then(|| (b.id, why()))
+                (!contract_ok(own, b.id as u64, b.rows[1], contracts[0])).then(|| (b.id, why()))
             })
             .collect();
         fresh.extend(exposed(&table, &index, &pieces, &contracts));
@@ -2180,7 +1840,38 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
         if fresh.is_empty() {
             break;
         }
-        rejected.extend(fresh);
+        for b in &table {
+            let own = contracts[b.id];
+            for (k, r) in b.rows.iter().enumerate().skip(1) {
+                after!(r, loaded, local, slot, kept, old);
+                let c = callee(&contracts, r);
+                let missing = match r.kind {
+                    CALL | TAIL => {
+                        (c.inn | c.args & !r.direct) & !slot | c.args & r.direct & !local
+                    }
+                    RET => {
+                        own.ret & !local
+                            | own.out
+                                & !((kept | old & own.keeps & SAVED & !BANK) & !own.fresh
+                                    | slot & own.fresh)
+                    }
+                    _ => 0,
+                } | r.names & !loaded;
+                if missing != 0 {
+                    stale.push((names[b.id].clone(), b.at[k] & !1, registers(missing)));
+                }
+            }
+        }
+        // those whose callee or caller failed before them
+        let later = std::mem::replace(&mut later_turn, true);
+        let note = |why: String| {
+            if later {
+                format!("{why}, without others")
+            } else {
+                why
+            }
+        };
+        rejected.extend(fresh.into_iter().map(|(id, why)| (id, note(why))));
     }
 
     let apart = table.par_iter().map(|b| {
@@ -2223,9 +1914,12 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
         }
     }
     all.truncate(n);
-    // whoever calls the unwinder takes it as outside code: it reads what others have saved
+    // Keep direct calls to the translated unwinder when its inputs exceed the outside calling convention.
     let mut unwinders = HashMap::new();
-    let whole = |id: &&usize| SAVED & !BANK & !contracts[**id].inn == 0;
+    let whole = |id: &&usize| {
+        let inn = contracts[**id].inn;
+        SAVED & !BANK & !inn == 0 && inn & !contracts[0].inn == 0
+    };
     let outside: Vec<usize> = lands.iter().filter(whole).copied().collect();
     for id in outside.into_iter().filter(|id| !rejected.contains_key(id)) {
         unwinders.insert(id as u64, contracts.len() as u64);
@@ -2233,9 +1927,9 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
             entry: 0,
             kind: 2,
             keeps: contracts[id].keeps & SAVED,
-            unset: 0,
+            out: SCRATCH | SAVED & !BANK,
+            fresh: SCRATCH,
             part: 0,
-            undef: 0,
             ..contracts[id]
         });
     }
@@ -2246,7 +1940,11 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
             r.next = if c.part == 1 { c.entry } else { 0 };
         }
     }
-    all[0] = text::blank(rows::TRAP);
+    let trap = text::blank(rows::TRAP);
+    match all.first_mut() {
+        Some(row) => *row = trap,
+        None => all.push(trap),
+    }
     let mut assumed = assumed(&all, &contracts);
     assumed.push((
         indexed,
@@ -2273,26 +1971,10 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
     Ok(Report {
         symbols,
         breaks,
-        idle: unset
-            .iter()
-            .filter(|u| u.3.is_none())
-            .map(|&(id, a, m, _)| (names[id].clone(), a, registers(m)))
-            .collect(),
+        stale,
         spare: spare
             .into_iter()
             .map(|(id, a, m)| (names[id].clone(), a, registers(m)))
-            .collect(),
-        unset: unset
-            .into_iter()
-            .filter_map(|(id, a, m, why)| Some((id, a, m, why?)))
-            .map(|(id, a, m, (at, how))| {
-                (
-                    names[id].clone(),
-                    a,
-                    registers(m),
-                    format!("{how} at {at:x}"),
-                )
-            })
             .collect(),
         left,
         saves,
@@ -2336,6 +2018,41 @@ fn shape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrappers_reach_the_original_in_order() {
+        let symbols = BTreeMap::from([("wrap_walk".into(), true)]);
+        let p = Program::stand_in(&symbols);
+        let image = Image(&p, &[]);
+        let a = p.unique("walk").unwrap();
+        let dispatch = format!(
+            "void w3_{a:x}(Ctx *c) {{ wrap_walk_3(c, f_{a:x}); }}\n\
+             void w2_{a:x}(Ctx *c) {{ wrap_walk_2(c, w3_{a:x}); }}\n\
+             void w_{a:x}(Ctx *c) {{ wrap_walk(c, w2_{a:x}); }}\n\
+             [0] = {{0x{:x}, 0, w_{a:x}}},",
+            text::BASE + a
+        );
+        let found = pointers(&image, &dispatch).unwrap();
+        assert_eq!(found.wrapped.len(), 1);
+        assert!(found.wrapped.contains(format!("f_{a:x}").as_str()));
+        for (old, new) in [
+            ("c, w2_", "c, f_"),
+            ("c, w2_", "c, w3_"),
+            ("c, w3_", "c, w2_"),
+            ("c, f_", "c, w_"),
+            ("wrap_walk_2", "wrap_walk_3"),
+            ("wrap_walk(c", "wrap_run(c"),
+            ("void w2_", "void w4_"),
+            ("void w_", "void w1_"),
+            ("void w_", "void missing_"),
+            ("c, f_", "c, f_1"),
+        ] {
+            assert!(
+                pointers(&image, &dispatch.replace(old, new)).is_err(),
+                "{new}"
+            );
+        }
+    }
 
     // The contracts of the runtime's functions against their declarations.
     #[test]

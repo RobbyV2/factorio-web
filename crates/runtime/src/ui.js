@@ -115,9 +115,12 @@ addToLibrary({
     Atomics.store(HEAP32, index, value);
     Atomics.notify(HEAP32, index);
   },
+  $uiNotice__deps: ['ui_notice', '$stringToNewUTF8'],
+  $uiNotice: (title, message) =>
+    _ui_notice({{{ to64('stringToNewUTF8(title)') }}}, {{{ to64('stringToNewUTF8(message)') }}}),
   ui_pick__proxy: 'async',
   ui_pick__sig: 'vpp',
-  ui_pick__deps: ['malloc', '$UTF8ToString', '$stringToNewUTF8', '$uiArchive', '$uiFiles', '$uiAnswer'],
+  ui_pick__deps: ['malloc', '$UTF8ToString', '$stringToNewUTF8', '$uiArchive', '$uiFiles', '$uiAnswer', '$uiNotice'],
   ui_pick: (pick, target) => {
     const expected = UTF8ToString(target);
     let input;
@@ -131,7 +134,7 @@ addToLibrary({
       const stride = {{{ 2 * POINTER_SIZE + 8 }}};
       const list = _malloc(stride * files.length);
       if (!list) {
-        alert('Not enough memory to open these files.');
+        uiNotice('Opening files', 'Not enough memory to open these files.');
         return done(0);
       }
       let count = 0;
@@ -144,10 +147,6 @@ addToLibrary({
             throw new Error(`Choose a Factorio ${expected || 'save or mod'} zip.`);
           }
           const name = file.name.slice(0, -4) + '.zip';
-          if (!expected && kind == 'mod') {
-            const warning = 'This replaces any mod with the same filename. Only install mods you trust.';
-            if (!confirm(`Install ${name} and restart?\n\n${warning}`)) continue;
-          }
           const filename = stringToNewUTF8(name);
           if (!filename) throw new Error('Not enough memory.');
           uiFiles.set(filename, file);
@@ -156,7 +155,7 @@ addToLibrary({
           {{{ makeSetValue('entry', POINTER_SIZE, "kind == 'mod'", 'i32') }}};
           {{{ makeSetValue('entry', 2 * POINTER_SIZE, 'file.size', 'u64') }}};
         } catch (e) {
-          alert(`${item.name}: ${e.message}`);
+          uiNotice(item.name, e.message);
         }
       }
       {{{ makeSetValue('pick', POINTER_SIZE, 'list', '*') }}};
@@ -201,12 +200,13 @@ addToLibrary({
   ui_release: (name) => uiFiles.delete(name),
 
   ui_download__proxy: 'sync',
-  ui_download__sig: 'vp',
-  ui_download__deps: ['$UTF8ToString', '$uiExport'],
-  ui_download: (path) => {
-    uiExport(UTF8ToString(path)).catch((e) => alert('Export failed: ' + e.message));
+  ui_download__sig: 'vpi',
+  ui_download__deps: ['$UTF8ToString', '$uiExport', '$uiNotice'],
+  ui_download: (path, direct) => {
+    uiExport(UTF8ToString(path), direct).catch((e) => uiNotice('Export failed', e.message));
   },
-  $uiExport: async (path) => {
+  $uiExport__deps: ['ui_share_cancelled', '$stringToNewUTF8'],
+  $uiExport: async (path, direct) => {
     if (!path.startsWith('/home/web_user/') || !/\.zip$/i.test(path)) throw new Error('Select a saved game zip.');
     const parts = path.slice('/home/'.length).split('/');
     const name = parts.pop();
@@ -222,10 +222,13 @@ addToLibrary({
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     };
     const share = { files: [file] };
-    if (navigator.userActivation.isActive && navigator.canShare?.(share)) {
-      navigator.share(share).catch((e) => {
-        if (e.name != 'AbortError' || confirm(`Download ${file.name} instead?`)) download();
-      });
+    if (!direct && navigator.userActivation.isActive && navigator.canShare?.(share)) {
+      try {
+        await navigator.share(share);
+      } catch (e) {
+        if (e.name == 'AbortError') _ui_share_cancelled({{{ to64('stringToNewUTF8(path)') }}});
+        else download();
+      }
     } else download();
   },
   ui_open__proxy: 'sync',

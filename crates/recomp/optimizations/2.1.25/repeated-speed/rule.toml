@@ -1,0 +1,13 @@
+replace = "speed.cpp"
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work"]
+
+[functions]
+_ZNK15CraftingMachine16getCraftingSpeedEv = "aed66a5c334a9015781c08ecf47091e82511df456ee512eddda7b8fd73a5e3ce"
+
+[[copy]]
+function = "_ZNK15CraftingMachine16getCraftingSpeedEv"
+change = [
+  { old = 'v0 = fdiv64(v0, v1);', new = 'const f64 divisor_ = v1;' },
+  { old = '{ f64 fp_0 = v2 * v3;', new = 'Inputs k_(v0, v2, v3); if (!reuse(k_, v0, v2)) { v0 = fdiv64(v0, divisor_); f64 fp_0 = v2 * v3;' },
+  { old = "v0 = fmul64(v2, v0);\n} }", new = "v0 = fmul64(v2, v0);\n} remember(k_, v0, v2); }" },
+]

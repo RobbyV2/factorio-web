@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <mimalloc.h>
 #ifdef RECORD
+#define TRACK_ALLOCATIONS 1
 #include <cstdio>
 #include <cstdlib>
 #include <unordered_map>
@@ -44,6 +45,27 @@ bool room() {
 }
 #endif
 
+// The browser kit preserves #ifdef but evaluates #if and #elif early.
+#ifdef TEMPORARY_HEAP
+#define TRACK_ALLOCATIONS 1
+struct Heap {
+  mi_heap_t* handle = nullptr;
+  bool tried = false;
+  Heap() = default;
+  Heap(const Heap&) = delete;
+  Heap& operator=(const Heap&) = delete;
+
+  void* take(size_t bytes) {
+    if (!tried) {
+      tried = true;
+      handle = mi_heap_new();
+    }
+    return handle ? mi_heap_malloc_aligned(handle, bytes, 16) : nullptr;
+  }
+  ~Heap() { if (handle) mi_heap_delete(handle); }
+};
+#endif
+
 struct History {
 #ifdef ENTITY_LAYOUT
   groups::Layout layout;
@@ -59,9 +81,34 @@ struct History {
   std::vector<Event> events;
   std::unordered_map<Word, size_t> active;
   bool finalizing = false;
-#elif defined(TEMPORARY_HEAP)
-  mi_heap_t* heap = mi_heap_new();
-  ~History() { if (heap) mi_heap_delete(heap); }
+#endif
+#ifdef TEMPORARY_HEAP
+  Heap temporary;
+#ifdef PAIRED_CONTEXT
+  Word previous[pair_distance]{};
+  unsigned cursor = 0;
+#ifdef ENTITY_LAYOUT
+  Heap entities;
+#endif
+#endif
+
+  bool transient(Word size, Word context) {
+#ifdef PAIRED_CONTEXT
+    if (size == paired_size) {
+      const Word earlier = previous[cursor];
+      previous[cursor] = context;
+      if (++cursor == pair_distance) cursor = 0;
+      constexpr size_t mask = sizeof(pairs) / sizeof(*pairs) - 1;
+      for (size_t i = roll(earlier, 0, context) & mask; pairs[i][0]; i = (i + 1) & mask)
+        if (pairs[i][0] == earlier && pairs[i][1] == context) return true;
+    }
+#endif
+    if (!context || !size || size > small) return false;
+    constexpr size_t mask = sizeof(keys) / sizeof(*keys) - 1;
+    for (size_t i = context & mask; keys[i]; i = (i + 1) & mask)
+      if (keys[i] == context) return true;
+    return false;
+  }
 #endif
 
   uint64_t push(Word pc, bool freeing) {
@@ -153,7 +200,7 @@ extern "C" void __wrap_imp_malloc(Ctx* c) {
   auto* h = history;
   if (!h) return __real_imp_malloc(c);
   const auto size = arg(c, 0);
-#if defined(RECORD) || defined(TEMPORARY_HEAP)
+#ifdef TRACK_ALLOCATIONS
   const auto key = h->push(h->caller ? h->caller : arg(c, 30), false) ^ (size * 0x94d049bb133111ebull);
 #endif
 #ifdef RECORD
@@ -163,25 +210,29 @@ extern "C" void __wrap_imp_malloc(Ctx* c) {
     h->events.push_back({key, uint32_t(size), 1});
   }
 #else
+#ifdef TEMPORARY_HEAP
+  // Recordings include ranked allocations, so advance before a slot can return.
+  const bool temporary = h->transient(size, key);
+#endif
 #ifdef ENTITY_LAYOUT
   if (auto* surface = h->layout.current; surface && groups::entity(h->caller, size) &&
       groups::load(surface->slice.map + 0x28) == surface->slice.targets) {
-    if (void* p = surface->take(size)) {
+    void* p = surface->take(size);
+#ifdef PAIRED_CONTEXT
+    // Keep other entities of this size apart from provisional parts.
+    if (!p && size == paired_size) p = h->entities.take(size);
+#endif
+    if (p) {
       allocated(c, p);
       return;
     }
   }
 #endif
 #ifdef TEMPORARY_HEAP
-  if (h->heap && key && size && size <= small) {
-    const size_t mask = sizeof(keys) / sizeof(*keys) - 1;
-    for (size_t i = key & mask; keys[i]; i = (i + 1) & mask) {
-      if (keys[i] != key) continue;
-      if (void* p = mi_heap_malloc_aligned(h->heap, size, 16)) {
-        allocated(c, p);
-        return;
-      }
-      break;
+  if (temporary) {
+    if (void* p = h->temporary.take(size)) {
+      allocated(c, p);
+      return;
     }
   }
 #endif
@@ -190,7 +241,7 @@ extern "C" void __wrap_imp_malloc(Ctx* c) {
 }
 
 extern "C" void __wrap_imp_free(Ctx* c) {
-#if defined(RECORD) || defined(TEMPORARY_HEAP)
+#ifdef TRACK_ALLOCATIONS
   if (auto* h = history; h && arg(c, 0)) {
     h->push(arg(c, 30), true);
 #ifdef RECORD

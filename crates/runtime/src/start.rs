@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn emscripten_force_exit(status: i32) -> !;
     fn game_restart(argv: *const usize) -> i32;
     fn emscripten_num_logical_cores() -> i32;
+    fn attempt(f: extern "C" fn(*mut c_void), of: *mut c_void) -> i32;
     fn getpid() -> i32;
     fn getuid() -> u32;
     fn getgid() -> u32;
@@ -164,6 +165,12 @@ static CPU_LIMIT: AtomicI32 = AtomicI32::new(i32::MAX);
 pub(crate) extern "C" fn logical_cores() -> i32 {
     let host = unsafe { emscripten_num_logical_cores() };
     host.min(CPU_LIMIT.load(Ordering::Relaxed))
+}
+
+/// Whether `f` came to its end, for crates/recomp/src/beside.h
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn attempted(f: extern "C" fn(*mut c_void), of: *mut c_void) -> i32 {
+    unsafe { attempt(f, of) }
 }
 
 // The graphics backend the page chose: WebGPU, or WebGL2 where the browser has no WebGPU adapter.
@@ -514,6 +521,30 @@ extern "C" fn context_end(g: *mut c_void) {
     let mut g = unsafe { Box::from_raw(g.cast::<Guest>()) };
     thread_dtors(&mut g.ctx);
     crate::sync::thread_exit(&mut g.ctx);
+}
+
+switches! {
+    FOLDERS = "folders-in-memory",
+    HELD = "packs-held-ahead",
+    HANDLES = "large-files-by-handle",
+    REUSED = "workers-back-at-thread-end",
+    ENDED = "idle-workers-ended",
+    GROWTH = "slower-arena-growth",
+    WALKS = "rare-page-walks",
+}
+
+macro_rules! answers {
+    ($($name:ident: $switch:ident),*) => {$(
+        #[unsafe(no_mangle)]
+        extern "C" fn $name() -> bool {
+            $switch.on()
+        }
+    )*};
+}
+// for the runtime's JavaScript and C++
+answers! {
+    in_memory: FOLDERS, holds_packs: HELD, by_handle: HANDLES, reuses_workers: REUSED, ends_workers: ENDED,
+    slower_growth: GROWTH, rare_walks: WALKS
 }
 
 // A constant address lets the browser prove bounds on accesses to the

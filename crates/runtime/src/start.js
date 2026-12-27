@@ -2,7 +2,9 @@ addToLibrary({
 #if WASMFS
   $imageBytes: null,
   $imageBytes__postset: `if (!ENVIRONMENT_IS_PTHREAD) {
-    imageBytes = fetch(locateFile('image.bin')).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
+    const readImage = () => fetch(locateFile('image.bin')).then((r) => r.ok ? r.arrayBuffer() : null).catch(() => null);
+    imageBytes = Module['imageBytes']?.then((bytes) => bytes ?? readImage()) ?? readImage();
+    delete Module['imageBytes'];
   }`,
   image_load__proxy: 'sync',
   image_load__async: 'auto',
@@ -24,6 +26,20 @@ addToLibrary({
   },
   data_spare: () => 0,
 #endif
+  // Runs what works beside the tick thread, on memory that may change under it: a trap there only ends it.
+  attempt__sig: 'ipp',
+  attempt__deps: ['$stackSave', '$stackRestore'],
+  attempt: (f, of) => {
+    const stack = stackSave();
+    try {
+      {{{ makeDynCall('vp', 'f') }}}(of);
+      return 1;
+    } catch (e) {
+      if (!(e instanceof WebAssembly.RuntimeError || e instanceof RangeError)) throw e;
+      stackRestore(stack);
+      return 0;
+    }
+  },
   page_stop__sig: 'vpp',
   page_stop__deps: ['$UTF8ToString'],
   page_stop: (message, len) => {
@@ -78,7 +94,7 @@ addToLibrary({
     return 1;
   },
   // Each idle worker keeps a 6 MB instance in Chromium.
-  $workerPoolCap__deps: ['$PThread', '$terminateWorker', 'emscripten_num_logical_cores'],
+  $workerPoolCap__deps: ['$PThread', '$terminateWorker', 'emscripten_num_logical_cores', 'ends_workers'],
   $workerPoolCap__postset: `{
     // A join can publish a worker before its JSPI call unwinds, hence the later task.
     if (!ENVIRONMENT_IS_NODE && ENVIRONMENT_IS_PTHREAD) {
@@ -114,6 +130,7 @@ addToLibrary({
       if (!ENVIRONMENT_IS_NODE) worker.expires = performance.now() + 10000;
       toPool(worker);
       const idle = PThread.unusedWorkers;
+      if (!_ends_workers()) return;
       if (idle.length > _emscripten_num_logical_cores()) {
         if (ENVIRONMENT_IS_NODE) terminateWorker(idle.pop());
         else retire(idle.shift());
@@ -123,7 +140,7 @@ addToLibrary({
   }`,
   $workerPoolCap: {},
   // Emscripten returns a worker only at the join, and a save joins all its threads at the end.
-  $workerReuse__deps: ['$PThread', '$cleanupThread', '$invokeEntryPoint', '_emscripten_thread_free_data', 'pthread_self'],
+  $workerReuse__deps: ['$PThread', '$cleanupThread', '$invokeEntryPoint', '_emscripten_thread_free_data', 'pthread_self', 'reuses_workers'],
   $workerReuse__postset: `{
     const ended = new Set();
     const allocate = PThread.allocateUnusedWorker;
@@ -160,7 +177,7 @@ addToLibrary({
       invokeEntryPoint = (entry, arg) => {
         runs++;
         const leave = () => {
-          if (!_pthread_self()) postMessage({ ended: runs });
+          if (!_pthread_self() && _reuses_workers()) postMessage({ ended: runs });
         };
         let result;
         try {

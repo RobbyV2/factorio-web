@@ -17,7 +17,7 @@ mod settings;
 
 pub(crate) use settings::{load_memory_limit, ui_memory_limit};
 
-use files::{EXPORT, IMPORT, INSTALL, import_files};
+use files::{EXPORT, IMPORT, INSTALL};
 use settings::open_relay;
 
 unsafe extern "C" {
@@ -90,6 +90,7 @@ syms! {
     TRANSLATIONS_DROP = "_ZN13GlobalContext32clearPrototypeTranslationResultsEv",
     NEXT_NODE = "_ZSt18_Rb_tree_incrementPSt18_Rb_tree_node_base",
     POP_STATE = "_ZN10AppManager8popStateEv",
+    NOTICE = "_ZN10AppManager6noticeERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_St8functionIFvvEE",
     CONFIRM = "_ZN10AppManager7confirmERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPKcSt8functionIFvvEESC_PKN4agui11ButtonStyleEbb",
 }
 
@@ -672,23 +673,33 @@ extern "C" fn in_game_frame(c: &mut Ctx, real: Real) {
             true => ASK_FIREFOX,
             false => ASK_CONTROLS,
         };
-        let [mut confirm, mut cancel] = [handler(app, &USE_WEB_CONTROLS), [0; 4]];
-        let key = c"gui.confirm";
-        let _ = try_call(
-            c,
-            CONFIRM.get(),
-            &[
-                app,
-                addr(text.as_ptr()),
-                text.len() as u64,
-                addr(key.as_ptr()),
-                addr(confirm.as_mut_ptr()),
-                addr(cancel.as_mut_ptr()),
-                0,
-            ],
-        );
+        let _ = confirm(c, app, text, &USE_WEB_CONTROLS, [0; 4]);
     }
     c.x[0] = result;
+}
+
+fn confirm(
+    c: &mut Ctx,
+    app: u64,
+    text: &str,
+    yes: &'static Handler,
+    mut no: [u64; 4],
+) -> Option<()> {
+    let mut yes = handler(app, yes);
+    try_call(
+        c,
+        CONFIRM.get(),
+        &[
+            app,
+            addr(text.as_ptr()),
+            text.len() as u64,
+            addr(c"gui.confirm".as_ptr()),
+            addr(yes.as_mut_ptr()),
+            addr(no.as_mut_ptr()),
+            0,
+        ],
+    )
+    .map(drop)
 }
 
 #[unsafe(export_name = "wrap__ZN10AppManager7processEv")]
@@ -707,10 +718,7 @@ extern "C" fn app_frame(c: &mut Ctx, real: Real) {
         // the frame's result, unless guest code left by exception
         if c.x[30] == ret {
             STATUS_LINE.with(|l| *l = line.unwrap_or(StatusLine::Unavailable));
-            if version.is_some()
-                && FILES_READY.swap(0, Ordering::Acquire) != 0
-                && import_files(c, c"").is_none()
-            {
+            if files::process(c, app, version.is_some()).is_none() {
                 return;
             }
             c.x[0] = result;
@@ -823,7 +831,21 @@ fn refused(title: &[u8], what: &str) {
 }
 
 fn alert(title: &[u8], message: &[u8]) {
+    if APP.load(Ordering::Relaxed) != 0 && has("Notice", &[&NOTICE, &POP_STATE]) {
+        files::notice(title, message);
+        return;
+    }
     let [title, message] = [title, message].map(|s| [s, b"\0"].concat());
     let p = |s: &Vec<u8>| s.as_ptr() as *mut c_void;
     sdl::show_simple_message_box(0, p(&title), p(&message), null_mut());
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ui_notice(title: *mut u8, message: *mut u8) {
+    match title.is_null() || message.is_null() {
+        true => alert(b"Opening files", b"Not enough memory."),
+        false => alert(cstr(addr(title)), cstr(addr(message))),
+    }
+    free(addr(title));
+    free(addr(message));
 }

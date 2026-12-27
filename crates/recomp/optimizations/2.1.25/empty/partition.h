@@ -16,18 +16,11 @@ do {
     BARRIER;
   }
   if (left_ == x23) break;
-  x0 = x27 = left_ - 24;
-  x1 = x22 = right_;
-  x8 = x9 = 0;
-  x30 = @+418;
-  fa_ = x0;
-  fb_ = x1;
-  add64(x0, ~x1, 1, &nzcv);
-  MEM(V128, sp - 48, 8) = (v128){};
-  MEM(U64, sp - 48, 24) = 0;
-  MEM(V128, sp - 48, 32) = (v128){c->x[29], x30};
-  PX(0); PX(1); PX(30);
-  c->x[12] = c->x[13] = c->x[15] = 0;
-  x23 = left_;
+  // Let the last swap leave its registers and frame in place.
+  x10 = x11 = x12 = x13 = 0;
+  PX(10); PX(11); PX(12); PX(13);
+  c->x[14] = c->x[15] = 0;
+  x23 = left_ - 24;
+  x22 = right_ + 24;
   BARRIER;
 } while (0);

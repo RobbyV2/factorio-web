@@ -61,6 +61,16 @@ int main(void) {
     t += x ^ y * 3;
   }
   hex("ldp-post", t);
+  u8 *p = buf + OPAQUE(67);
+#pragma clang loop unroll(disable)
+  for (int i = 0; i < 8; i++) {
+    u64 hi, x, y;
+    __asm__ volatile("stur %4, [%0, #-24]\n ldur %w1, [%0, #-20]\n"
+                     "ldp %2, %3, [%0], #8\n stp %3, %2, [%0, #8]!"
+                     : "+&r"(p), "=&r"(hi), "=&r"(x), "=&r"(y) : "r"(t) : "memory");
+    t = t * 7 + hi + x + y;
+  }
+  hex("grouped", t ^ sum(buf + 43, 168));
   q = pairs + 15;
   for (int i = 0; i < 4; i++) {
     u64 x;

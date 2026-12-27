@@ -11,10 +11,14 @@ addToLibrary({
       _fork_end();
       Atomics.store(HEAP32, {{{ getHeapOffset('ahead', 'i32') }}}, 0);
     };
-    const host = forkStart(helpers);
-    forkWatch(host, () => {}, end);
-    forks.unused = setTimeout(end, 120e3);
-    host.postMessage({ pass: { memory: wasmMemory, pass, workers: Math.ceil(helpers / 4) } });
+    try {
+      const host = forkStart(helpers);
+      forkWatch(host, () => {}, end);
+      forks.unused = setTimeout(end, 120e3);
+      host.postMessage({ pass: { memory: wasmMemory, pass, workers: Math.ceil(helpers / 4) } });
+    } catch (e) {
+      end(e);
+    }
   },
 
   fork_next__proxy: 'sync',
@@ -71,21 +75,20 @@ addToLibrary({
 #endif
   },
 
-  $forkStart__deps: ['$forks', '$PThread'],
+  $forkStart__deps: ['$forks', '$PThread', 'ends_workers'],
   $forkStart: (helpers) => {
     forks.host = PThread.allocateUnusedWorker();
     PThread.unusedWorkers.pop();
-    forks.host.postMessage({ fork: { memory: wasmMemory, module: wasmModule, helpers } });
+    forks.host.postMessage({ fork: { memory: wasmMemory, module: wasmModule, helpers, endIdle: _ends_workers() } });
     return forks.host;
   },
 
   // fork.rs's Job: copied (2 if failed), state, died
-  $forkFrom__deps: ['$forks', '$forkStart', '$forkWatch', '$terminateWorker'],
+  $forkFrom__deps: ['$forks', '$forkStart', '$forkWatch', 'fork_end'],
   $forkFrom: ({ job, pass, helpers }, { startRoutine, pthread_ptr, arg }, spawn) => {
     const words = new Int32Array(wasmMemory.buffer, job, 3);
     const thread = { startRoutine, pthread_ptr, arg };
     clearTimeout(forks.unused);
-    const host = forks.host ?? forkStart(helpers);
     let copied = false;
     const start = () => {
       if (!copied) spawn({ ...thread, transferList: [] });
@@ -97,28 +100,33 @@ addToLibrary({
       const word = copied ? 1 : 0;
       Atomics.store(words, word, copied ? 1 : 2);
       Atomics.notify(words, word);
-      terminateWorker(host);
-      forks.host = null;
+      _fork_end();
       start();
     };
-    forkWatch(host, start, fail);
-    host.postMessage({ pass: { memory: wasmMemory, pass, workers: helpers, job, thread } });
+    try {
+      const host = forks.host ?? forkStart(helpers);
+      forkWatch(host, start, fail);
+      host.postMessage({ pass: { memory: wasmMemory, pass, workers: helpers, job, thread } });
+    } catch (e) {
+      err(`Starting the background save failed: ${e.message}`);
+      _fork_end();
+      return {{{ cDefs.EAGAIN }}};
+    }
     return 0;
   },
 
-  $forkHost__deps: ['$PThread', '_emscripten_thread_free_data'],
-  $forkHost: ({ memory, module, helpers }) => {
-    wasmMemory = new WebAssembly.Memory({
-      initial: {{{ toIndexType(`memory.buffer.byteLength / ${WASM_PAGE_SIZE}`) }}},
-      maximum: {{{ toIndexType(MAXIMUM_MEMORY / WASM_PAGE_SIZE) }}},
-      shared: true,
+  $forkHost__deps: ['$forks', '$PThread', '_emscripten_thread_free_data'],
+  $forkHost: ({ memory, module, helpers, endIdle }) => {
 #if MEMORY64 == 1
-      address: 'i64',
+    const code = new Uint8Array([{{{ Array.from(process.getBuiltinModule('child_process').execFileSync(
+      'third_party/emsdk/upstream/bin/wasm-as', [__dirname + '/fork.wat', '--enable-threads',
+        '--enable-memory64', '--enable-multimemory', '--enable-simd', '-o', '-'])) }}}]);
+    if (WebAssembly.validate(code)) forks.copier = new WebAssembly.Module(code);
 #endif
-    });
     wasmModule = module;
     // Emscripten's worker code calls these, and the host has no instance.
     _pthread_self = () => 0;
+    _ends_workers = () => endIdle;
     let dead = [];
     __emscripten_thread_free_data = (ended) => dead.push(ended);
     const allocate = PThread.allocateUnusedWorker;
@@ -137,17 +145,37 @@ addToLibrary({
     for (let i = 0; i < helpers; i++) PThread.allocateUnusedWorker();
   },
 
-  $forkPass__deps: ['$forks', '$forkWatch', '$PThread', '$spawnThread', '$terminateWorker'],
+  $forkPass__deps: ['$forks', '$forkHost', '$forkWatch', '$PThread', '$spawnThread', '$terminateWorker'],
   $forkPass: async ({ memory, pass, workers, job, thread }) => {
+    const reuse = !!forks.pass;
     await forks.pass;
-    const more = (memory.buffer.byteLength - wasmMemory.buffer.byteLength) / {{{ WASM_PAGE_SIZE }}};
-    if (more > 0) wasmMemory.grow({{{ toIndexType('more') }}});
+    const header = new Int32Array(memory.buffer, pass, 2);
+    Atomics.wait(header, 1, 0);
+    const count = Atomics.load(header, 1);
+    if (count < 0) throw Error('no room for the background save');
+    const pages = count / 2;
+    if (!reuse) {
+      wasmMemory = new WebAssembly.Memory({
+        initial: {{{ toIndexType('pages') }}},
+        maximum: {{{ toIndexType(MAXIMUM_MEMORY / WASM_PAGE_SIZE) }}},
+        shared: true,
+#if MEMORY64 == 1
+        address: 'i64',
+#endif
+      });
+      forkHost(forks.setup);
+    } else {
+      const more = pages - wasmMemory.buffer.byteLength / {{{ WASM_PAGE_SIZE }}};
+      if (more > 0) wasmMemory.grow({{{ toIndexType('more') }}});
+    }
     updateMemoryViews();
     await Promise.all(PThread.unusedWorkers.slice(0, workers).map((worker) => new Promise((done, fail) => {
       forkWatch(worker, done, fail);
-      worker.postMessage({ copy: { from: memory, to: wasmMemory, pass } });
+      worker.postMessage({ copy: { from: memory, to: wasmMemory, pass, count, reuse, copier: forks.copier } });
     })));
     if (!thread) return;
+    if (Atomics.load(header, 0) < count || memory.buffer.byteLength != wasmMemory.buffer.byteLength)
+      throw Error('incomplete memory copy');
     const words = new Int32Array(memory.buffer, job, 1);
     Atomics.store(words, 0, 1);
     Atomics.notify(words, 0);
@@ -169,35 +197,40 @@ addToLibrary({
   },
 
   $forkCopy__deps: ['$forkBlank'],
-  $forkCopy: ({ from: { buffer }, to, pass }) => {
-    const words = new Int32Array(buffer, pass, 2);
-    Atomics.wait(words, 1, 0);
-    const count = Atomics.load(words, 1);
-    const ends = new BigUint64Array(buffer, pass + 8, 2 * count);
-    const step = {{{ WASM_PAGE_SIZE }}};
-    for (let i; (i = Atomics.add(words, 0, 1)) < count; ) {
-      const [at, end] = ends.subarray(2 * i, 2 * i + 2);
-      if (end > buffer.byteLength) throw Error('the memory grew');
-      const source = new Int32Array(buffer, Number(at), Number(end - at) / 4);
-      const target = new Int32Array(to.buffer, Number(at), source.length);
-      for (let from = 0; from < source.length; from += step / 4) {
-        const page = source.subarray(from, from + step / 4);
-        // Writing zeros would commit the page.
-        if (!forkBlank(page) || !forkBlank(target.subarray(from, from + step / 4))) target.set(page, from);
+  $forkCopy: ({ from, to, pass, count, reuse, copier }) => {
+    const taken = new Int32Array(from.buffer, pass, 1);
+    const free = new Uint32Array(from.buffer, pass + 8, Math.ceil(count / 32));
+    const slice = {{{ WASM_PAGE_SIZE }}} / 2;
+    const copy = copier && new WebAssembly.Instance(copier, { '': { from, to } }).exports.copy;
+    for (let i; (i = Atomics.add(taken, 0, 32)) < count; ) {
+      const mask = free[i / 32];
+      const length = Math.min(count - i, 32);
+      for (let j = 0; j < length; j++) {
+        if (mask & (1 << j)) continue;
+        const at = (i + j) * slice;
+        if (copy) {
+          while (j + 1 < length && !(mask & (1 << (j + 1)))) j++;
+          copy(BigInt(at), BigInt((i + j + 1) * slice), reuse);
+        } else {
+          const source = new Int32Array(from.buffer, at, slice / 4);
+          const target = new Int32Array(to.buffer, at, source.length);
+          if (!forkBlank(source) || (reuse && !forkBlank(target))) target.set(source);
+        }
       }
     }
     postMessage('copied');
   },
 
-  $forkWorkers__deps: ['$forks', '$forkFrom', '$forkHost', '$forkPass', '$forkCopy', '$PThread', '$spawnThread', '$pthreadCreateProxied'],
+  $forkWorkers__deps: ['$forks', '$forkFrom', '$forkPass', '$forkCopy', '$PThread', '$spawnThread', '$pthreadCreateProxied'],
   $forkWorkers__postset: `
     if (ENVIRONMENT_IS_PTHREAD) {
+      const failed = (e) => postMessage({ error: { message: e.message } });
       const receive = ({ data }) => {
         if (data.fork) {
-          forkHost(data.fork);
+          forks.setup = data.fork;
         } else if (data.pass) {
           forks.pass = forkPass(data.pass);
-          forks.pass.catch((e) => setTimeout(() => { throw e; }));
+          forks.pass.catch(failed);
         } else if (data.parent) {
           forks.parent = data.parent;
           // The host is no instance's main thread, so a proxied call would not reach it.
@@ -211,7 +244,11 @@ addToLibrary({
             for (const ended of forks.dead.splice(0)) __emscripten_thread_free_data(ended);
           };
         } else if (data.copy) {
-          forkCopy(data.copy);
+          try {
+            forkCopy(data.copy);
+          } catch (e) {
+            failed(e);
+          }
         } else if (data.dead) {
           forks.dead = data.dead;
         }
@@ -219,6 +256,9 @@ addToLibrary({
       if (ENVIRONMENT_IS_NODE) worker_threads.parentPort.on('message', (data) => receive({ data }));
       else self.addEventListener('message', receive);
     } else {
+      // The worker prepared for an autosave is outside both thread pools.
+      const terminate = PThread.terminateAllThreads;
+      PThread.terminateAllThreads = () => { _fork_end(); terminate(); };
       const spawn = spawnThread;
       spawnThread = (thread) => {
         const plan = forks.next;

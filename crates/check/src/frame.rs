@@ -26,14 +26,10 @@ pub struct Found {
     pub strays: bool,
     // whether it jumps through a register with its frame in place, which no function is entered with: to a landing pad
     pub lands: bool,
-    // the rows that save registers of BANK in the frame or load them back from there
-    pub own: Vec<(u32, u128)>,
     pub homes: Homes,
     pub lanes: Lanes,
     // why the C may not leave out what it does
     pub wrong: Option<String>,
-    // up to where it reads its caller's frame at known places, or may
-    pub stack: i32,
     pub reached: Reached,
 }
 
@@ -88,7 +84,6 @@ pub fn keeps(
     elided: &BTreeMap<u64, u128>,
 ) -> Found {
     let (mut found, states) = states(rows, at, bin, first, contracts, throws);
-    found.stack = stack(rows, at, bin, &states);
     let returns = |k: usize| returns(rows, contracts, k);
     found.wrong = sites(rows, at, bin, elided, &states, returns, &mut found).err();
     found.lanes = describe(rows, at, bin, &states, &found.homes, elided);
@@ -117,12 +112,6 @@ pub fn states(
     follow(rows, at, bin, first, contracts, throws, Some(&places))
 }
 
-// Whether a register points into the frame anywhere, but for sp and x29.
-pub fn points(states: &[Option<State>]) -> bool {
-    let mut places = states.iter().flatten().flat_map(|s| &s.places[..29]);
-    places.any(|&p| p != frame::NONE)
-}
-
 fn follow(
     rows: &[Row],
     at: &[u64],
@@ -144,11 +133,9 @@ fn follow(
         parts: Vec::new(),
         strays: false,
         lands: false,
-        own: Vec::new(),
         homes: Homes::new(),
         lanes: [None; 32],
         wrong: None,
-        stack: 0,
         reached: Reached::default(),
     };
     while let Some(k) = sweep(&mut due, &mut next) {
@@ -229,23 +216,6 @@ fn instruction(at: u64, bin: &impl Binary) -> Option<Instruction> {
     bin.word(at).and_then(arm::decode)
 }
 
-// Up to where a function reads its caller's frame. A jump to another function passes that on.
-fn stack(rows: &[Row], at: &[u64], bin: &impl Binary, states: &[Option<State>]) -> i32 {
-    let mut end = 0;
-    for (k, state) in states.iter().enumerate().skip(1) {
-        let (Some(mut s), Some(i)) = (*state, instruction(at[k], bin)) else {
-            continue;
-        };
-        if rows[k].kind == rows::TAIL || s.places[..29].iter().any(|&p| p >= 0) {
-            return i32::MAX;
-        }
-        s.step(&i, rows[k].writes, false, |_, at, size, _| {
-            end = end.max(at + size)
-        });
-    }
-    end
-}
-
 // Whether a way leads from row k to a return.
 fn returns(rows: &[Row], contracts: &[Contract], k: usize) -> bool {
     let (mut seen, mut work) = (vec![false; rows.len()], vec![k as u64]);
@@ -295,12 +265,9 @@ fn sites(
         if matches!(r.kind, rows::CALL | rows::TAIL) && s.places[8] != frame::NONE {
             reached.maybe.push((r.callee as usize, s.places[8]));
         }
-        let (mut mine, mut near) = (0, false);
+        let mut near = false;
         s.step(&i, rows[k].writes, stores, |register, at, size, right| {
             near = true;
-            if right && register & BANK != 0 {
-                mine |= register;
-            }
             // one it stores and never loads back is a value like any other
             if register & BANK != 0 && (right && !stores || out & register != 0) {
                 found.homes.entry(register as u64).or_insert(at);
@@ -319,9 +286,6 @@ fn sites(
             }
         });
         reached.near += usize::from(near && arm::loads(&i));
-        if mine != 0 {
-            found.own.push((k as u32, mine));
-        }
     }
     if let Some(why) = reached.wrong() {
         Err(why.to_owned())

@@ -1,24 +1,45 @@
 # Only the overlays show-time-usage and show-gpu-time-usage show the time of the draws, for which drawIndexed reads the clock
-# twice. While both stand at "never" (3), the clock answers 0 to it and marks the sum of the frame, which no sum of times comes
+# twice. While both stand at "never" (3), the closing clock answers 0 and marks the sum of the frame, which no sum of times comes
 # near; until the settings are loaded it times as before. The history keeps marked frames for FPS and UPS until the first timed
 # one, and the overlays wait for that one.
 tags = ["proven", "tested-by-checksum", "tested-by-planted-mistakes", "drawing", "skips-work", "safe-relaxed", "differs-in-draw-times"]
 [functions]
-_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj = "d850d4b3325938394be8bdac12cdead62ed5bb875f9bafdf85cb9e9d7f57e145"
-_ZNSt6chrono3_V212system_clock3nowEv = "9c83fbba2ed8030da8889f560108f547ea9c2ad298a44f0b7b4c8845269367f8"
-_ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv = "e91cf2601e971bd3544f228a7506824765a231a2b7b6c6aad25e02610f64bfb9"
-_ZN17DebugInfoRenderer7prepareERK16RenderParameters = "4fe316a98d8a148e6220dc109680f62d138ab5e576fb50ad30fcd62e59eda686"
+_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj = "fc8aa7c33f6c646a9e79074016522e37e16a0808d87f2b3783e1d37b1703b004"
+_ZNSt6chrono3_V212system_clock3nowEv = "eb35c4afc4679bcdb89106a621b88b45d6136bd210c39fa7da13bd5394874b66"
+_ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv = "5cbe1d0d411e23185614acc5c8b4dc3d0c090ab9c53407477f5ad1719dfe7904"
+_ZN17DebugInfoRenderer7prepareERK16RenderParameters = "42d3e7cd23fbd4cbc95de2852cf6af8370fefd071444dba36c447fcecf798c62"
 
 [[edit]]
 function = "_ZNSt6chrono3_V212system_clock3nowEv"
 at = 0x14
 before = true
+clock_gettime = true
 insert = "clock.h"
 
 [[edit]]
 function = "_ZNSt6chrono3_V212system_clock3nowEv"
-at = 0x18
+at = 0x20
 insert = "now_end: "
+
+# The normal multiplier is a billion. Both ways restore the frame.
+[[edit]]
+function = "_ZNSt6chrono3_V212system_clock3nowEv"
+at = 0x2c
+before = true
+insert = """
+{
+  u64 multiplier_ = x0;
+  if (!multiplier_) {
+    x0 = 0;
+    goto now_return;
+  }
+}
+"""
+
+[[edit]]
+function = "_ZNSt6chrono3_V212system_clock3nowEv"
+at = 0x2c
+insert = "now_return: "
 
 [[edit]]
 function = "_ZN20TimeStatisticsBufferIN19FrameTimeStatistics4ItemEE9nextFrameEv"
@@ -35,3 +56,38 @@ insert = "frame_counted: "
 function = "_ZN17DebugInfoRenderer7prepareERK16RenderParameters"
 at = 0x1d04
 insert = "overlay.h"
+
+# A real clock gives x0 and the nanoseconds in x1 the same low bit.
+[[edit]]
+function = "_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj"
+at = 0xf8
+before = true
+insert = "GX(1);\n"
+
+[[edit]]
+function = "_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj"
+at = 0xf8
+before = true
+insert = "{\n  u64 skipped_ = (x0 ^ x1) & 1;\n  if (skipped_) { x0 = 0; goto draw_elapsed; }\n}\n"
+
+[[edit]]
+function = "_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj"
+at = 0xf8
+insert = "draw_elapsed: "
+
+[[edit]]
+function = "_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj"
+at = 0x13c
+before = true
+insert = "GX(1);\n"
+
+[[edit]]
+function = "_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj"
+at = 0x13c
+before = true
+insert = "{\n  u64 skipped_ = (x0 ^ x1) & 1;\n  if (skipped_) { x0 = 0; goto unwind_elapsed; }\n}\n"
+
+[[edit]]
+function = "_ZN23GraphicsInterfaceOpenGL11drawIndexedERK12DrawBindingsP11VideoBufferS4_jj"
+at = 0x13c
+insert = "unwind_elapsed: "

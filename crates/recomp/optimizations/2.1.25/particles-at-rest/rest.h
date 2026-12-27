@@ -8,14 +8,16 @@
     MEM(U16, p_, 48) = left_ - 1;
     MEM(U32, p_, 32) = 0;
     if (wait_) MEM(U32, p_, 44) = wait_ - 1;
+    x11 = MEM(U64, p_, 8);
+    PX(11);
+    c->x[12] = left_ - 1;
     p_ += 56;
     x27 = x27 + 1;
+    x8 = begin_;
+    x9 = end_;
+    x1 = x2 = x3 = 0;
+    PX(1), PX(2), PX(3);
+    v0 = v1 = v2 = c->v[3] = c->v[4] = (v128){};
+    PV(0), PV(1), PV(2);
   }
-  x8 = begin_;
-  x9 = end_;
-  // the calls left out would leave these with any value
-  x1 = x2 = x3 = 0;
-  PX(1), PX(2), PX(3);
-  v0 = v1 = v2 = c->v[3] = c->v[4] = (v128){};
-  PV(0), PV(1), PV(2);
 }

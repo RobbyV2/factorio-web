@@ -93,6 +93,66 @@ typedef v128 V128 __attribute__((aligned(1), may_alias));
 #define AT(T, a) ((T *)M(a))
 // plain guest loads are racy in C; a loop header barrier keeps a polling loop re-reading memory
 #define BARRIER __asm__ volatile("" ::: "memory")
+// The number of its run while a helper runs part of the tick ahead (beside.h), otherwise 0. Code never seen beside it takes
+// that back first.
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern u32 border_on;
+// The run in which the helper last wrote (0) or read (1) something in 4 KB of memory: most checks end here.
+#define BORDER_PAGES (1 << 14)
+extern u32 border_pages[2][BORDER_PAGES];
+// The list whose first updates the helper has done, how many those are, and where the loop over it goes on
+extern u64 border_list, border_next;
+extern u32 border_done;
+void border_crossed(void);
+int border_written(u64, u32);
+void border_store(u64, u32, v128);
+int border_freed(u64);
+#ifdef __cplusplus
+}
+#endif
+#define BORDER if (__builtin_expect(border_on, 0)) border_crossed()
+// Loads of 1 to 16 bytes that come before all loads behind them
+static inline v128 load_first(u64 a, u32 n) {
+  v128 v = {};
+  if (a & ((n > 8 ? 8 : n) - 1)) {
+    __builtin_memcpy(&v, M(a), n);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return v;
+  }
+  switch (n) {
+  case 1: v[0] = __atomic_load_n((u8 *)M(a), __ATOMIC_SEQ_CST); break;
+  case 2: v[0] = __atomic_load_n((u16 *)M(a), __ATOMIC_SEQ_CST); break;
+  case 4: v[0] = __atomic_load_n((u32 *)M(a), __ATOMIC_SEQ_CST); break;
+  case 16: v[1] = __atomic_load_n((u64 *)M(a) + 1, __ATOMIC_SEQ_CST); // and the lower half
+  default: v[0] = __atomic_load_n((u64 *)M(a), __ATOMIC_SEQ_CST);
+  }
+  return v;
+}
+static inline int border_near(u64 a, u32 n, u32 how) {
+  const u32 *pages = border_pages[how];
+  return __atomic_load_n(&pages[a / 4096 % BORDER_PAGES], __ATOMIC_SEQ_CST) == border_on ||
+         __atomic_load_n(&pages[(a + n - 1) / 4096 % BORDER_PAGES], __ATOMIC_SEQ_CST) == border_on;
+}
+// A load from memory the helper may have written: then its work is taken back, and the load is made again.
+#define BORDER_MEM(T, a, k) ({ const u64 at_ = (u64)(a) + (k); __typeof__(+(T){0}) read_; \
+  if (__builtin_expect(border_on, 0)) { \
+    T first_; \
+    const v128 bits_ = load_first(at_, sizeof(T)); \
+    __builtin_memcpy(&first_, &bits_, sizeof(T)); \
+    read_ = border_near(at_, sizeof(T), 0) && border_written(at_, sizeof(T)) ? MEM(T, at_, 0) : first_; \
+  } else { \
+    read_ = MEM(T, at_, 0); \
+  } \
+  read_; })
+// Whether a store to memory the helper may have written or read is made with its work taken back: only beside a helper.
+#define BORDER_STORE(T, a, k, ...) (__builtin_expect(border_on, 0) && ({ \
+  const T value_ = __VA_ARGS__; \
+  v128 bits_ = {}; \
+  __builtin_memcpy(&bits_, &value_, sizeof(T)); \
+  border_store((u64)(a) + (k), sizeof(T), bits_); \
+  1; }))
 // The vector conversion saturates as Arm's does, without a branch, in fewer instructions than the scalar one.
 static inline i32 trunc_s_i32_f64(f64 x) { return __builtin_wasm_trunc_sat_s_zero_f64x2_i32x4((f64x2){x, 0})[0]; }
 static inline i32 trunc_s_i32_f32(f32 x) { return __builtin_wasm_trunc_saturate_s_i32x4_f32x4((f32x4){x, 0, 0, 0})[0]; }
@@ -319,7 +379,10 @@ FP(32, u32, 23) FP(64, u64, 52)
 static inline f32 fcvt32(f64 x) {
   f32 r = (f32)x;
   u64 b = __builtin_bit_cast(u64, x);
-  return solid32(r) ? r : __builtin_bit_cast(f32, (u32)(b >> 32 & 0x80000000u) | E32 | Q32 | (u32)(b >> 29 & (Q32 - 1)));
+  r = solid32(r) ? r : __builtin_bit_cast(f32, (u32)(b >> 32 & 0x80000000u) | E32 | Q32 | (u32)(b >> 29 & (Q32 - 1)));
+  // Keep adjacent demotions scalar until each NaN has its Arm payload.
+  OPAQUE(r);
+  return r;
 }
 static inline f64 fcvt64(f32 x) {
   f64 r = x;

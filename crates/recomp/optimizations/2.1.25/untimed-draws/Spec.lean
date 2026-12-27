@@ -6,7 +6,7 @@ import Frame
 import Overlay
 open Rt
 
-/- While show-time-usage and show-gpu-time-usage stand at "never", the clock answers drawIndexed at once, and the sum of the draws' times
+/- While show-time-usage and show-gpu-time-usage stand at "never", only the closing reads are skipped, and the sum of the draws' times
 in the frame gets a mark. An address is what MEM(T, x, k) makes of it, at' x + k, and an access outside the memory is a trap. -/
 noncomputable section
 namespace Spec
@@ -28,8 +28,10 @@ def Apart (b : U64) (k : Nat) (a : U64) (n : Nat) : Prop := n ≤ (b - a).toNat 
 -- memories that agree outside n bytes at a
 def Same (a : U64) (n : Nat) (m m' : Mem) : Prop := m.pages = m'.pages ∧ ∀ p : U64, n ≤ (p - a).toNat → m.byte p = m'.byte p
 
-/-! The clock, for all calls but those of drawIndexed: the same from every state -/
-def others : Prop := ∀ {σ : Type} (call : World σ) (w : σ) (c : Ctx) (m : Mem), BitVec.ule (c.x30 - draw) 0x138#64 = false → ∀ f,
+def closing (lr : U64) : Bool := (lr - draw == 0xf4#64) || (lr - draw == 0x138#64)
+
+/-! Only the two closing reads may change. -/
+def others : Prop := ∀ {σ : Type} (call : World σ) (w : σ) (c : Ctx) (m : Mem), closing c.x30 = false → ∀ f,
   (Runs call Clock.Old.step (Clock.Old.entry c m) w f ↔ Runs call Clock.New.step (Clock.New.entry c m) w f)
 
 /-! drawIndexed keeps its text. What its calls do is one world with the old clock and one with the new. A call of the clock is its emitted
@@ -199,19 +201,19 @@ def Ends {σ : Type} (sp F : U64) : Final σ Draw.L Draw.R → Final σ Draw.L D
   | .throw w c m, .throw w' c' m' => w = w' ∧ Side c c' ∧ Thrown c c' ∧ Near (at' sp) F m m'
   | .trap, .trap => True
   | _, _ => False
-/- Both settings at "never": each of the two runs ends if the other does, with ends alike but for the field. The new clock makes no call
+/- Both settings at "never": each of the two runs ends if the other does, with ends alike but for the field. The new closing clock makes no call
 and marks the field. -/
 def hidden : Prop := ∀ {σ : Type} (plain : σ → Callee → Ctx → Mem → Bool) (old new : World σ), Worlds plain old new → ∀ (Good : σ → Mem → Prop) (Bound : σ → Prop)
     (Flies : U64 → Prop) (S E G : U64) (w : σ) (c : Ctx) (m : Mem), Game old plain Good Bound Flies c.x0 c.x1 c.x2 c.x3 c.x4 c.x5 S E G (c.sp - 0x50#64) → Good w (pushed c m) →
   (∀ f, Runs old Draw.Old.step (Draw.Old.entry c m) w f → ∃ f', Runs new Draw.New.step (Draw.New.entry c m) w f' ∧ Ends (c.sp - 0x50#64) (at' G + 0x98) f f') ∧
   (∀ f', Runs new Draw.New.step (Draw.New.entry c m) w f' → ∃ f, Runs old Draw.Old.step (Draw.Old.entry c m) w f ∧ Ends (c.sp - 0x50#64) (at' G + 0x98) f f')
-/- What the new clock does then: it answers 0, sets the argument registers that a call leaves with any value to 0, stores its own frame and
+/- The skipped closing clock signals (0,1,0), impossible on a normal return, stores its own frame and
 the mark, and nothing else. -/
-def skips : Prop := ∀ {σ : Type} (call : World σ) (w : σ) (c : Ctx) (m : Mem), BitVec.ule (c.x30 - draw) 0x138#64 = true →
+def skips : Prop := ∀ {σ : Type} (call : World σ) (w : σ) (c : Ctx) (m : Mem), closing c.x30 = true →
   inside m (c.sp - 0x20#64) 0 16 = true → there (seen c m) = true → never (seen c m) = true →
   Apart (at' (c.sp - 0x20#64)) 16 (at' (statistics (seen c m)) + 0x98) 8 →
   Runs call Clock.New.step (Clock.New.entry c m) w (.ret w
-    { c with x0 := 0, x1 := 0, x2 := 0, x3 := 0, x4 := 0, x5 := 0, x6 := 0, x7 := 0, x8 := 0, v0 := 0, v1 := 0, v2 := 0, v3 := 0, v4 := 0, v5 := 0, v6 := 0, v7 := 0 }
+    { c with x0 := 0, x1 := 1, x2 := 0 }
     (st64 (seen c m) (at' (statistics (seen c m)) + 0x98) 0xa000000000000000#64) 0)
 
 /-! TimeStatisticsBuffer<FrameTimeStatistics::Item>::nextFrame, x19 being the statistics: a ring of 200 bytes a frame, its place, size,
@@ -267,7 +269,7 @@ def overlay : Overlay.L → St Overlay.R → Step Overlay.L Overlay.R
     else if count s.m x = 0#32 then Overlay.Old.step .L1d00 s
     else if !inside s.m (newest s.m x) 128 8 then .trap
     else if timed s.m x then Overlay.Old.step .L1d00 s
-    else .exit .L1fe4 { s with r := { s.r with x8 := 0#64 } }
+    else .exit .L1fe4 { s with c := { s.c with x9 := s.r.x9 }, r := { s.r with x8 := 0#64 } }
   | l, s => Overlay.Old.step l s
 def waits : Prop := Overlay.New.step = overlay
 
@@ -275,7 +277,13 @@ def waits : Prop := Overlay.New.step = overlay
 def met : Prop := ∃ (plain : Unit → Callee → Ctx → Mem → Bool) (old new : World Unit) (Good : Unit → Mem → Prop) (Bound : Unit → Prop) (Flies : U64 → Prop)
     (gl binds verts buf count start S E G sp : U64) (m : Mem),
   Worlds plain old new ∧ Game old plain Good Bound Flies gl binds verts buf count start S E G sp ∧ Good () m
-def same : Prop := others ∧ skips ∧ shown ∧ hidden ∧ met ∧ frames ∧ largest ∧ waits
+-- Every ordinary return, including a clock failure, combines the two returned words.
+def seconds : Prop := ∀ {σ : Type} {call : World σ} {w w' : σ} {c c' : Ctx} {m m' : Mem} {v : V128},
+  Runs call Clock.Old.step (Clock.Old.entry c m) w (.ret w' c' m' v) ∨
+    ((closing c.x30 = false ∨ (there (seen c m) && !never (seen c m)) = true) ∧
+     Runs call Clock.New.step (Clock.New.entry c m) w (.ret w' c' m' v)) →
+  c'.x0 = c'.x1 + c'.x2 * 1000000000#64
+def same : Prop := others ∧ skips ∧ shown ∧ hidden ∧ met ∧ frames ∧ largest ∧ waits ∧ seconds
 
 def specs := Access.specs same
 end Spec

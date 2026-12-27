@@ -63,6 +63,11 @@ variable (c : Ctx) (m : Mem)
 abbrev S : U64 := c.sp - 0x30#64
 def pairs : Mem := put m (S c + 0x20) 16 (of64 c.x29 c.x30)
 def F : Mem := put (pairs c m) (S c + 0x8) 24 0#192
+def swapR (c : Ctx) : Swap.R :=
+  { sp := S c, x0 := c.x0, x1 := c.x1, x29 := S c + 0x20#64
+    x19 := c.x19, x20 := c.x20, x21 := c.x21, x22 := c.x22, x23 := c.x23
+    x24 := c.x24, x25 := c.x25, x26 := c.x26, x27 := c.x27, x28 := c.x28
+    v8 := c.v8, v9 := c.v9, v10 := c.v10, v11 := c.v11, v12 := c.v12, v13 := c.v13, v14 := c.v14, v15 := c.v15 }
 structure Clear : Prop where
   a : Zero m c.x0 16
   b : Zero m c.x1 16
@@ -102,7 +107,7 @@ theorem za : Zero (F c m) c.x0 16 := (za0 h).far (part h.a' (by decide) (by deci
 theorem zb : Zero (F c m) c.x1 16 := (h.b.far (part h.b' (by decide) (by decide))).far (part h.b' (by decide) (by decide))
 theorem zs (o : U64) (k : Nat) (g : 8 ≤ o.toNat ∧ o.toNat + k ≤ 32) : Zero (F c m) (S c + o) k := Zero.new.sub (by have := g; bv_omega)
 
-theorem swap_entry : Swap.Old.entry c m = .goto .L48 ⟨c, F c m, { sp := S c, x0 := c.x0, x1 := c.x1, x29 := S c + 0x20#64 }⟩ := by
+theorem swap_entry : Swap.Old.entry c m = .goto .L48 ⟨c, F c m, swapR c⟩ := by
   have p {w : Nat} (x : Mem) (a : U64) (n : Nat) (v : BitVec w) (b : U64) (k j : Nat) : inside (put x a n v) b k j = inside x b k j := rfl
   have p0 (b : U64) (k j : Nat) : inside (pairs c m) b k j = inside m b k j := rfl
   have p1 (b : U64) (k j : Nat) : inside (F c m) b k j = inside m b k j := rfl
@@ -126,13 +131,13 @@ theorem swap_entry : Swap.Old.entry c m = .goto .L48 ⟨c, F c m, { sp := S c, x
   have w6 : (0#64).setWidth 32 = 0#32 := rfl
   have hs := h.s; have ha := h.ia; have sa := h.sa
   unfold Swap.Old.entry; dsimp only
-  simp only [st128, st64, st32, st16, st8, p, p0, p1, q, sa, h.aa, hs 32 16 (by decide) (by decide), hs 8 4 (by decide) (by decide), hs 12 2 (by decide) (by decide), hs 14 1 (by decide) (by decide), hs 15 1 (by decide) (by decide),
+  simp only [st128, st64, st32, st16, st8, p, p0, p1, q, sa, h.aa, lane_of64_0, lane_of64_1, hs 32 16 (by decide) (by decide), hs 8 4 (by decide) (by decide), hs 12 2 (by decide) (by decide), hs 14 1 (by decide) (by decide), hs 15 1 (by decide) (by decide),
     hs 16 8 (by decide) (by decide), hs 24 8 (by decide) (by decide), ha 0 4 (by decide) (by decide), ha 4 2 (by decide) (by decide), ha 6 1 (by decide) (by decide), ha 7 1 (by decide) (by decide), ha 8 8 (by decide) (by decide), ha 4 4 (by decide) (by decide),
     Bool.not_true, Bool.false_eq_true, ite_false, l0, l1, l2, l3, l4, w0, w1, w2, w3, w4, w5, w6]
   rw [show S c = c.sp - 0x30#64 from rfl] at *
   simp only [show (0#32).setWidth 16 = 0#16 from rfl, show (0#32).setWidth 8 = 0#8 from rfl, fe, s0, s1, s2, bne_self_eq_false, Bool.not_false, ite_true]
   rfl
-theorem swap_48 (r : Swap.R) (h0 : r.x0 = c.x0) (h1 : r.x1 = c.x1) : Swap.Old.L48 ⟨c, F c m, r⟩ = .goto .L9c ⟨c, F c m, { r with x8 := 0#64 }⟩ := by
+theorem swap_48 (r : Swap.R) (h0 : r.x0 = c.x0) (h1 : r.x1 = c.x1) : Swap.Old.L48 ⟨c, F c m, r⟩ = .goto .L9c ⟨c, F c m, { r with x8 := 0#64, x14 := 0#64 }⟩ := by
   have p1 (b : U64) (k j : Nat) : inside (F c m) b k j = inside m b k j := rfl
   have a := za h; have b := zb h
   have w0 : (0#32).setWidth 64 = 0#64 := rfl
@@ -151,7 +156,7 @@ theorem swap_48 (r : Swap.R) (h0 : r.x0 = c.x0) (h1 : r.x1 = c.x1) : Swap.Old.L4
     put_zero (w := 8) (a.at16 0x6 1 (by decide)), put_zero (w := 8) (b.at16 0x6 1 (by decide)), put_zero (w := 8) (a.at16 0x7 1 (by decide)), put_zero (w := 8) (b.at16 0x7 1 (by decide)),
     put_zero (w := 64) (a.at16 0x8 8 (by decide)), put_zero (w := 64) (b.at16 0x8 8 (by decide)), bne_self_eq_false, Bool.not_false, ite_true]
 theorem swap_a4 (r : Swap.R) (h1 : r.x1 = c.x1) (hs : r.sp = S c) (z9 : r.x9 = 0#64) (z10 : r.x10 = 0#64) (z11 : r.x11 = 0#64) (z12 : r.x12 = 0#64) (z13 : r.x13 = 0#64) (z8 : r.x8 = 0#64) :
-    Swap.Old.La4 ⟨c, F c m, r⟩ = .goto .Lcc ⟨c, F c m, { r with x15 := 0#64 }⟩ := by
+    Swap.Old.La4 ⟨c, F c m, r⟩ = .goto .Lcc ⟨c, F c m, { r with x14 := 0#64, x15 := 0#64 }⟩ := by
   have p1 (b : U64) (k j : Nat) : inside (F c m) b k j = inside m b k j := rfl
   have b := zb h
   have w0 : (0#32).setWidth 64 = 0#64 := rfl
@@ -167,7 +172,7 @@ theorem swap_a4 (r : Swap.R) (h1 : r.x1 = c.x1) (hs : r.sp = S c) (z9 : r.x9 = 0
     put_zero (w := 64) (b.at16 0x8 8 (by decide)), put_zero (w := 32) (zs h 0x8 4 (by decide)), put_zero (w := 32) (zs h 0xc 4 (by decide)), put_zero (w := 64) (zs h 0x10 8 (by decide)), bne_self_eq_false, Bool.not_false, ite_true]
 
 -- the whole call
-def swapped (c : Ctx) : Ctx := { c with x12 := 0#64, x13 := 0#64, x15 := 0#64 }
+def swapped (c : Ctx) : Ctx := { c with x8 := 0#64, x9 := 0#64, x10 := 0#64, x11 := 0#64, x12 := 0#64, x13 := 0#64, x14 := 0#64, x15 := 0#64 }
 theorem swap_e8 (r : Swap.R) (hs : r.sp = S c) : Swap.Old.Le8 ⟨swapped c, F c m, r⟩ = .ret (swapped c) (F c m) 0 := by
   have l : ld128 (F c m) (S c + 0x20) = of64 c.x29 c.x30 := (ld128_far (by apart)).trans ld128_put
   have p1 (b : U64) (k j : Nat) : inside (F c m) b k j = inside m b k j := rfl
@@ -180,9 +185,9 @@ theorem swap {σ : Type} {call : World σ} (is : Is call 0x27064b4 Swap.Old.step
   have r : Runs call Swap.Old.step (Swap.Old.entry c m) w (.ret w (swapped c) (F c m) 0) := by
     refine Runs.eval (l := .L48) (by rw [swap_entry h]; rfl) ?_
     refine Runs.eval (l := .L9c) (by show (Swap.Old.L48 _).eval call w = _; rw [swap_48 h _ rfl rfl]; rfl) ?_
-    refine Runs.eval (l := .La4) (s := ⟨c, F c m, { sp := S c, x0 := c.x0, x1 := c.x1, x29 := S c + 0x20#64 }⟩) (by show (Swap.Old.L9c _).eval call w = _; rfl) ?_
+    refine Runs.eval (l := .La4) (s := ⟨c, F c m, swapR c⟩) (by show (Swap.Old.L9c _).eval call w = _; rfl) ?_
     refine Runs.eval (l := .Lcc) (by show (Swap.Old.La4 _).eval call w = _; rw [swap_a4 h _ rfl rfl rfl rfl rfl rfl rfl rfl]; rfl) ?_
-    refine Runs.eval (l := .Le8) (s := ⟨swapped c, F c m, { sp := S c, x0 := c.x0, x1 := c.x1, x29 := S c + 0x20#64 }⟩) (by show (Swap.Old.Lcc _).eval call w = _; rfl) ?_
+    refine Runs.eval (l := .Le8) (s := ⟨swapped c, F c m, swapR c⟩) (by show (Swap.Old.Lcc _).eval call w = _; rfl) ?_
     exact Runs.now (by show (Swap.Old.Le8 _).eval call w = _; rw [swap_e8 h _ rfl]; rfl)
   have r := is w c m _ r
   simp only [Step.eval, Sum.inr.injEq] at r
@@ -190,6 +195,114 @@ theorem swap {σ : Type} {call : World σ} (is : Is call 0x27064b4 Swap.Old.step
   cases call w (.guest 0x27064b4) c m <;> simp only [Answer.final, reduceCtorEq, false_implies, Final.ret.injEq, and_imp]
   rintro rfl rfl rfl rfl; rfl
 end
+
+-- These are C locals. The context of every call, including all register slots, is compared in full.
+section
+variable {σ L R : Type} {call : World σ} {d : L → R → R}
+
+def view (d : L → R → R) : σ × L × St R ⊕ Final σ L R → σ × L × St R ⊕ Final σ L R
+  | .inl (w, l, s) => .inl (w, l, { s with r := d l s.r })
+  | .inr f => .inr f
+
+def Alike (call : World σ) (d : L → R → R) (a b : Step L R) : Prop :=
+  ∀ w, view d (a.eval call w) = view d (b.eval call w)
+
+theorem alike_same {a : Step L R} : Alike call d a a := fun _ => rfl
+theorem alike_next {l : L} {c m} {r t : R} (e : d l r = d l t) :
+    Alike call d (.goto l ⟨c, m, r⟩) (.goto l ⟨c, m, t⟩) := by
+  intro w; simp only [Step.eval, view, e]
+theorem alike_if {p : Prop} [Decidable p] {a b x y : Step L R} (left : Alike call d a x) (right : Alike call d b y) :
+    Alike call d (if p then a else b) (if p then x else y) := by split <;> assumption
+theorem alike_call {f c m} {p q : Ctx → Mem → Step L R} {k j : Ctx → Mem → V128 → Step L R} (ret : ∀ c m v, Alike call d (k c m v) (j c m v))
+    (pad : ∀ c m, Alike call d (p c m) (q c m)) :
+    Alike call d (.call f c m p k) (.call f c m q j) := by
+  intro w; simp only [Step.eval]; cases call w f c m
+  · exact ret _ _ _ _
+  · exact pad _ _ _
+  · rfl
+
+macro "compare_step" : tactic => `(tactic| first
+  | refine alike_if ?_ ?_
+  | refine alike_call (fun _ _ _ => ?_) (fun _ _ => ?_)
+  | exact alike_next rfl
+  | exact alike_same)
+macro "compare_blocks" : tactic => `(tactic| (compare_step <;> repeat' with_reducible compare_step))
+
+variable {X : L → St R → Step L R}
+theorem same_run (h : ∀ l s, Alike call d (X l s) (X l { s with r := d l s.r }))
+    (n : Nat) (a b : Step L R) (g : Alike call d a b) (w : σ) : run call X n a w = run call X n b w := by
+  induction n generalizing a b w with
+  | zero => rfl
+  | succ n ih =>
+    have e := g w
+    simp only [run]
+    cases x : a.eval call w <;> cases y : b.eval call w <;> rw [x, y] at e
+    · rename_i u v
+      obtain ⟨w₁, l, c, m, r⟩ := u
+      obtain ⟨w₂, j, c', m', r'⟩ := v
+      simp only [view, Sum.inl.injEq, Prod.mk.injEq, St.mk.injEq] at e
+      obtain ⟨ew, el, ec, em, er⟩ := e
+      subst w₂; subst j; subst c'; subst m'
+      apply ih
+      intro a
+      have h₁ := h l ⟨c, m, r⟩ a
+      dsimp only at h₁
+      rw [er] at h₁
+      exact h₁.trans (h l ⟨c, m, r'⟩ a).symm
+    · cases e
+    · cases e
+    · cases e; rfl
+
+variable {Y : L → St R → Step L R} {I : L → St R → Prop} {l : L} {s : St R} {w : σ}
+
+def Join (call : World σ) (X Y : L → St R → Step L R) (I : L → St R → Prop) (l : L) (s : St R) (w : σ) : Prop :=
+  (∃ f, Runs call X (X l s) w f ∧ Runs call Y (Y l s) w f) ∨
+  ∃ a b w' j u v, Comes call X a (X l s) w w' j u ∧ Comes call Y b (Y l s) w w' j v ∧ I j v ∧
+    ∀ n, run call X n (X j u) w' = run call X n (X j v) w'
+
+theorem joined (q : Meet call X Y I l s w) : Join call X Y I l s w := by
+  cases q with
+  | same eq h =>
+    cases e : (X l s).eval call w with
+    | inr f => exact .inl ⟨f, Runs.now e, Runs.now (eq ▸ e)⟩
+    | inl t =>
+      obtain ⟨w', j, u⟩ := t
+      exact .inr ⟨0, 0, w', j, u, u, e, eq ▸ e, h _ _ _ e, fun _ => rfl⟩
+  | again x y h => exact .inr ⟨_, _, _, _, _, _, x, y, h, fun _ => rfl⟩
+  | done x y => exact .inl ⟨_, x, y⟩
+
+theorem together (I : L → St R → Prop) (h : ∀ w l s, I l s → Join call X Y I l s w)
+    {t : Step L R} (ht : ∀ w' l s, t.eval call w = .inl (w', l, s) → I l s) (f : Final σ L R) :
+    Runs call X t w f ↔ Runs call Y t w f := by
+  have go (k : Nat) : ∀ w l s, I l s →
+      (run call X k (X l s) w = some f → Runs call Y (Y l s) w f) ∧
+      (run call Y k (Y l s) w = some f → Runs call X (X l s) w f) := by
+    induction k using Nat.strongRecOn with
+    | ind k ih =>
+      intro w l s i
+      rcases h w l s i with ⟨g, x, y⟩ | ⟨a, b, w', j, u, v, x, y, hv, e⟩
+      · exact ⟨fun r => Runs.unique x ⟨k, r⟩ ▸ y, fun r => Runs.unique y ⟨k, r⟩ ▸ x⟩
+      constructor
+      · intro r
+        have := x.short r
+        obtain ⟨n, rfl⟩ : ∃ n, k = a + 1 + n := ⟨k - (a + 1), by omega⟩
+        rw [x.run n, e n] at r
+        exact y.runs ((ih n (by omega) _ _ _ hv).1 r)
+      · intro r
+        have := y.short r
+        obtain ⟨n, rfl⟩ : ∃ n, k = b + 1 + n := ⟨k - (b + 1), by omega⟩
+        rw [y.run n] at r
+        obtain ⟨m, q⟩ := (ih n (by omega) _ _ _ hv).2 r
+        exact x.runs ⟨m, (e m).trans q⟩
+  constructor <;> rintro ⟨_ | n, r⟩ <;> simp only [run, reduceCtorEq] at r
+  all_goals split at r
+  all_goals rename_i e
+  all_goals first | exact Runs.now (e.trans (congrArg Sum.inr (Option.some.inj r)))
+                  | exact Runs.eval e ((go n _ _ _ (ht _ _ _ e)).1 r)
+                  | exact Runs.eval e ((go n _ _ _ (ht _ _ _ e)).2 r)
+end
+
+attribute [local irreducible] Alike
 
 section
 open Partition
@@ -221,18 +334,24 @@ structure Ready : Prop where
   left_ : z.r.left_ = 0
   right_ : z.r.right_ = 0
 def mark : U64 := 0x27059d4#64
--- what the call of the helper leaves of its caller's Ctx, for the pair n
-def after (n : Nat) : Ctx := { z.c with x0 := left z n, x1 := right z (n + 1), x30 := mark, x12 := 0#64, x13 := 0#64, x15 := 0#64 }
+def callCtx (c : Ctx) (n : Nat) : Ctx :=
+  { c with
+    x0 := left z n, x1 := right z (n + 1), x9 := 0#64, x30 := mark
+    x19 := z.r.x19, x20 := z.r.x20, x21 := z.r.x21, x22 := right z (n + 1), x23 := left z n
+    x24 := z.r.x24, x25 := z.r.x25, x26 := z.r.x26, x27 := left z n, x28 := z.r.x28
+    v8 := z.r.v8, v9 := z.r.v9, v10 := z.r.v10, v11 := z.r.v11, v12 := z.r.v12, v13 := z.r.v13, v14 := z.r.v14, v15 := z.r.v15 }
+def after (n : Nat) := swapped (callCtx z z.c n)
 def stop (n : Nat) : St R := ⟨after z n, F (after z n) z.m, { z.r with fa_ := left z n, fb_ := right z (n + 1), x0 := left z n, x1 := right z (n + 1), x22 := right z (n + 1), x23 := left z (n + 1), x27 := left z n, x8 := 0#64, x9 := 0#64 }⟩
 structure At (n : Nat) (t : St R) : Prop where
   m : t.m = z.m ∨ ∃ d : Ctx, d.sp = z.r.sp ∧ t.m = F d z.m
-  c : ∃ a0 a1 a30 a12 a13 a15, t.c = { z.c with x0 := a0, x1 := a1, x30 := a30, x12 := a12, x13 := a13, x15 := a15 }
+  c : ∀ j, swapped (callCtx z t.c j) = after z j
   r : ∃ f g x0 x1 x27 x8 x9, t.r = { z.r with fa_ := f, fb_ := g, x0 := x0, x1 := x1, x22 := right z n, x23 := left z n, x27 := x27, x8 := x8, x9 := x9 }
 end
 theorem size_lt (m : Mem) : (m.size <<< 16).toNat < 2 ^ 64 := BitVec.isLt _
-theorem stop_at {z : St R} (h : Ready z) (n : Nat) : At z (n + 1) (stop z n) := ⟨.inr ⟨after z n, h.csp, rfl⟩, ⟨_, _, _, _, _, _, rfl⟩, ⟨_, _, _, _, _, _, _, rfl⟩⟩
+theorem stop_at {z : St R} (h : Ready z) (n : Nat) : At z (n + 1) (stop z n) :=
+  ⟨.inr ⟨after z n, h.csp, rfl⟩, fun _ => rfl, ⟨_, _, _, _, _, _, _, rfl⟩⟩
 theorem at_0 (z : St R) : At z 0 z := by
-  refine ⟨.inl rfl, ⟨_, _, _, _, _, _, rfl⟩, ⟨z.r.fa_, z.r.fb_, z.r.x0, z.r.x1, z.r.x27, z.r.x8, z.r.x9, ?_⟩⟩
+  refine ⟨.inl rfl, fun _ => rfl, ⟨z.r.fa_, z.r.fb_, z.r.x0, z.r.x1, z.r.x27, z.r.x8, z.r.x9, ?_⟩⟩
   have a : left z 0 = z.r.x23 := by unfold left; simp
   have b : right z 0 = z.r.x22 := by unfold right; simp
   rw [a, b]
@@ -309,45 +428,50 @@ theorem look {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : At z n
 variable {σ : Type} {call : World σ} (is : Is call 0x27064b4 Swap.Old.step Swap.Old.entry) (w : σ)
 include is
 -- the original's way round for one pair of empty stacks
-theorem one_pair {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : At z n t) : Comes call Old.step 4 (Old.L2c8 t) w w .L2c8 (stop z n) := by
+theorem one_pair (X : L → St R → Step L R)
+    (steps : X .L378 = Old.L378 ∧ X .L39c = Old.L39c ∧ X .L400 = Old.L400 ∧ X .L404 = Old.L404)
+    {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : At z n t) : Comes call X 4 (Old.L2c8 t) w w .L2c8 (stop z n) := by
   have p := pair h g; have lk := look h g a; have E := size_lt z.m
   have pv := h.pivot; have tp := h.top; have rm := p.room; have l0 := p.l0; have r1 := p.r1
   obtain ⟨tc, tm, tr⟩ := t
-  obtain ⟨fm, ⟨a0, a1, a30, a12, a13, a15, ec⟩, ⟨f, g', x0, x1, x27, x8, x9, er⟩⟩ := a
-  dsimp only at fm ec er lk; subst ec; subst er
+  obtain ⟨fm, ec, ⟨f, g', x0, x1, x27, x8, x9, er⟩⟩ := a
+  dsimp only at fm ec er lk; subst er
   have i1 := (inside_range h (a := left z n) (k := 4) (n := 2) (by decide) (by omega))
   have i2 := (inside_range h (a := z.r.x19) (k := 4) (n := 2) (by decide) (by omega))
   have lid : ld16 tm (left z n + 0x4) = 0#16 := (lk.lz.at16 0x4 2 (by decide)).z16
   have w0 : ((0#16).setWidth 32).setWidth 64 = 0#64 := rfl
   have w1 : (0#64).setWidth 32 = 0#32 := rfl
-  have e1 : Old.L2c8 ⟨{ z.c with x0 := a0, x1 := a1, x30 := a30, x12 := a12, x13 := a13, x15 := a15 }, tm,
-      { z.r with fa_ := f, fb_ := g', x0 := x0, x1 := x1, x22 := right z n, x23 := left z n, x27 := x27, x8 := x8, x9 := x9 }⟩ =
-    .goto .L378 ⟨{ z.c with x0 := a0, x1 := a1, x30 := a30, x12 := a12, x13 := a13, x15 := a15 }, tm,
-      { z.r with fa_ := f, fb_ := g', x0 := x0, x1 := x1, x22 := right z n, x23 := left z n, x27 := x27, x8 := 0#64, x9 := 0#64 }⟩ := by
-    delta Old.L2c8; dsimp only
+  let r : R := { z.r with fa_ := f, fb_ := g', x0 := x0, x1 := x1, x22 := right z n, x23 := left z n, x27 := x27, x8 := x8, x9 := x9 }
+  let c : Ctx := { tc with x9 := 0#64 }
+  let r1 := { r with x8 := 0#64, x9 := 0#64 }
+  let r2 := { r1 with x27 := left z n }
+  let r3 := { r2 with x22 := right z (n + 1) }
+  have e1 : Old.L2c8 ⟨tc, tm, r⟩ = .goto .L378 ⟨c, tm, r1⟩ := by
+    delta Old.L2c8; dsimp only [c, r1, r]
     simp only [lk.ins, i1.1, i1.2, i2.1, i2.2, lid, lk.pid, w0, w1, bne_self_eq_false, Bool.not_true, Bool.not_false, Bool.false_eq_true, ite_false, ite_true]
-  refine ⟨w, .L378, _, by rw [e1]; rfl, w, .L39c, ⟨{ z.c with x0 := a0, x1 := a1, x30 := a30, x12 := a12, x13 := a13, x15 := a15 }, tm,
-      { z.r with fa_ := f, fb_ := g', x0 := x0, x1 := x1, x22 := right z n, x23 := left z n, x27 := left z n, x8 := 0#64, x9 := 0#64 }⟩, ?_, w, .L400,
-    ⟨{ z.c with x0 := a0, x1 := a1, x30 := a30, x12 := a12, x13 := a13, x15 := a15 }, tm,
-      { z.r with fa_ := f, fb_ := g', x0 := x0, x1 := x1, x22 := right z (n + 1), x23 := left z n, x27 := left z n, x8 := 0#64, x9 := 0#64 }⟩, ?_, w, .L404,
-    ⟨{ z.c with x0 := a0, x1 := a1, x30 := a30, x12 := a12, x13 := a13, x15 := a15 }, tm,
-      { z.r with fa_ := f, fb_ := g', x0 := x0, x1 := x1, x22 := right z (n + 1), x23 := left z n, x27 := left z n, x8 := 0#64, x9 := 0#64 }⟩, ?_, ?_⟩
-  · show (Old.L378 _).eval call w = _
-    delta Old.L378; dsimp only; simp only [BitVec.zero_or]; rfl
-  · show (Old.L39c _).eval call w = _
-    delta Old.L39c; dsimp only; simp only [p.re, w1, bne_self_eq_false, Bool.not_false, ite_true]; rfl
-  · show (Old.L400 _).eval call w = _
-    delta Old.L400; dsimp only; simp only [BitVec.zero_or]; rfl
-  · show (Old.L404 _).eval call w = _
-    delta Old.L404; dsimp only
+  change Comes call X 4 (Old.L2c8 ⟨tc, tm, r⟩) _ _ _ _
+  rw [e1]
+  refine ⟨w, .L378, _, rfl, w, .L39c, ⟨c, tm, r2⟩, ?_, w, .L400, ⟨c, tm, r3⟩, ?_, w, .L404, ⟨c, tm, r3⟩, ?_, ?_⟩
+  · rw [steps.1]
+    delta Old.L378; dsimp only [r1, r]; simp only [BitVec.zero_or]; rfl
+  · rw [steps.2.1]
+    delta Old.L39c; dsimp only [r2, r1, r]; simp only [p.re, w1, bne_self_eq_false, Bool.not_false, ite_true]; rfl
+  · rw [steps.2.2.1]
+    delta Old.L400; dsimp only [r3, r2, r1, r]; simp only [BitVec.zero_or]; rfl
+  · change (X .L404 _).eval call w = _
+    rw [steps.2.2.2]
+    delta Old.L404; dsimp only [r3, r2, r1, r, c]
     have ge : csub64 (left z n) (right z (n + 1)) 2 = false := by
       show BitVec.ule (right z (n + 1)) (left z n) = false
       simp only [BitVec.ule, decide_eq_false_iff_not]; omega
-    simp only [ge, Bool.false_eq_true, ite_false, BitVec.zero_or, Step.eval]
-    have cl : Clear { z.c with x0 := left z n, x1 := right z (n + 1), x30 := 0x27059d4#64, x12 := a12, x13 := a13, x15 := a15 } tm := by
+    simp only [ge, Bool.false_eq_true, ite_false, BitVec.zero_or, lane_of64_0, lane_of64_1, Step.eval]
+    let c1 := callCtx z tc n
+    have done : swapped c1 = after z n := ec n
+    have cl : Clear c1 tm := by
       have s0 := h.sp0; have s1 := h.sp1
-      have se : S { z.c with x0 := left z n, x1 := right z (n + 1), x30 := 0x27059d4#64, x12 := a12, x13 := a13, x15 := a15 } = z.r.sp - 0x30#64 := by
-        show z.c.sp - 0x30#64 = _; rw [h.csp]
+      have se : S c1 = z.r.sp - 0x30#64 := by
+        have e : c1.sp = z.c.sp := by have e := congrArg Ctx.sp done; exact e
+        unfold S; rw [e, h.csp]
       have sn : (z.r.sp - 0x30#64).toNat = z.r.sp.toNat - 48 := by bv_omega
       refine ⟨lk.lz, lk.rz, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [se]; exact apart_frame h (a := left z n) (n := 16) (by omega) (by omega)
@@ -358,20 +482,37 @@ theorem one_pair {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : At
       · rw [se]; exact (near (m := z.m) (k := 0) (n := 1) (by omega) (by decide)).2
       · exact (inside_range h (a := left z n) (k := 0) (n := 1) (by decide) (by omega)).2
       · exact (inside_range h (a := right z (n + 1)) (k := 0) (n := 1) (by decide) (by omega)).2
-    rw [swap cl is w]
-    have fe : F { z.c with x0 := left z n, x1 := right z (n + 1), x30 := 0x27059d4#64, x12 := a12, x13 := a13, x15 := a15 } tm = F (after z n) z.m := by
+    have fe : F c1 tm = F (after z n) z.m := by
+      change F (swapped c1) tm = _
+      rw [done]
       rcases fm with e | ⟨d, e1, e2⟩
-      · rw [e]; rfl
-      · rw [e2, F_again _ _ _ (by show d.sp = z.c.sp; rw [e1, h.csp])]; rfl
-    rw [fe]
-    simp only [p.le]
-    rfl
+      · rw [e]
+      · rw [e2, F_again _ _ _ (by show d.sp = z.c.sp; rw [e1, h.csp])]
+    have ca := swap cl is w
+    rw [fe, done] at ca
+    dsimp only [c1, callCtx, mark] at ca
+    rw [ca]; simp only [p.le]; rfl
 end
 
 section
 open Partition
 
+abbrev scratch (l : L) (r : R) : R :=
+  match l with
+  | .L2c8 | .L2c8_1 | .L2c8_3 | .L2c8_4 | .L2e0 | .L30c | .L378 | .L39c | .L400 | .L404
+  | .L4c | .L68 | .L1ec | .L1f0 | .L240 | .L280 | .L2b4 | .L43c | .L450 | .L460 | .L470
+  | .L580 | .L598 | .L5b8 | .L5ec | .R680 | .R684 | .unwind_ | .unwind__1 =>
+    { r with x10 := 0#64, x11 := 0#64, x12 := 0#64, x13 := 0#64 }
+  | .L320 => { r with x11 := 0#64, x12 := 0#64, x13 := 0#64 }
+  | .L4d0 | .L524 | .L52c | .L54c => { r with x12 := 0#64, x13 := 0#64 }
+  | _ => r
+
 variable {σ : Type} {call : World σ}
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 4000000 in
+theorem old_scratch (l : L) (s : St R) : Alike call scratch (Old.step l s) (Old.step l { s with r := scratch l s.r }) := by
+  cases l <;> first | with_reducible exact alike_same | skip
+  all_goals as_aux_lemma => compare_blocks
 /-! What holds at every label of the original -/
 def inner : L → Bool | .L2c8_1 | .L2c8_3 | .L2c8_4 => true | _ => false
 abbrev Clean (r : R) : Prop := r.left_ = 0 ∧ r.right_ = 0
@@ -450,32 +591,27 @@ theorem leaves_0 : New.L2c8_3 (scan z 0) = .goto .L2c8_1 z := by
   have : ({ z.r with left_ := 0, right_ := 0 } : R) = z.r := by
     show ({ z.r with left_ := 0, right_ := 0 } : R) = { z.r with left_ := z.r.left_, right_ := z.r.right_ }; rw [h.left_, h.right_]
   rw [this]
-theorem leaves_n {n : Nat} (g : ∀ j, j ≤ n → clear z j) : New.L2c8_3 (scan z (n + 1)) = .goto .L2c8_1 (stop z n) := by
+def last (z : St R) (n : Nat) : St R :=
+  ⟨{ z.c with x10 := 0#64, x11 := 0#64, x12 := 0#64, x13 := 0#64, x14 := 0#64, x15 := 0#64 }, z.m,
+    { scratch .L2c8 z.r with x22 := right z n, x23 := left z n }⟩
+
+-- Two empty pairs leave the inside pair for the original swap.
+omit h in
+example (c : Ctx) (m : Mem) (r : R) :
+    New.L2c8_3 ⟨c, m, { r with x23 := 64, x22 := 160, left_ := 112, right_ := 112 }⟩ =
+    .goto .L2c8_1 ⟨{ c with x10 := 0, x11 := 0, x12 := 0, x13 := 0, x14 := 0, x15 := 0 }, m,
+      { r with x23 := 88, x22 := 136, x10 := 0, x11 := 0, x12 := 0, x13 := 0, left_ := 0, right_ := 0 }⟩ := by simp [New.L2c8_3]
+
+theorem leaves_n {n : Nat} (g : ∀ j, j ≤ n → clear z j) : New.L2c8_3 (scan z (n + 1)) = .goto .L2c8_1 (last z n) := by
   have p := pair h g
-  have s0 := h.sp0; have s1 := h.sp1; have E := size_lt z.m
-  have sn : (z.r.sp - 0x30#64).toNat = z.r.sp.toNat - 48 := sub_ge (by show 48 ≤ _; omega)
   have ne : (left z (n + 1) == z.r.x23) = false := by rw [beq_eq_false_iff_ne]; intro e; have := p.l1; rw [e] at this; omega
-  have i1 := near (m := z.m) (a := z.r.sp - 0x30#64) (k := 8) (n := 16) (by omega) (by decide)
-  have i2 := (near (m := z.m) (a := z.r.sp - 0x30#64) (k := 24) (n := 8) (by omega) (by decide)).1
-  have i3 := (near (m := z.m) (a := z.r.sp - 0x30#64) (k := 32) (n := 16) (by omega) (by decide)).1
-  have ip {w : Nat} (x : Mem) (a : U64) (n : Nat) (v : BitVec w) (b : U64) (k j : Nat) : inside (put x a n v) b k j = inside x b k j := rfl
   have ln : left z (n + 1) - 0x18#64 = left z n := by rw [← p.le]; bv_omega
-  have me : put (put (put z.m (z.r.sp - 0x30#64 + 0x8) 16 0#128) (z.r.sp - 0x30#64 + 0x18) 8 0#64) (z.r.sp - 0x30#64 + 0x20) 16 (of64 z.c.x29 mark) = F (after z n) z.m := by
-    have zz {w : Nat} (i : Nat) : (0#w).extractLsb' i 8 = 0#8 := by apply BitVec.eq_of_getLsbD_eq; intro j hj; simp
-    unfold F pairs S after; dsimp only; rw [h.csp]; generalize z.r.sp - 0x30#64 = s
-    simp only [put, Mem.mk.injEq, and_true, zz]
-    funext q
-    simp only [within q s 0x8 16 (by decide), within q s 0x18 8 (by decide), within q s 0x20 16 (by decide), within q s 0x8 24 (by decide), show (0x8 : U64).toNat = 8 from rfl, show (0x18 : U64).toNat = 24 from rfl,
-      show (0x20 : U64).toNat = 32 from rfl]
-    generalize (q - s).toNat = t
-    repeat' split
-    all_goals first | rfl | (exfalso; omega)
+  have rn : right z (n + 1) + 0x18#64 = right z n := by rw [← p.re]; bv_omega
   delta New.L2c8_3; dsimp only [scan]
-  simp only [ne, Bool.false_eq_true, ite_false, st128, st64, ip, i1.1, i1.2, i2, i3, Bool.not_true, ln]
-  rw [show (0x27059d4#64 : U64) = mark from rfl, me]
+  rw [ne, ite_eq_right (by decide), ln, rn]
   have : ∀ r : R, r.left_ = 0 → r.right_ = 0 → ({ r with left_ := 0, right_ := 0 } : R) = r := by
     intro r a b; cases r; dsimp only at a b; subst a; subst b; rfl
-  exact congrArg (fun r => Step.goto L.L2c8_1 ⟨after z n, F (after z n) z.m, r⟩) (this (stop z n).r h.left_ h.right_)
+  exact congrArg (fun r => Step.goto L.L2c8_1 ⟨(last z n).c, z.m, r⟩) (this (last z n).r h.left_ h.right_)
 
 theorem new_chain (w : σ) {N : Nat} (all : ∀ j, j < N → clear z j) (no : ¬clear z N) (k : Nat) :
     ∀ n, n + k = N → ∃ a, Comes call New.step a (New.L2c8_4 (scan z n)) w w .L2c8_3 (scan z N) := by
@@ -490,23 +626,23 @@ theorem old_chain (is : Is call 0x27064b4 Swap.Old.step Swap.Old.entry) (w : σ)
     ∀ n t, At z n t → n + k = N → ∃ a, Comes call Old.step a (Old.L2c8 t) w w .L2c8 (stop z N) := by
   induction k with
   | zero => intro n t a e; obtain rfl : n = N := by omega
-            exact ⟨4, one_pair h is w all a⟩
+            exact ⟨4, one_pair h is w Old.step ⟨rfl, rfl, rfl, rfl⟩ all a⟩
   | succ k ih =>
     intro n t a e
     obtain ⟨b, q⟩ := ih (n + 1) _ (stop_at h n) (by omega)
-    exact ⟨4 + 1 + b, (one_pair h is w (fun j hj => all j (by omega)) a).goto q⟩
+    exact ⟨4 + 1 + b, (one_pair h is w Old.step ⟨rfl, rfl, rfl, rfl⟩ (fun j hj => all j (by omega)) a).goto q⟩
 omit h
 
 theorem shared (l : L) (s : St R) (h : inner l = false) (n : l ≠ .L2c8) : Old.step l s = New.step l s := by
   cases l <;> first | exact absurd rfl n | exact absurd h (by decide) | rfl
-theorem meets (is : Is call 0x27064b4 Swap.Old.step Swap.Old.entry) (w : σ) (l : L) (s : St R) (h : I l s) : Meet call Old.step New.step I l s w := by
+theorem meets (is : Is call 0x27064b4 Swap.Old.step Swap.Old.entry) (w : σ) (l : L) (s : St R) (h : I l s) : Join call Old.step New.step I l s w := by
   have same (e : Old.step l s = New.step l s) : Meet call Old.step New.step I l s w := .same e fun _ _ _ e => (keeps w l s h).next e
   by_cases el : l = .L2c8
-  case neg => exact same (shared l s h.out el)
+  case neg => exact joined (same (shared l s h.out el))
   subst el
   have text (z : St R) : Old.step .L2c8 z = New.step .L2c8_1 z := rfl
   rcases enters s h.clean with e | ⟨e, rd⟩
-  · exact meet_here (b := 0) (ly := .L2c8_1) (by show (New.L2c8 s).eval call w = _; rw [e]; rfl) (text s) (keeps w _ _ h)
+  · apply joined; exact meet_here (b := 0) (ly := .L2c8_1) (by show (New.L2c8 s).eval call w = _; rw [e]; rfl) (text s) (keeps w _ _ h)
   · obtain ⟨N0, n0⟩ : ∃ N, ¬clear s N := Classical.byContradiction fun no => by
       have := (span rd (n := s.r.x22.toNat + 1) fun j _ => Classical.not_not.mp fun q => no ⟨j, q⟩).1; omega
     obtain ⟨N, -, no, before⟩ := least (fun n => ¬clear s n) N0 n0
@@ -514,18 +650,25 @@ theorem meets (is : Is call 0x27064b4 Swap.Old.step Swap.Old.entry) (w : σ) (l 
     obtain ⟨a, y⟩ := new_chain (call := call) rd w all no N 0 (by omega)
     have y : Comes call New.step (a + 1) (New.step .L2c8 s) w w .L2c8_3 (scan s N) := ⟨w, .L2c8_4, _, by show (New.L2c8 s).eval call w = _; rw [e]; rfl, y⟩
     cases N with
-    | zero => exact meet_here (ly := .L2c8_1) (y.goto (k := 0) (by show (New.L2c8_3 _).eval call w = _; rw [leaves_0 rd]; rfl)) (text s) (keeps w _ _ h)
+    | zero => apply joined; exact meet_here (ly := .L2c8_1) (y.goto (k := 0) (by show (New.L2c8_3 _).eval call w = _; rw [leaves_0 rd]; rfl)) (text s) (keeps w _ _ h)
     | succ N =>
-      obtain ⟨b, x⟩ := old_chain rd is w (N := N) (fun j hj => all j (by omega)) N 0 s (at_0 s) (by omega)
-      exact meet_tail (s := s) (z := stop s N) (lx := .L2c8) (ly := .L2c8_1) x (y.goto (k := 0) (by show (New.L2c8_3 _).eval call w = _; rw [leaves_n rd (n := N) fun j hj => all j (by omega)]; rfl)) (text _)
-        (keeps w _ _ ⟨rfl, h.clean⟩)
+      have al : ∀ j, j ≤ N → clear s j := fun j hj => all j (by omega)
+      obtain ⟨b, x⟩ := old_chain rd is w al N 0 s (at_0 s) (by omega)
+      let z := { s with r := scratch .L2c8 s.r }
+      have hz : Ready z := ⟨rd.sp0, rd.sp1, rd.csp, rd.pivot, rd.room, rd.top, rd.far, rd.left_, rd.right_⟩
+      have a' : At z N (last s N) := ⟨.inl rfl, fun _ => rfl, ⟨_, _, _, _, _, _, _, rfl⟩⟩
+      have end_ := one_pair hz is w New.step ⟨rfl, rfl, rfl, rfl⟩ (n := N) al a'
+      have y := y.goto (k := 0) (w'' := w) (l' := .L2c8_1) (s' := last s N)
+        (by show (New.L2c8_3 _).eval call w = _; rw [leaves_n rd al]; rfl)
+      exact .inr ⟨_, _, w, .L2c8, stop s N, stop z N, x, y.goto end_, ⟨rfl, h.clean⟩,
+        fun n => same_run old_scratch n _ _ (old_scratch .L2c8 (stop s N)) w⟩
 
 /- std::introsort's loop over an inventory, with runs of empty stacks stepped over, does what it does without: for all registers, all
 memory and all that its callees do, one ends exactly when the other does, in the same way (return, exception, trap), with the same Ctx,
 memory and other calls. std::swap<ItemStack> is taken from its own emitted code. -/
 theorem partition {σ : Type} (call : World σ) (is : Is call 0x27064b4 Swap.Old.step Swap.Old.entry) (w : σ) (c : Ctx) (m : Mem) (f : Final σ L R) :
     Runs call Old.step (Old.entry c m) w f ↔ Runs call New.step (New.entry c m) w f :=
-  twins I (fun w l s h => meets is w l s h) (fun _ _ _ e => (entry_keeps c m w).next e) f
+  together I (fun w l s h => meets is w l s h) (fun _ _ _ e => (entry_keeps c m w).next e) f
 end
 
 /-! The unguarded linear insert of a stack without id and owner: it moves the record into its frame, finds nothing to compare, and
@@ -601,7 +744,12 @@ theorem cross (p : U64) : ((p - S c).toNat < 64 → 16 ≤ (p - c.x0).toNat) ∧
   · intro t; rw [e2]; generalize p - S c = T at *; generalize c.x0 - S c = A at *; rw [sub_lt (by omega)]; clear e2 e1; omega
   · intro t; rw [e1]; generalize p - c.x0 = T at *; generalize c.x0 - S c = A at *; rw [add_nat (by omega)]; clear e2 e1; omega
 
-theorem entry_eq : Linear.Old.entry c m = .goto .L44 ⟨c, E c m, { sp := S c, x0 := c.x0, x19 := c.x0, x29 := S c + 0x20#64, x9 := (count c m).setWidth 64 }⟩ := by
+def linearR (c : Ctx) (m : Mem) : Linear.R :=
+  { sp := S c, x0 := c.x0, x19 := c.x0, x29 := S c + 0x20#64, x9 := (count c m).setWidth 64
+    x20 := c.x20, x21 := c.x21, x22 := c.x22, x23 := c.x23, x24 := c.x24
+    x25 := c.x25, x26 := c.x26, x27 := c.x27, x28 := c.x28
+    v8 := c.v8, v9 := c.v9, v10 := c.v10, v11 := c.v11, v12 := c.v12, v13 := c.v13, v14 := c.v14, v15 := c.v15 }
+theorem entry_eq : Linear.Old.entry c m = .goto .L44 ⟨c, E c m, linearR c m⟩ := by
   have pi {w : Nat} (x : Mem) (a : U64) (n : Nat) (v : BitVec w) (b : U64) (k j : Nat) : inside (put x a n v) b k j = inside x b k j := rfl
   have pp (b : U64) (k j : Nat) : inside (P c m) b k j = inside m b k j := rfl
   have q : put m (c.sp - 0x40#64 + 0x20) 16 (of64 c.x29 c.x30) = P c m := rfl
@@ -745,7 +893,7 @@ theorem back_to : M10 c m = F c m := by
   generalize (p - c.x0).toNat = u at *
   exact layout t u o b0 b6 b7 r0 c0 p1 x v0 v4 v6 v7 v8
 
-def gone (c : Ctx) : Ctx := { c with x0 := 0#64 }
+def gone (c : Ctx) : Ctx := { c with x0 := 0#64, x8 := 0#64, x9 := 0#64, x10 := 0#64, x11 := 0#64 }
 theorem epilogue (k : Ctx) (r : Linear.R) (rs : r.sp = S c) (r0 : r.x0 = 0#64) (r10 : r.x10 = 0#64) (r11 : r.x11 = 0#64) (r8 : r.x8 = 0#64) (r19 : r.x19 = c.x0) (r9 : r.x9 = (count c m).setWidth 64) :
     Linear.Old.L134 ⟨k, E c m, r⟩ = .goto .L178 ⟨k, F c m, { r with x10 := 0#64, x8 := 0#64, x9 := 0#64 }⟩ := by
   have pi {w : Nat} (x : Mem) (a : U64) (n : Nat) (v : BitVec w) (b : U64) (k j : Nat) : inside (put x a n v) b k j = inside x b k j := rfl
@@ -778,7 +926,7 @@ theorem epilogue (k : Ctx) (r : Linear.R) (rs : r.sp = S c) (r0 : r.x0 = 0#64) (
 theorem insert {σ : Type} {call : World σ} (is : Is call 0x2705ea8 Linear.Old.step Linear.Old.entry) (w : σ) :
     call w (.guest 0x2705ea8) c m = .ret w (gone c) (F c m) 0 := by
   let c1 : Ctx := { c with x29 := S c + 0x20#64, sp := S c }
-  let r1 : Linear.R := { sp := S c, x0 := 0#64, x19 := c.x0, x29 := S c + 0x20#64, x9 := (count c m).setWidth 64 }
+  let r1 := { linearR c m with x0 := 0#64 }
   have l : ld128 (F c m) (S c + 0x20) = of64 c.x29 c.x30 := (ld128_far (by apart)).trans ld128_put
   have p1 (b : U64) (k j : Nat) : inside (F c m) b k j = inside m b k j := rfl
   have back : S c + 0x40#64 = c.sp := by show c.sp - 0x40#64 + 0x40#64 = c.sp; bv_omega
@@ -786,10 +934,10 @@ theorem insert {σ : Type} {call : World σ} (is : Is call 0x2705ea8 Linear.Old.
     refine Runs.eval (l := .L44) (by rw [entry_eq h]; rfl) ?_
     refine Runs.eval (l := .L134) (s := ⟨c1, E c m, r1⟩) (by show (Linear.Old.L44 _).eval call w = _; rfl) ?_
     refine Runs.eval (l := .L178) (by show (Linear.Old.L134 _).eval call w = _; rw [epilogue h _ _ rfl rfl rfl rfl rfl rfl rfl]; rfl) ?_
-    refine Runs.eval (l := .L190) (s := ⟨{ c1 with x0 := 0#64 }, F c m, { r1 with x10 := 0#64, x8 := 0#64, x9 := 0#64 }⟩) (by show (Linear.Old.L178 _).eval call w = _; rfl) ?_
+    refine Runs.eval (l := .L190) (s := ⟨gone c1, F c m, { r1 with x10 := 0#64, x8 := 0#64, x9 := 0#64 }⟩) (by show (Linear.Old.L178 _).eval call w = _; rfl) ?_
     refine Runs.now ?_
     show (Linear.Old.L190 _).eval call w = _
-    unfold Linear.Old.L190; dsimp only [r1, c1]
+    unfold Linear.Old.L190; dsimp only [r1, c1, linearR, gone]
     simp only [p1, h.sa, h.s 32 16 (by decide) (by decide), Bool.not_true, Bool.false_eq_true, ite_false, l, lane_of64_0, lane_of64_1, back]
     rfl
   have r := is w c m _ r
@@ -823,12 +971,16 @@ structure Ready : Prop where
   bytes_ : z.r.bytes_ = 0
   p_ : z.r.p_ = 0
 def mark : U64 := 0x27051c4#64
--- what the call of the helper leaves of its caller's Ctx, for record n
-def after (n : Nat) : Ctx := { z.c with x0 := 0#64, x30 := mark }
+def callCtx (c : Ctx) (n : Nat) : Ctx :=
+  { c with
+    x0 := rcd z n, x20 := bytes z n, x21 := z.r.x21, x22 := rcd z n, x30 := mark
+    x23 := z.r.x23, x24 := z.r.x24, x25 := z.r.x25, x26 := z.r.x26, x27 := z.r.x27, x28 := z.r.x28
+    v8 := z.r.v8, v9 := z.r.v9, v10 := z.r.v10, v11 := z.r.v11, v12 := z.r.v12, v13 := z.r.v13, v14 := z.r.v14, v15 := z.r.v15 }
+def after (n : Nat) := Lin.gone (callCtx z z.c n)
 def stop (n : Nat) : St R := ⟨after z n, Lin.F (after z n) z.m, { z.r with x0 := rcd z n, x20 := bytes z (n + 1), x22 := rcd z (n + 1) }⟩
 structure At (n : Nat) (t : St R) : Prop where
   m : t.m = z.m ∨ ∃ d : Ctx, d.sp = z.r.sp ∧ t.m = Lin.F d z.m
-  c : ∃ a0 a30, t.c = { z.c with x0 := a0, x30 := a30 }
+  c : ∀ j, Lin.gone (callCtx z t.c j) = after z j
   r : ∃ x0, t.r = { z.r with x0 := x0, x20 := bytes z n, x22 := rcd z n }
 end
 theorem F_again (c d : Ctx) (m : Mem) (e : d.sp = c.sp) : Lin.F c (Lin.F d m) = Lin.F c m := by
@@ -838,9 +990,10 @@ theorem F_again (c d : Ctx) (m : Mem) (e : d.sp = c.sp) : Lin.F c (Lin.F d m) = 
   funext p
   by_cases a : (p - (s + 0x8)).toNat < 24 <;> by_cases b : (p - (s + 0x20)).toNat < 16 <;> simp only [a, b, ite_true, ite_false]
 theorem F_same (c : Ctx) (m : Mem) : Same (Lin.S c) 64 m (Lin.F c m) := (Same.refl.put (by bv_omega)).put (by bv_omega)
-theorem stop_at {z : St R} (h : Ready z) (n : Nat) : At z (n + 1) (stop z n) := ⟨.inr ⟨after z n, h.csp, rfl⟩, ⟨_, _, rfl⟩, ⟨_, rfl⟩⟩
+theorem stop_at {z : St R} (h : Ready z) (n : Nat) : At z (n + 1) (stop z n) :=
+  ⟨.inr ⟨after z n, h.csp, rfl⟩, fun _ => rfl, ⟨_, rfl⟩⟩
 theorem at_0 (z : St R) : At z 0 z := by
-  refine ⟨.inl rfl, ⟨_, _, rfl⟩, ⟨z.r.x0, ?_⟩⟩
+  refine ⟨.inl rfl, fun _ => rfl, ⟨z.r.x0, ?_⟩⟩
   have a : rcd z 0 = z.r.x22 := by unfold rcd; simp
   have b : bytes z 0 = z.r.x20 := by unfold bytes; simp
   rw [a, b]
@@ -879,8 +1032,8 @@ theorem one_record {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : 
   obtain ⟨k1, l1, b1⟩ := span h (n := n + 1) fun j hj => g j (by omega)
   have E := size_lt z.m; have tp := h.top; have s0 := h.sp0; have s1 := h.sp1
   obtain ⟨tc, tm, tr⟩ := t
-  obtain ⟨fm, ⟨a0, a30, ec⟩, ⟨x0, er⟩⟩ := a
-  dsimp only at fm ec er; subst ec; subst er
+  obtain ⟨fm, ec, ⟨x0, er⟩⟩ := a
+  dsimp only at fm ec er; subst er
   have sm : Same (z.r.sp - 0x40#64) 64 z.m tm := by
     rcases fm with e | ⟨d, e, f⟩
     · rw [e]; exact Same.refl
@@ -896,7 +1049,9 @@ theorem one_record {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : 
   have n8 : (rcd z n + 0x8).toNat = (rcd z n).toNat + 8 := add_nat (by show _ + 8 < _; omega)
   have se : z.c.sp - 0x40#64 = z.r.sp - 0x40#64 := by rw [h.csp]
   have sn : (z.r.sp - 0x40#64).toNat = z.r.sp.toNat - 64 := sub_ge (by show 64 ≤ _; omega)
-  let c1 : Ctx := { z.c with x0 := rcd z n, x30 := mark }
+  let c1 := callCtx z tc n
+  have done : Lin.gone c1 = after z n := ec n
+  have sp : c1.sp = z.c.sp := by have e := congrArg Ctx.sp done; exact e
   have cl : Lin.Clear c1 tm := by
     constructor
     · show ld16 tm (rcd z n + 0x4) = 0#16
@@ -904,27 +1059,30 @@ theorem one_record {n : Nat} (g : ∀ j, j ≤ n → clear z j) {t : St R} (a : 
       exact wide16 q.1
     · show ld64 tm (rcd z n + 0x8) = 0#64
       rw [← sm.ld64 (apart_frame h (by omega) (by omega))]; exact q.2
-    · show Apart (rcd z n) 16 (z.c.sp - 0x40#64) 64
-      rw [se]; exact apart_frame h (by omega) (by omega)
-    · intro k j hj hk; show inside tm (z.c.sp - 0x40#64) k j = true; rw [se, ins]; exact (near (by omega) hj).1
+    · show Apart (rcd z n) 16 (c1.sp - 0x40#64) 64
+      rw [sp, se]; exact apart_frame h (by omega) (by omega)
+    · intro k j hj hk; show inside tm (c1.sp - 0x40#64) k j = true; rw [sp, se, ins]; exact (near (by omega) hj).1
     · intro k j hj hk; show inside tm (rcd z n) k j = true; rw [ins]; exact (inside_range h (a := rcd z n) hj (by omega)).1
-    · show at' (z.c.sp - 0x40#64) = z.c.sp - 0x40#64
-      rw [se]; exact (near (m := z.m) (k := 0) (n := 1) (by omega) (by decide)).2
+    · show at' (c1.sp - 0x40#64) = c1.sp - 0x40#64
+      rw [sp, se]; exact (near (m := z.m) (k := 0) (n := 1) (by omega) (by decide)).2
     · exact (inside_range h (a := rcd z n) (k := 0) (n := 1) (by decide) (by omega)).2
   have fe : Lin.F c1 tm = Lin.F (after z n) z.m := by
+    change Lin.F (Lin.gone c1) tm = _
+    rw [done]
     rcases fm with e | ⟨d, e1, e2⟩
-    · rw [e]; rfl
-    · rw [e2, F_again _ _ _ (by show d.sp = z.c.sp; rw [e1, h.csp])]; rfl
+    · rw [e]
+    · rw [e2, F_again _ _ _ (by show d.sp = z.c.sp; rw [e1, h.csp])]
   have ca := Lin.insert cl is w
-  rw [fe] at ca
+  rw [fe, done] at ca
   have cnd : csub64 (bytes z n) 0x18#64 1 = (bytes z (n + 1) != 0#64) := by
     show (bytes z n != 0x18#64) = _
     rw [← (next n).2]
     rw [Bool.eq_iff_iff, bne_iff_ne, bne_iff_ne]
     constructor <;> intro x y <;> apply x <;> bv_omega
   delta Old.L138; dsimp only
-  simp only [BitVec.zero_or, Step.eval]
-  rw [show ({ z.c with x0 := rcd z n, x30 := 0x27051c4#64 } : Ctx) = c1 from rfl, ca]
+  simp only [BitVec.zero_or, lane_of64_0, lane_of64_1, Step.eval]
+  dsimp only [c1, callCtx, mark] at ca
+  rw [ca]
   simp only [sub64, cnd, (next n).1, (next n).2]
   split
   · rfl
@@ -936,7 +1094,19 @@ section
 open Insert
 namespace Ins
 
+abbrev scratch (l : L) (r : R) : R :=
+  match l with
+  | .Lb8 | .L304 | .L384 => r
+  | .L28c => { r with x11 := 0#64 }
+  | _ => { r with x10 := 0#64, x11 := 0#64 }
+
 variable {σ : Type} {call : World σ}
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 4000000 in
+theorem old_scratch (l : L) (s : St R) : Alike call scratch (Old.step l s) (Old.step l { s with r := scratch l s.r }) := by
+  cases l <;> first | with_reducible exact alike_same | skip
+  all_goals as_aux_lemma => compare_blocks
+
 def inner : L → Bool | .L138_1 | .L138_3 | .L138_4 => true | _ => false
 abbrev Clean (r : R) : Prop := r.bytes_ = 0 ∧ r.p_ = 0
 structure I (l : L) (s : St R) : Prop where
@@ -979,16 +1149,6 @@ theorem enters (z : St R) (l : Clean z.r) : New.L138 z = .goto .L138_1 z ∨ (Ne
       rw [s1, s2, s3] at c11
       omega
 
-theorem frame_new (m : Mem) (s : U64) (a : V128) : put (put (put m (s + 0x8) 16 0#128) (s + 0x18) 8 0#64) (s + 0x20) 16 a =
-    put (put m (s + 0x20) 16 a) (s + 0x8) 24 0#192 := by
-  have zz {w : Nat} (i : Nat) : (0#w).extractLsb' i 8 = 0#8 := by apply BitVec.eq_of_getLsbD_eq; intro j hj; simp
-  refine mem_ext rfl fun q => ?_
-  simp only [put, zz, within q s 0x8 16 (by decide), within q s 0x18 8 (by decide), within q s 0x20 16 (by decide), within q s 0x8 24 (by decide), show (0x8 : U64).toNat = 8 from rfl,
-    show (0x18 : U64).toNat = 24 from rfl, show (0x20 : U64).toNat = 32 from rfl]
-  generalize a.extractLsb' _ 8 = a'
-  generalize (q - s).toNat = t
-  rcases (by omega : t < 8 ∨ (8 ≤ t ∧ t < 24) ∨ (24 ≤ t ∧ t < 32) ∨ (32 ≤ t ∧ t < 48) ∨ 48 ≤ t) with e | e | e | e | e <;> pick
-
 variable {z : St R} (h : Ready z)
 include h
 theorem scans {n : Nat} (g : ∀ j, j < n → clear z j) : (clear z n → New.L138_4 (scan z n) = .goto .L138_4 (scan z (n + 1))) ∧
@@ -1015,28 +1175,24 @@ theorem leaves_0 : New.L138_3 (scan z 0) = .goto .L138_1 z := by
   delta New.L138_3; dsimp only [scan]
   rw [e, beq_self_eq_true, if_pos rfl]
   exact congrArg (fun r => Step.goto L.L138_1 ⟨z.c, z.m, r⟩) (cleaned z.r h.bytes_ h.p_)
-theorem leaves_n {n : Nat} (g : ∀ j, j ≤ n → clear z j) : New.L138_3 (scan z (n + 1)) =
-    if (bytes z (n + 1) != 0#64) = true then .goto .L138_1 (stop z n) else .goto .L15c ⟨after z n, (stop z n).m, (stop z n).r⟩ := by
+def last (z : St R) (n : Nat) : St R :=
+  ⟨{ z.c with x10 := 0#64, x11 := 0#64 }, z.m, { scratch .L138 z.r with x20 := bytes z n, x22 := rcd z n }⟩
+
+-- An empty run at the end still calls the helper on its last record.
+omit h in
+example (c : Ctx) (m : Mem) (r : R) :
+    New.L138_3 ⟨c, m, { r with x22 := 64, x20 := 48, p_ := 112, bytes_ := 0 }⟩ =
+    .goto .L138_1 ⟨{ c with x10 := 0, x11 := 0 }, m, { r with x22 := 88, x20 := 24, x10 := 0, x11 := 0, p_ := 0, bytes_ := 0 }⟩ := by simp [New.L138_3]
+
+theorem leaves_n {n : Nat} (g : ∀ j, j ≤ n → clear z j) :
+    New.L138_3 (scan z (n + 1)) = .goto .L138_1 (last z n) := by
   obtain ⟨k1, l1, b1⟩ := span h (n := n + 1) fun j hj => g j (by omega)
-  have s0 := h.sp0; have s1 := h.sp1; have E := size_lt z.m
-  have sn : (z.r.sp - 0x40#64).toNat = z.r.sp.toNat - 64 := sub_ge (by show 64 ≤ _; omega)
   have ne : (rcd z (n + 1) == z.r.x22) = false := by rw [beq_eq_false_iff_ne]; intro e; rw [e] at l1; omega
-  have i1 := near (m := z.m) (a := z.r.sp - 0x40#64) (k := 8) (n := 16) (by omega) (by decide)
-  have i2 := (near (m := z.m) (a := z.r.sp - 0x40#64) (k := 24) (n := 8) (by omega) (by decide)).1
-  have i3 := (near (m := z.m) (a := z.r.sp - 0x40#64) (k := 32) (n := 16) (by omega) (by decide)).1
-  have ip {w : Nat} (x : Mem) (a : U64) (n : Nat) (v : BitVec w) (b : U64) (k j : Nat) : inside (put x a n v) b k j = inside x b k j := rfl
   have rb : rcd z (n + 1) - 0x18#64 = rcd z n := by rw [← (next n).1]; bv_omega
   have bb : bytes z (n + 1) + 0x18#64 = bytes z n := by rw [← (next n).2]; bv_omega
-  have me : put (put (put z.m (z.r.sp - 0x40#64 + 0x8) 16 0#128) (z.r.sp - 0x40#64 + 0x18) 8 0#64) (z.r.sp - 0x40#64 + 0x20) 16 (of64 z.c.x29 mark) =
-      Lin.F (after z n) z.m := by
-    unfold Lin.F Lin.P Lin.S after; dsimp only; rw [h.csp]; exact frame_new _ _ _
   delta New.L138_3; dsimp only [scan]
-  simp only [ne, Bool.false_eq_true, ite_false, st128, st64, ip, i1.1, i1.2, i2, i3, Bool.not_true, rb, bb]
-  rw [show (0x27051c4#64 : U64) = mark from rfl, me]
-  have k := cleaned (stop z n).r h.bytes_ h.p_
-  cases e : (bytes z (n + 1) != 0#64)
-  · exact congrArg (fun r => Step.goto L.L15c ⟨after z n, (stop z n).m, r⟩) k
-  · exact congrArg (fun r => Step.goto L.L138_1 ⟨after z n, (stop z n).m, r⟩) k
+  rw [ne, ite_eq_right (by decide), rb, bb]
+  exact congrArg (fun r => Step.goto L.L138_1 ⟨(last z n).c, z.m, r⟩) (cleaned (last z n).r h.bytes_ h.p_)
 
 theorem new_chain (w : σ) {N : Nat} (all : ∀ j, j < N → clear z j) (no : ¬clear z N) (k : Nat) :
     ∀ n, n + k = N → ∃ a, Comes call New.step a (New.L138_4 (scan z n)) w w .L138_3 (scan z N) := by
@@ -1068,13 +1224,13 @@ omit h
 
 theorem shared (l : L) (s : St R) (h : inner l = false) (n : l ≠ .L138) : Old.step l s = New.step l s := by
   cases l <;> first | exact absurd rfl n | exact absurd h (by decide) | rfl
-theorem meets (is : Is call 0x2705ea8 Linear.Old.step Linear.Old.entry) (w : σ) (l : L) (s : St R) (h : I l s) : Meet call Old.step New.step I l s w := by
+theorem meets (is : Is call 0x2705ea8 Linear.Old.step Linear.Old.entry) (w : σ) (l : L) (s : St R) (h : I l s) : Join call Old.step New.step I l s w := by
   by_cases el : l = .L138
-  case neg => exact .same (shared l s h.out el) fun _ _ _ e => (keeps w l s h).next e
+  case neg => apply joined; exact .same (shared l s h.out el) fun _ _ _ e => (keeps w l s h).next e
   subst el
   have text (z : St R) : Old.step .L138 z = New.step .L138_1 z := rfl
   rcases enters s h.clean with e | ⟨e, rd⟩
-  · exact meet_here (b := 0) (ly := .L138_1) (by show (New.L138 s).eval call w = _; rw [e]; rfl) (text s) (keeps w _ _ h)
+  · apply joined; exact meet_here (b := 0) (ly := .L138_1) (by show (New.L138 s).eval call w = _; rw [e]; rfl) (text s) (keeps w _ _ h)
   · obtain ⟨N0, n0⟩ : ∃ N, ¬clear s N := Classical.byContradiction fun no => by
       have := (span rd (n := s.r.x20.toNat + 1) fun j _ => Classical.not_not.mp fun q => no ⟨j, q⟩).1; omega
     obtain ⟨N, -, no, before⟩ := least (fun n => ¬clear s n) N0 n0
@@ -1082,24 +1238,33 @@ theorem meets (is : Is call 0x2705ea8 Linear.Old.step Linear.Old.entry) (w : σ)
     obtain ⟨a, y⟩ := new_chain (call := call) rd w all no N 0 (by omega)
     have y : Comes call New.step (a + 1) (New.step .L138 s) w w .L138_3 (scan s N) := ⟨w, .L138_4, _, by show (New.L138 s).eval call w = _; rw [e]; rfl, y⟩
     cases N with
-    | zero => exact meet_here (ly := .L138_1) (y.goto (k := 0) (by show (New.L138_3 _).eval call w = _; rw [leaves_0 rd]; rfl)) (text s) (keeps w _ _ h)
+    | zero => apply joined; exact meet_here (ly := .L138_1) (y.goto (k := 0) (by show (New.L138_3 _).eval call w = _; rw [leaves_0 rd]; rfl)) (text s) (keeps w _ _ h)
     | succ N =>
       have al : ∀ j, j ≤ N → clear s j := fun j hj => all j (by omega)
-      have lv := leaves_n rd al
+      have y := y.goto (k := 0) (l' := .L138_1) (s' := last s N) (w'' := w)
+        (by show (New.L138_3 _).eval call w = _; rw [leaves_n rd al]; rfl)
+      let z := { s with r := scratch .L138 s.r }
+      have hz : Ready z := ⟨rd.sp0, rd.sp1, rd.csp, rd.some_, rd.top, rd.far, rd.bytes_, rd.p_⟩
+      have a' : At z N (last s N) := ⟨.inl rfl, fun _ => rfl, ⟨_, rfl⟩⟩
+      have lv := one_record hz is w (n := N) al a'
+      change (New.L138_1 (last s N)).eval call w =
+        if (bytes s (N + 1) != 0#64) = true then .inl (w, .L138, stop z N) else .inl (w, .L15c, stop z N) at lv
       cases m : (bytes s (N + 1) != 0#64)
-      · rw [m, if_neg (by decide)] at lv
+      · rw [m, ite_eq_right (by decide)] at lv
         obtain ⟨b, x⟩ := old_chain rd is w al (l' := .L15c) (by rw [m]; rfl) N 0 s (at_0 s) (by omega)
-        exact .again (s' := ⟨after s N, (stop s N).m, (stop s N).r⟩) x (y.goto (k := 0) (by show (New.L138_3 _).eval call w = _; rw [lv]; rfl)) ⟨rfl, h.clean⟩
-      · rw [m, if_pos rfl] at lv
+        exact .inr ⟨_, _, w, .L15c, stop s N, stop z N, x, y.goto (k := 0) lv, ⟨rfl, h.clean⟩,
+          fun n => same_run old_scratch n _ _ (old_scratch .L15c (stop s N)) w⟩
+      · rw [m, ite_eq_left rfl] at lv
         obtain ⟨b, x⟩ := old_chain rd is w al (l' := .L138) (by rw [m]; rfl) N 0 s (at_0 s) (by omega)
-        exact meet_tail (s := s) (z := stop s N) (lx := .L138) (ly := .L138_1) x (y.goto (k := 0) (by show (New.L138_3 _).eval call w = _; rw [lv]; rfl)) (text _) (keeps w _ _ ⟨rfl, h.clean⟩)
+        exact .inr ⟨_, _, w, .L138, stop s N, stop z N, x, y.goto (k := 0) lv, ⟨rfl, h.clean⟩,
+          fun n => same_run old_scratch n _ _ (old_scratch .L138 (stop s N)) w⟩
 
 /- Inventory::sortRange with runs of empty stacks stepped over in the final insertion pass does what it does without: for all registers,
 all memory and all that its callees do, one ends exactly when the other does, in the same way (return, exception, trap), with the same
 Ctx, memory and other calls. std::__unguarded_linear_insert<ItemStack*> is taken from its own emitted code. -/
 theorem insertion {σ : Type} (call : World σ) (is : Is call 0x2705ea8 Linear.Old.step Linear.Old.entry) (w : σ) (c : Ctx) (m : Mem) (f : Final σ L R) :
     Runs call Old.step (Old.entry c m) w f ↔ Runs call New.step (New.entry c m) w f :=
-  twins I (fun w l s h => meets is w l s h) (fun _ _ _ e => (entry_keeps c m w).next e) f
+  together I (fun w l s h => meets is w l s h) (fun _ _ _ e => (entry_keeps c m w).next e) f
 end Ins
 end
 

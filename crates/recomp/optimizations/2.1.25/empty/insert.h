@@ -15,18 +15,10 @@ do {
     BARRIER;
   }
   if (p_ == x22) break;
-  x0 = p_ - 24;
-  x20 = bytes_;
-  x22 = p_;
-  x30 = @+140;
-  fa_ = bytes_ + 24;
-  fb_ = 24;
-  add64(fa_, ~(u64)24, 1, &nzcv);
-  MEM(V128, sp - 64, 8) = (v128){};
-  MEM(U64, sp - 64, 24) = 0;
-  MEM(V128, sp - 64, 32) = (v128){c->x[29], x30};
-  c->x[0] = 0;
-  PX(30);
-  if (!bytes_) goto L+15c;
+  // The last call sets the registers and leaves its own frame on the stack.
+  x10 = x11 = 0;
+  PX(10); PX(11);
+  x20 = bytes_ + 24;
+  x22 = p_ - 24;
   BARRIER;
 } while (0);

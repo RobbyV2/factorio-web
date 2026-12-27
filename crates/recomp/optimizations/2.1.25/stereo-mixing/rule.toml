@@ -1,0 +1,8 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "sound", "fewer-instructions"]
+[functions]
+MixerCallback = "77a11e4246557a892879ff36596673ff51a2bfc7bba83f7a6ba46ed8a8acf08b"
+
+[[edit]]
+at = 0x314
+before = true
+insert = "stereo.h"

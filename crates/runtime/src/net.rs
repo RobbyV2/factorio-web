@@ -1,4 +1,5 @@
 // Only a thread that returns to its event loop gets WebSocket messages, so one does nothing else.
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -217,6 +218,12 @@ enum Kind {
     Pair,
 }
 
+struct Received {
+    from: Addr,
+    frame: Box<[u8]>,
+    start: usize,
+}
+
 struct Sock {
     kind: Kind,
     v6: bool,
@@ -224,9 +231,7 @@ struct Sock {
     peer: Option<Addr>,
     stream: Option<u32>,
     pair: Option<i32>,
-    // `head`: bytes read of the first
-    rx: VecDeque<(Addr, Vec<u8>)>,
-    head: usize,
+    rx: VecDeque<Received>,
     err: i32,
     eof: bool,
     credit: u32,
@@ -246,7 +251,6 @@ impl Sock {
             stream: None,
             pair: None,
             rx: VecDeque::new(),
-            head: 0,
             err: 0,
             eof: false,
             credit: 0,
@@ -287,6 +291,12 @@ impl Sock {
         }
     }
 
+    // Only the first queued frame makes the socket readable.
+    fn enqueue(&mut self, from: Addr, frame: Box<[u8]>, start: usize) -> Option<()> {
+        self.rx.push_back(Received { from, frame, start });
+        (self.rx.len() == 1).then_some(())
+    }
+
     fn recv(&mut self, dst: &mut [u8], peek: bool) -> Option<Result<(usize, usize, Addr), i32>> {
         // as on Linux, after the data that arrived before it
         if self.err != 0 && (self.kind == Kind::Udp || self.rx.is_empty()) {
@@ -298,10 +308,11 @@ impl Sock {
             _ if self.rx.is_empty() && self.rd_shut => Some(Ok((0, 0, peer))),
             Kind::Tcp if self.peer.is_none() => Some(Err(ENOTCONN)),
             Kind::Udp => {
-                let (from, d) = self.rx.front()?;
+                let front = self.rx.front()?;
+                let d = &front.frame[front.start..];
                 let n = d.len().min(dst.len());
                 dst[..n].copy_from_slice(&d[..n]);
-                let r = (n, d.len(), *from);
+                let r = (n, d.len(), front.from);
                 if !peek {
                     self.rx.pop_front();
                 }
@@ -309,20 +320,24 @@ impl Sock {
             }
             _ if self.rx.is_empty() => self.eof.then_some(Ok((0, 0, peer))),
             _ => {
-                let (mut n, mut head, mut used) = (0, self.head, 0);
+                let (mut n, mut used) = (0, 0);
                 while n < dst.len()
-                    && let Some((_, d)) = self.rx.get(used)
+                    && let Some(part) = self.rx.get_mut(used)
                 {
-                    let k = (d.len() - head).min(dst.len() - n);
-                    dst[n..n + k].copy_from_slice(&d[head..head + k]);
-                    (n, head) = (n + k, head + k);
-                    if head == d.len() {
-                        (used, head) = (used + 1, 0);
+                    let d = &part.frame[part.start..];
+                    let k = d.len().min(dst.len() - n);
+                    dst[n..n + k].copy_from_slice(&d[..k]);
+                    n += k;
+                    if k < d.len() {
+                        if !peek {
+                            part.start += k;
+                        }
+                        break;
                     }
+                    used += 1;
                 }
                 if !peek {
                     self.rx.drain(..used);
-                    self.head = head;
                 }
                 Some(Ok((n, n, peer)))
             }
@@ -444,8 +459,9 @@ impl Net {
                 break self.last_stream;
             }
         };
-        let body = [&[ty][..], &port.to_le_bytes(), host].concat();
-        self.out.push(packet(CONNECT, id, &body));
+        let head = header(CONNECT, id);
+        self.out
+            .push([&head[..], &[ty], &port.to_le_bytes(), host].concat());
         self.streams.insert(id, stream);
         id
     }
@@ -485,10 +501,11 @@ impl Net {
             }
             (Kind::Pair, _, None) => Some(Err(EPIPE)),
             (Kind::Pair, _, Some(p)) => {
-                if let Some(p) = self.socks.get_mut(&p) {
-                    p.rx.push_back((NOWHERE, data.to_vec()));
+                if let Some(p) = self.socks.get_mut(&p)
+                    && p.enqueue(NOWHERE, data.into(), 0).is_some()
+                {
+                    notify();
                 }
-                notify();
                 Some(Ok(data.len()))
             }
         }
@@ -502,23 +519,21 @@ impl Net {
             return Err(EMSGSIZE);
         }
         if let Some(id) = s.stream {
-            let mut m = packet(DATA, id, &[]);
-            if let Some(name) = self.name(to.ip) {
-                m.extend([0, u8::try_from(name.len()).map_err(|_| EINVAL)?]);
-                m.extend(name);
-            } else if let Some(ip) = as_v4(to.ip) {
-                m.push(4);
-                m.extend(ip);
-            } else {
-                m.push(6);
-                m.extend(to.ip);
-            }
-            m.extend(to.port.to_le_bytes());
-            if m.len() + data.len() > 65536 {
+            let prefix;
+            let (tag, host): (&[u8], &[u8]) = match self.name(to.ip) {
+                Some(name) => {
+                    prefix = [0, u8::try_from(name.len()).map_err(|_| EINVAL)?];
+                    (&prefix, name)
+                }
+                None if as_v4(to.ip).is_some() => (&[4], &to.ip[12..]),
+                None => (&[6], &to.ip),
+            };
+            if HEADER + tag.len() + host.len() + 2 + data.len() > 65536 {
                 return Err(EMSGSIZE);
             }
-            m.extend(data);
-            self.out.push(m);
+            let head = header(DATA, id);
+            self.out
+                .push([&head[..], tag, host, &to.port.to_le_bytes(), data].concat());
             return Ok(data.len());
         }
         self.autobind(fd)?;
@@ -603,7 +618,8 @@ impl Net {
         }
     }
 
-    fn incoming(&mut self, fd: i32, body: &[u8]) -> Option<()> {
+    fn incoming(&mut self, fd: i32, frame: Box<[u8]>) -> Option<()> {
+        let body = &frame[HEADER..];
         if let [0, a, b] = body {
             let port = u16::from_le_bytes([*a, *b]);
             let s = self.socks.get_mut(&fd)?;
@@ -612,6 +628,7 @@ impl Net {
                     ip: any(s.v6),
                     port,
                 });
+                return Some(());
             }
             return None;
         }
@@ -643,19 +660,21 @@ impl Net {
             && s.rx.len() < 256
             && data.len() <= UDP_MAX
         {
-            s.rx.push_back((from, data.to_vec()));
+            let start = frame.len() - data.len();
+            return s.enqueue(from, frame, start);
         }
-        Some(())
+        None
     }
 
-    fn input(&mut self, session: usize, m: &[u8]) -> Option<Vec<u8>> {
-        let [ty, a, b, c, d, body @ ..] = m else {
+    // Some(()) when a blocked call may now make progress.
+    fn input(&mut self, session: usize, m: Box<[u8]>, reply: &mut Option<Vec<u8>>) -> Option<()> {
+        let [ty, a, b, c, d, body @ ..] = &*m else {
             return None;
         };
         let id = u32::from_le_bytes([*a, *b, *c, *d]);
         let count = |b: &[u8]| <[u8; 4]>::try_from(b).ok().map(u32::from_le_bytes);
         if id == 0 {
-            let reply = self.sessions[session].control(*ty, body);
+            *reply = self.sessions[session].control(*ty, body);
             if let (MAIN, CONTINUE, Link::Ready(n)) = (session, *ty, self.sessions[MAIN].link) {
                 for s in self
                     .socks
@@ -665,23 +684,19 @@ impl Net {
                     s.credit = n;
                 }
             }
-            return reply;
+            return Some(());
         }
         if session != MAIN {
             return None;
         }
         match *ty {
             DATA => match self.streams.get_mut(&id)? {
-                Stream::Peer(fd, from) => {
-                    self.socks.get_mut(fd)?.rx.push_back((*from, body.to_vec()))
-                }
-                &mut Stream::Lease(fd) => {
-                    self.incoming(fd, body);
-                }
+                Stream::Peer(fd, from) => return self.socks.get_mut(fd)?.enqueue(*from, m, HEADER),
+                &mut Stream::Lease(fd) => return self.incoming(fd, m),
                 Stream::Srv(reply) if reply.is_empty() && (12..=4096).contains(&body.len()) => {
                     reply.extend(body)
                 }
-                _ => {}
+                _ => return None,
             },
             CONTINUE => {
                 let n = count(body)?;
@@ -708,15 +723,20 @@ impl Net {
                 };
                 self.closed(stream, e);
             }
-            _ => {}
+            _ => return None,
         }
-        None
+        Some(())
     }
 }
 
 fn notify() {
-    GEN.fetch_add(1, Ordering::Release);
-    futex::wake(&GEN, u32::MAX);
+    // The low bit arms one broadcast for all sleepers of this generation.
+    let previous = GEN.update(Ordering::Release, Ordering::Relaxed, |g| {
+        (g | 1).wrapping_add(1)
+    });
+    if previous & 1 != 0 {
+        futex::wake(&GEN, u32::MAX);
+    }
 }
 
 pub(crate) fn now() -> i64 {
@@ -781,6 +801,7 @@ extern "C" fn pump(_: *mut c_void) {
     });
     if replace {
         unsafe { host::net_close(MAIN) };
+        notify();
     }
     for (id, url) in open.iter().enumerate() {
         let opened = url
@@ -806,23 +827,33 @@ extern "C" fn pump(_: *mut c_void) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn net_buffer(n: usize) -> *mut u8 {
+    Box::into_raw(Box::<[u8]>::new_uninit_slice(n)).cast()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn net_input(session: usize, p: *mut u8, n: usize) {
+    // net.js fills all n bytes of net_buffer and returns ownership exactly once.
+    let frame =
+        (!p.is_null()).then(|| unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, n)) });
     let mut login = None;
+    let mut wake = false;
     let (send, close) = NET.with(|net| {
         // A replaced relay can still ask for a password.
         if (session == MAIN && net.replace) || (session == CHECK && net.check) {
             return (Vec::new(), false);
         }
-        let reply = match p.is_null() {
-            true if session == MAIN => {
+        let mut reply = None;
+        wake = match frame {
+            Some(m) => net.input(session, m, &mut reply).is_some(),
+            None if session == MAIN => {
                 net.down();
-                None
+                true
             }
-            true => {
+            None => {
                 net.sessions[session].closed();
-                None
+                true
             }
-            false => net.input(session, slice(addr(p), n)),
         };
         if session != MAIN {
             let s = &mut net.sessions[session];
@@ -845,8 +876,9 @@ pub extern "C" fn net_input(session: usize, p: *mut u8, n: usize) {
             _ => (Vec::new(), false),
         }
     });
-    free(addr(p));
-    notify();
+    if wake {
+        notify();
+    }
     for m in send {
         unsafe { host::net_send(session, m.as_ptr(), m.len()) };
     }
@@ -864,6 +896,9 @@ fn block<T>(
     tick: Option<i64>,
     mut f: impl FnMut() -> Option<T>,
 ) -> Option<T> {
+    if deadline == Some(0) {
+        return f();
+    }
     loop {
         let seen = GEN.load(Ordering::Acquire);
         if let Some(r) = f() {
@@ -877,17 +912,27 @@ fn block<T>(
             (Some(l), Some(t)) => Some(l.min(t)),
             (l, t) => l.or(t),
         };
-        let _ = futex::wait(&GEN, seen, sleep);
+        // A racing notification either changes the generation or wakes us.
+        if seen & 1 != 0
+            || GEN
+                .compare_exchange(seen, seen | 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = futex::wait(&GEN, seen | 1, sleep);
+        }
     }
 }
 
 fn deadline(fd: i32, flags: i32, dir: usize) -> Result<Option<i64>, i32> {
-    let timeo = NET.with(|n| sock(&mut n.socks, fd).map(|s| s.timeo[dir]))?;
-    let nonblock = unsafe { fcntl(fd, F_GETFL) }.max(0) & O_NONBLOCK != 0;
-    Ok(match flags & MSG_DONTWAIT != 0 || nonblock {
-        true => Some(now()),
-        false => timeo.and_then(after),
-    })
+    if flags & MSG_DONTWAIT != 0 {
+        return Ok(Some(0));
+    }
+    let (kind, timeo) = NET.with(|n| sock(&mut n.socks, fd).map(|s| (s.kind, s.timeo[dir])))?;
+    // Only TCP sends can run out of credit.
+    if dir == SND && kind != Kind::Tcp || unsafe { fcntl(fd, F_GETFL) }.max(0) & O_NONBLOCK != 0 {
+        return Ok(Some(0));
+    }
+    Ok(timeo.and_then(after))
 }
 
 // A socket is an fd on /dev/null, so no file gets its number.

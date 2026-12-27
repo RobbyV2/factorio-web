@@ -1,0 +1,6 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "fewer-instructions", "safe-relaxed", "differs-in-unused-memory"]
+replace = "heat.cpp"
+
+[functions]
+_ZN10HeatBuffer6updateE7MapTick = "773a3366c2070576e335f7dcfeeeff51a0b9c81583554762174168e80a315865"
+_ZN10HeatBuffer10transferToERS_ = "f1b5ea2227e2ac69e845019b1c56a3b94097e882d23bff86ab567904803b1854"

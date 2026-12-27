@@ -809,6 +809,8 @@ pub(super) extern "C" fn compressed_tex_sub_image_2d(
     unsafe { webgl::CompressedTexSubImage2D(target, level, x, y, w, h, format, size, data) }
 }
 
+crate::switches! { QUEUED = "queued-compressed-uploads" }
+
 // Mesa queues up to 1 MiB for the browser's main thread and waits for it with more.
 pub(super) extern "C" fn mesa_compressed_tex_sub_image_2d(
     target: u32,
@@ -822,7 +824,10 @@ pub(super) extern "C" fn mesa_compressed_tex_sub_image_2d(
     data: P,
 ) {
     let rows = (h.max(1) + 3) / 4;
-    let strip = ((1 << 20) / (size / rows).max(1)).max(1);
+    let strip = match QUEUED.on() {
+        true => ((1 << 20) / (size / rows).max(1)).max(1),
+        false => rows,
+    };
     for row in (0..rows).step_by(strip as usize) {
         let (at, n) = (size / rows * row, strip.min(rows - row));
         let (y, h) = (y + 4 * row, (4 * n).min(h - 4 * row));

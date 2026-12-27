@@ -58,6 +58,9 @@ fn wasm(
         .filter(|p| p.extension().is_some_and(|e| e == "c"))
         .collect();
     sources.push(format!("{TESTS}/host/host.c").into());
+    // copies are templates
+    let copies = |p: &PathBuf| fs::read_to_string(p).unwrap().contains("\ntemplate <");
+    let (copies, sources): (Vec<_>, Vec<_>) = sources.into_iter().partition(copies);
     let (module, map) = (dir.join("module.wasm"), dir.join("module.map"));
     ok(Command::new("clang")
         .args([
@@ -77,6 +80,8 @@ fn wasm(
         .arg("-I")
         .arg(&out)
         .args(&sources)
+        .args(["-x", "c++"])
+        .args(&copies)
         .arg("-o")
         .arg(&module))
     .unwrap();
@@ -139,6 +144,36 @@ fn arith_o0() {
 #[test]
 fn mem() {
     diff("mem", &["mem.c"]);
+    let c =
+        fs::read_to_string(Path::new(env!("CARGO_TARGET_TMPDIR")).join("mem/out/f0000.c")).unwrap();
+    assert!(c.contains(" + -24, 4)"));
+}
+
+#[test]
+fn belt_queues() {
+    for target in ["wasm32", "wasm64"] {
+        let wasm = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("belts-{target}.wasm"));
+        ok(Command::new("clang++")
+            .arg(format!("--target={target}"))
+            .args([
+                "-O2",
+                "-matomics",
+                "-mbulk-memory",
+                "-msimd128",
+                "-nostdlib",
+                "-Wl,--no-entry,--export=test",
+                "-Isrc",
+                "tests/host/belts.cpp",
+                "-o",
+            ])
+            .arg(&wasm))
+        .unwrap();
+        ok(Command::new("node")
+            .arg("-e")
+            .arg("new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports.test()")
+            .arg(wasm))
+        .unwrap();
+    }
 }
 
 #[test]
@@ -328,12 +363,25 @@ fn profiled_inline_calls() {
 fn profiled_typed_leaf() {
     // calls.c also calls the same leaf through a volatile function pointer.
     // Hot, keeps_state has v8 as a scalar, though the functions it calls also use the upper half.
-    let c = profile_calls("calls", "leaf_caller", &["leaf_sum", "keeps_state"], &[]);
+    let c = profile_calls(
+        "calls",
+        "leaf_caller",
+        &["leaf_sum", "keeps_state", "partial"],
+        &[],
+    );
     let (_, rest) = c.split_once("always_inline)) u64 inline_leaf_").unwrap();
     let (entry, _) = rest.split_once('(').unwrap();
     assert!(c.contains(&format!("inline_leaf_{entry}(c, c->x[0], x1, v0)")));
     let public = format!("void f_{entry}(Ctx *c) {{ c->x[0] = leaf_{entry}(");
     assert_eq!(c.matches(&public).count(), 1);
+    let (_, rest) = c.split_once("always_inline)) void inline_leaf_").unwrap();
+    let (entry, _) = rest.split_once('(').unwrap();
+    let call = format!("inline_leaf_{entry}(c, x2);");
+    let site = c.lines().find(|l| l.contains(&call)).unwrap();
+    assert!(site.contains("PX(0)") && !site.contains("PX(2)"));
+    assert!(c.contains(&format!(
+        "void f_{entry}(Ctx *c) {{ leaf_{entry}(c, c->x[2]); }}"
+    )));
 }
 
 #[test]
@@ -381,6 +429,26 @@ fn calls() {
 #[test]
 fn frame() {
     diff("frame", &["frame.c"]);
+}
+
+#[test]
+fn restore() {
+    diff("restore", &["restore.c"]);
+    profiled("restore", &["pass", "relay", "observe"]);
+}
+
+#[test]
+fn leftovers() {
+    diff("leftovers", &["leftovers.c"]);
+    profiled(
+        "leftovers",
+        &[
+            "through_pointer",
+            "holds_results",
+            "after_flags",
+            "sets_flags",
+        ],
+    );
 }
 
 #[test]
@@ -588,7 +656,6 @@ fn rules() {
     };
     let (first, _) = build("first", &[]);
     let (moved, elf) = build("moved", &["-DMOVED"]);
-    // What a replacement reads of its caller's registers can show in the text of an edited function.
     for rule in ["replaced", "scan"] {
         let now = report(&files, &first).unwrap().left[rule].clone();
         assert_eq!(now, report(&files, &moved).unwrap().left[rule]);
@@ -597,8 +664,32 @@ fn rules() {
     }
     let mut alone = files.clone();
     alone.retain(|path, _| !path.starts_with("replaced/"));
+    alone.insert(
+        "upon/rule.toml".into(),
+        format!("needs = 'replaced'\n{}", files["replaced/rule.toml"]),
+    );
+    alone.insert(
+        "upon/replaced.cpp".into(),
+        files["replaced/replaced.cpp"].clone(),
+    );
     let left = report(&alone, &first).unwrap().left;
-    assert_eq!(left["scan"], "needs replaced");
+    assert_eq!([&left["scan"], &left["upon"]], ["needs replaced"; 2]);
+    // What a rule was written for does not depend on the others: only the lack of it is named, not another text.
+    let without = |off: &[&str]| {
+        let bundle = serde_json::to_vec(&("test", &files)).unwrap();
+        let rules = Optimizations::new(&bundle, &first).unwrap();
+        let rules = rules.without(off.iter().map(|&s| s.to_owned()).collect());
+        let (program, runtime) = (Program::parse(&first).unwrap(), BTreeSet::new());
+        translate(&program, &mut |_, _| Ok(()), false, &runtime, None, &rules)
+    };
+    let stats = without(&["scan"]).unwrap().optimizations;
+    assert!(stats.applied.iter().eq(["replaced"]) && stats.left.is_empty());
+    let stats = without(&["replaced", "prefetches", "typed-leaf-calls"])
+        .unwrap()
+        .optimizations;
+    assert_eq!(stats.left["scan"], "needs replaced");
+    let error = without(&["scan", "unknown"]).err().unwrap().to_string();
+    assert_eq!(error, "nothing can leave out unknown");
     for change in ["-DLIMIT=8", "-DSTEP=7"] {
         let (data, _) = build("changed", &[change]);
         let left = report(&files, &data).unwrap();
@@ -617,6 +708,238 @@ fn rules() {
         "{}",
         String::from_utf8_lossy(&got.stderr)
     );
+}
+
+// Two rules wrap one function, the first by name outside. A border calls border_crossed where a thread leaves the known
+// code, once it is on, also through a pointer, and stops a helper's copy there, whose stores all pass PUT. A checked load
+// is made again when border_written says so, one of a copy passes LOOK_MEM.
+#[test]
+fn border() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("border");
+    fs::create_dir_all(&dir).unwrap();
+    let elf = dir.join("border");
+    aarch64(&elf, &["-static-pie", "border.c"]);
+    let data = fs::read(&elf).unwrap();
+    let program = Program::parse(&data).unwrap();
+    let at = |name: &str| program.unique(name).unwrap();
+    let (outer, inner, look) = (at("outer"), at("inner"), at("look"));
+    let sides = format!(
+        "helper {inner:x} c\nhelper {outer:x}\ntick {inner:x} c\ntick {outer:x}\ntick {look:x}\nloads {look:x} 0\n\
+         helper {look:x}\nlooks {look:x} 0\nstores {inner:x} 4"
+    );
+    let mut files = BTreeMap::from(
+        [
+            ("executable", digest(&data)),
+            ("beside/border", sides),
+            (
+                "beside/rule.toml",
+                r#"replace = "beside.cpp"
+                border = "border"
+                functions = { outer = "" }
+                edit = [{ function = "outer", at = 0, insert = "x0 = c->x[0] += 0x1000u; " }]"#
+                    .into(),
+            ),
+            ("beside/beside.cpp", include_str!("guest/border.cpp").into()),
+            (
+                "again/rule.toml",
+                r#"replace = "again.cpp"
+                functions = { outer = "" }"#
+                    .into(),
+            ),
+            (
+                "again/again.cpp",
+                r#"#include "rt.h"
+                void wrap_outer(Ctx *c, Fn *f) { f(c); c->x[0] *= 2; }"#
+                    .into(),
+            ),
+        ]
+        .map(|(path, text)| (path.to_owned(), text)),
+    );
+    let rules = |files: &BTreeMap<String, String>| {
+        let bundle = serde_json::to_vec(&("test", files)).unwrap();
+        Optimizations::new(&bundle, &data).unwrap()
+    };
+    let mut unnamed = files.clone();
+    unnamed.remove("executable");
+    let runtime = BTreeSet::new();
+    let left = |files: &BTreeMap<String, String>| {
+        let stats = translate(
+            &program,
+            &mut |_, _| Ok(()),
+            false,
+            &runtime,
+            None,
+            &rules(files),
+        );
+        stats.unwrap().optimizations.left
+    };
+    let now = left(&unnamed)["again"].clone();
+    for rule in ["again", "beside"] {
+        for files in [&mut files, &mut unnamed] {
+            let toml = files.get_mut(&format!("{rule}/rule.toml")).unwrap();
+            *toml = toml.replace("outer = \"\"", now.strip_prefix("now ").unwrap());
+        }
+    }
+    assert_eq!(
+        left(&unnamed)["beside"],
+        "its border is that of another executable"
+    );
+    let got = wasm(&elf, &dir, &runtime, None, &rules(&files));
+    assert_eq!(
+        String::from_utf8_lossy(&got.stdout),
+        "before 0000000000000001\nwithin 0000020200202226\nbeyond 0000040200224230\npointer 0000000000000008\nagain 0000060200206226\nwritten 0000000000000009\n",
+        "{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+}
+
+// Lists updated by a helper beside the lists before them: a walk leaves what it leaves without the helper.
+#[test]
+fn beside() {
+    let read = |path: &str| fs::read_to_string(path).unwrap();
+    let rule = "optimizations/2.1.25/units-beside-machines";
+    let mut units = read(&format!("{rule}/units.cpp"));
+    let toml = read(&format!("{rule}/rule.toml"));
+    let named = |part: &str| {
+        let line = toml.lines().find(|l| l.contains(part)).unwrap();
+        line.split(" = ").next().unwrap().to_owned()
+    };
+    let (walk, list) = (named("15EntityOrderListI"), named("CircularBufferIdE"));
+    for (from, to) in [
+        (format!("wrap_{walk}"), "wrap_walk"),
+        (format!("wrap_{list}"), "wrap_list"),
+        (format!("@{walk}"), "ENTITY"),
+        ("@_ZN4Unit6updateEv".into(), "ENTITY"),
+        ("#include \"rt.h\"".into(), ""),
+        ("COPIES".into(), "#include \"updates.h\""),
+        ("CASES".into(), "case FOUND: return call<FOUND>;"),
+    ] {
+        assert!(units.contains(&from), "{from}");
+        units = units.replace(&from, to);
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("beside");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("units.cpp"), units).unwrap();
+    let rule = toml.parse::<toml::Table>().unwrap();
+    let edits = rule["edit"].as_array().unwrap();
+    let begin = |k, head: &str, count: &str| {
+        let text = |i: usize| edits[i]["insert"].as_str().unwrap();
+        format!("{}n = 0; {};", text(k), text(k + 1))
+            .replace(head, "head")
+            .replace("x8", "node")
+            .replace(count, "n")
+    };
+    let nests = begin(0, "x24", "x25").replace("nests_begun", "begun");
+    let units = begin(2, "x22", "x23").replace("units_begun", "begun");
+    assert_eq!(nests, units);
+    fs::write(dir.join("begin.h"), nests).unwrap();
+    // every look at a word the threads share takes its time now and then
+    let mut beside = read("src/beside.h");
+    for part in [
+        "u32 read(u32 &word) { ",
+        "void write(u32 &word, u32 value) { ",
+    ] {
+        assert!(beside.contains(part), "{part}");
+        beside = beside.replace(part, &format!("{part}pace(); "));
+    }
+    // and the helper is back soon after its work was taken back
+    let rest = ("REST = 64;", "REST = 1;");
+    assert!(beside.contains(rest.0));
+    fs::write(dir.join("beside.h"), beside.replace(rest.0, rest.1)).unwrap();
+    let js = dir.join("beside.js");
+    ok(
+        Command::new("../../third_party/emsdk/upstream/emscripten/em++")
+            .args([
+                "-O2",
+                "-m64",
+                "-pthread",
+                "-msimd128",
+                "-mtail-call",
+                "-mnontrapping-fptoint",
+            ])
+            .args([
+                "-fno-strict-aliasing",
+                "-Werror=parentheses",
+                "-Wno-unused-function",
+                "-DLONGEST=2000000",
+            ])
+            .args([
+                "-sPROXY_TO_PTHREAD",
+                "-sPTHREAD_POOL_SIZE=4",
+                "-sENVIRONMENT=node",
+                "-sMALLOC=mimalloc",
+            ])
+            .args(["-sINITIAL_MEMORY=256MB", "-sEXIT_RUNTIME"])
+            .arg("-I")
+            .arg(&dir)
+            .args(["-Isrc", "-Itests/host", "tests/host/beside.cpp", "-o"])
+            .arg(&js),
+    )
+    .unwrap();
+    for seed in ["1", "2"] {
+        let run =
+            |cores: &str| ok(Command::new("node").arg(&js).args([cores, seed, "2000"])).unwrap();
+        let (alone, beside) = (run("1"), run("4"));
+        assert_eq!(
+            first_difference(&alone.stdout, &beside.stdout),
+            None,
+            "seed {seed}"
+        );
+        let met: Vec<u64> = String::from_utf8_lossy(&beside.stderr)
+            .split_whitespace()
+            .filter_map(|w| w.parse().ok())
+            .collect();
+        assert!(met.iter().all(|n| *n > 50), "whole, partly, none {met:?}");
+    }
+}
+
+// Rules that wrap the same function each call the next, in the order of their names.
+#[test]
+fn wraps() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wraps");
+    fs::create_dir_all(&dir).unwrap();
+    let elf = dir.join("wraps");
+    aarch64(&elf, &["-static-pie", "rules.c"]);
+    let data = fs::read(&elf).unwrap();
+    let toml =
+        |digest: &str| format!("replace = \"wrap.cpp\"\nfunctions = {{ finish = \"{digest}\" }}");
+    let rules = |digest: &str| {
+        let one =
+            "u32 first; void wrap_finish(Ctx *c, Fn *f) { first = 1; c->x[0] += 0x100; f(c); }";
+        let two = "__attribute__((weak)) u32 first; void wrap_finish(Ctx *c, Fn *f) { c->x[0] += first ? 0x200 : 0x400; f(c); }";
+        let code = |code: &str| format!("#include \"rt.h\"\n{code}\n");
+        let files = [
+            ("one/rule.toml", toml(digest)),
+            ("one/wrap.cpp", code(one)),
+            ("two/rule.toml", toml(digest)),
+            ("two/wrap.cpp", code(two)),
+        ];
+        let bundle = serde_json::to_vec(&("test", BTreeMap::from(files))).unwrap();
+        Optimizations::new(&bundle, &data).unwrap()
+    };
+    let program = Program::parse(&data).unwrap();
+    let mut none = |_: &str, _: &[u8]| Ok(());
+    let stats = translate(
+        &program,
+        &mut none,
+        false,
+        &BTreeSet::new(),
+        None,
+        &rules(""),
+    )
+    .unwrap();
+    let digest = stats.optimizations.left["one"].rsplit('"').nth(1).unwrap();
+    let scan = |rules: &Optimizations| {
+        let got = wasm(&elf, &dir, &BTreeSet::new(), None, rules).stdout;
+        let got = String::from_utf8(got).unwrap();
+        let scan = got.lines().find_map(|l| l.strip_prefix("scan "));
+        u64::from_str_radix(scan.expect("a line of scan"), 16).unwrap()
+    };
+    let plain = scan(&Optimizations::default());
+    assert_eq!(scan(&rules(digest)), plain + 0x300);
+    let without = |name: &str| scan(&rules(digest).without([name.to_owned()].into()));
+    assert_eq!(without("two"), plain + 0x100);
+    assert_eq!(without("one"), plain + 0x400);
 }
 
 // A replacement gets the text of a function with its stores and calls renamed, if each change is found as often as it says.

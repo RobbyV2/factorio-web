@@ -1,0 +1,9 @@
+# A spare refresh can show the camera half a step ahead. A sudden stop can leave that picture ahead until the next tick.
+tags = ["tested-by-planted-mistakes", "drawing", "webgpu-only", "unsafe-relaxed", "differs-in-camera-motion"]
+replace = "camera.cpp"
+
+[functions]
+_ZN12GameRenderer6renderEv = "8f0fef2600c4bbfe304dbaa648e0236bddf207998a43f6938e46de1434792b83"
+_ZN12GameRenderer7prepareERK16RenderParameters = "18976b34729eb7241dcd7ddfc7ce4c0e31396317f828279f2942a276096a4fbc"
+_ZN16RenderParameters10setSurfaceEPK7Surface = "49b243c64eee3490a8d71f817adbde41b59f3f674c04ffc8110615b674087204"
+_ZN16RenderParameters26updateCornersAndPixelShiftEv = "4921e2d3e529c43e981549fa31d6ac6148e3b1750593d0e86600a5677cb2ad9c"

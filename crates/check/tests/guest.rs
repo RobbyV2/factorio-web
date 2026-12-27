@@ -95,6 +95,23 @@ impl Guest {
 }
 
 #[test]
+fn reports_every_rejected_body() {
+    let guest = Guest::new("all_bad", &["rules.c"], false, |_| Optimizations::default());
+    let path = guest.out.join("f0000.c");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        text.replace("\n}\n#undef RA", "\nunknown = 1;\n}\n#undef RA"),
+    )
+    .unwrap();
+    let program = Program::parse(&guest.data).unwrap();
+    let report = check::run(&program, &guest.out, &[]).unwrap();
+    assert!(report.functions > 0);
+    assert_eq!(report.rejected.len(), report.functions);
+    assert_eq!(report.rows, 1);
+}
+
+#[test]
 fn accepts_translated_programs() {
     let programs: [(&str, &[&str]); 11] = [
         ("arith", &["arith.c"]),
@@ -120,9 +137,78 @@ fn accepts_translated_programs() {
     });
 }
 
-// Of the registers that nothing has set, those that something depends on are listed and no others.
 #[test]
-fn follows_unset_registers() {
+fn checks_both_guards_for_a_repeated_virtual_call() {
+    let guest = Guest::new("twice", &["vtable.c", "-O0", "-static-pie"], false, |_| {
+        Optimizations::default()
+    });
+    let program = Program::parse(&guest.data).unwrap();
+    let entry = |name: &str| *program.names[name].first().unwrap();
+    let (caller, child) = (entry("twice"), entry("body"));
+    let profile = format!(
+        r#"{{"nodes":[
+        {{"id":1,"callFrame":{{"functionName":"f_{caller:x}","url":"wasm://game"}},"hitCount":0,"children":[2]}},
+        {{"id":2,"callFrame":{{"functionName":"__wrap_guest_call","url":"wasm://game"}},"hitCount":0,"children":[3]}},
+        {{"id":3,"callFrame":{{"functionName":"f_{child:x}","url":"wasm://game"}},"hitCount":40}}
+    ]}}"#
+    );
+    let dir = guest.out.parent().unwrap();
+    fs::write(dir.join("test.cpuprofile"), profile).unwrap();
+    translate_into(
+        &program,
+        &guest.out,
+        false,
+        &BTreeSet::new(),
+        Some(dir),
+        &Optimizations::default(),
+    )
+    .unwrap();
+    assert_eq!(guest.rejected(), []);
+    let file = guest.out.join("f0000.c");
+    let text = fs::read_to_string(&file).unwrap();
+    let target = entry("adjust");
+    let guard = format!(
+        "t_ == {:#x}, 1)) f_{target:x}(c); else guest_call(c, t_);",
+        0x100_0000 + target
+    );
+    assert_eq!(text.matches(&guard).count(), 2);
+    for (at, _) in text.match_indices(&guard) {
+        let mut wrong = text.clone();
+        wrong.insert(at + "t_ == 0x".len(), '1');
+        fs::write(&file, wrong).unwrap();
+        assert_ne!(guest.rejected(), []);
+    }
+}
+
+#[test]
+fn restores_before_pointer_tail() {
+    for hot in [false, true] {
+        let guest = Guest::new("restore", &["-static-pie", "restore.c"], hot, |_| {
+            Optimizations::default()
+        });
+        assert_eq!(guest.rejected(), []);
+        let file = guest.out.join("f0000.c");
+        let text = fs::read_to_string(&file).unwrap();
+        let program = Program::parse(&guest.data).unwrap();
+        let relay = format!("f_{:x}", program.names["relay"].first().unwrap());
+        let head = format!("void {relay}(Ctx *c) {{");
+        for (from, to) in [
+            ("entry_x21 = c->x[21]", "entry_x21 = c->x[20]"),
+            ("entry_v8 = c->v[8][0]", "entry_v8 = c->v[8][1]"),
+            ("x21 = entry_x21;", "x21 = 0;"),
+            ("v8 = (v128){entry_v8};", "v8 = (v128){0};"),
+        ] {
+            fs::write(&file, edited(&text, &head, from, to)).unwrap();
+            assert!(
+                guest.rejected().iter().any(|(name, _)| name == &relay),
+                "{to}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_unpublished_reads() {
     let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unset.c");
     let here = format!("-I{GUEST}");
     let guest = Guest::new("unset", &[&here, source], false, |_| {
@@ -130,22 +216,50 @@ fn follows_unset_registers() {
     });
     assert_eq!(guest.rejected(), []);
     let program = Program::parse(&guest.data).unwrap();
+    let file = guest.out.join("f0000.c");
+    let text = fs::read_to_string(&file).unwrap();
+    let body = program.names["d_stored"].first().unwrap();
+    let bad = edited(
+        &text,
+        &format!("void f_{body:x}(Ctx *c) {{"),
+        "x21 = c->x[21]",
+        "x21 = 0",
+    );
+    fs::write(file, bad).unwrap();
     let report = check::run(&program, &guest.out, &[]).unwrap();
-    let names = |prefix: &str| -> BTreeSet<String> {
-        let named = program.names.iter().filter(|n| n.0.starts_with(prefix));
-        named
-            .map(|(n, at)| format!("{n} {:x}", at.first().unwrap()))
-            .collect()
-    };
-    let name = |a: u64| {
-        let start = program.symbols.range(..=a).next_back().unwrap().0;
-        let named = program.names.iter().find(|n| n.1.contains(start));
-        format!("{} {start:x}", named.unwrap().0)
-    };
-    let listed: BTreeSet<String> = report.unset.iter().map(|u| name(u.1)).collect();
-    assert_eq!(listed, names("d_"), "{:?}", report.unset);
-    let idle: BTreeSet<String> = report.idle.iter().map(|u| name(u.1)).collect();
-    assert!(names("i_").is_subset(&idle), "{idle:?}");
+    assert!(
+        report
+            .stale
+            .iter()
+            .any(|(name, _, m)| name == &format!("f_{body:x}") && m.contains("x21"))
+    );
+    assert!(!report.rejected.is_empty());
+}
+
+#[test]
+fn checks_leaf_passthrough() {
+    let guest = Guest::new("leaf_passthrough", &["leftovers.c"], false, |_| {
+        Optimizations::default()
+    });
+    let program = Program::parse(&guest.data).unwrap();
+    let name = |symbol: &str| format!("{:x}", program.names[symbol].first().unwrap());
+    let file = guest.out.join("f0000.c");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(&format!("extern u64 leaf_{}(", name("holds_results"))));
+    assert_eq!(guest.rejected(), []);
+    for symbol in ["typed_entry", "through_pointer"] {
+        let caller = format!("f_{}", name(symbol));
+        let header = format!("void {caller}(Ctx *c) {{");
+        for drop in ["PX(1), ", ", PV(0)", ", PV(1)", ", PV(2)"] {
+            fs::write(&file, edited(&text, &header, drop, "")).unwrap();
+            let report = check::run(&program, &guest.out, &[]).unwrap();
+            assert!(
+                report.stale.iter().any(|(f, _, _)| *f == caller),
+                "{symbol} without {drop}"
+            );
+            assert!(report.rejected.iter().any(|(f, _)| *f == caller));
+        }
+    }
 }
 
 // A save left out though something else is stored there, and a register that comes back from a second copy while its local
@@ -357,6 +471,56 @@ fn rejects_wrong_switches() {
 }
 
 // A block written by hand is the text of a rule's edit at the place the rule names, or an error.
+#[test]
+fn checks_inserted_reload() {
+    let args = ["-static-pie", "-Wl,-e,stub_add3", "stub.c"];
+    let load = "GX(1);\n";
+    let guest = Guest::new("reload", &args, false, |data| {
+        let rule = |digest: &str| {
+            let toml = format!(
+                "edit = [{{ at = 4, before = true, insert = {load:?} }}]\n[functions]\n{digest}"
+            );
+            let files = BTreeMap::from([("test/rule.toml", toml)]);
+            Optimizations::new(&serde_json::to_vec(&("test", files)).unwrap(), data).unwrap()
+        };
+        let program = Program::parse(data).unwrap();
+        let first = rule("stub_add3 = \"\"");
+        let mut drop = |_: &str, _: &[u8]| Ok(());
+        let stats = translate(&program, &mut drop, false, &BTreeSet::new(), None, &first).unwrap();
+        rule(
+            stats.optimizations.left["test"]
+                .strip_prefix("now ")
+                .unwrap(),
+        )
+    });
+    let p = Program::parse(&guest.data).unwrap();
+    let check = || check::run(&p, &guest.out, &guest.inserts);
+    let clean = check().unwrap();
+    assert!(clean.together && clean.rejected.is_empty(), "{clean}");
+    let entry = p.unique("stub_add3").unwrap();
+    let file = guest.out.join("f0000.c");
+    let text = fs::read_to_string(&file).unwrap();
+    let (start, rest) = text.split_once(load).unwrap();
+    let (line, rest) = rest.split_once('\n').unwrap();
+    fs::write(&file, text.replacen(load, "", 1)).unwrap();
+    assert!(check().is_err());
+    let wrong = [
+        text.replacen(load, "GX(0);\n", 1),
+        text.replacen(load, "GX(31);\n", 1),
+        format!("{start}{line}\n{load}{rest}"),
+    ];
+    for changed in wrong {
+        fs::write(&file, changed).unwrap();
+        assert!(
+            check()
+                .unwrap()
+                .rejected
+                .iter()
+                .any(|(name, _)| name == &format!("f_{entry:x}"))
+        );
+    }
+}
+
 #[test]
 fn takes_only_the_edits_of_rules() {
     let block = "{\n  u64 q_ = 0;\n  if (q_) goto L+14;\n}\n";

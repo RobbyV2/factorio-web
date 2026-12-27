@@ -1,4 +1,4 @@
-tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work"]
 replace = "marks.cpp"
 
 [functions]
@@ -6,7 +6,7 @@ _ZN19TurretTargetManager6finishEv = "58a35123e7aacbb00457fe0850c48c07676f8dd617d
 _ZN6Turret3dieE7ForceIDP6Entity2IDI10DamageTypehE = "f4a5adaad73ab8068818d75ed04ba6687036b4b27faf8023da27ea84ee25423b"
 _ZN6Turret9onDestroyEv = "b1a08e8335a1dbd5965b6e1bc3a27b7893ee02f71e44d722237310d83eda22a6"
 _ZN6TurretD2Ev = "fb4e507af4344f0393f1f738c8ee5ba16d488eec294424a136bcf43891a2e1fc"
-_ZN15EntityWithOwner8setForceE7ForceID = "a6bbdaf475686ccd29da2357a80e8266695e1424b74351f62098332951bb946f"
+_ZN15EntityWithOwner8setForceE7ForceID = "efa615d715149da78a937ccfb1a7a216c1aadff9ed466e5a13b839f3ea81529a"
 _ZNK16GunSpeedModifier11applyEffectER9ForceDataP6Playerb9NamedBoolI19NotifyNewRecipesTagE = "683727b9af78407f9c74178f6d659e6e9fbec2de522d90a61d85f7d581f8aecb"
 _ZNK16GunSpeedModifier13reverseEffectER9ForceData = "fe20e3100b7f8dd1f381945cabe04f7190e88cb27b288fd667d566a1d25edaea"
 lua_pcallk = "a07b2f9bc36878e98e6cb55ff9bba6cb87d0d1379660774ae843f4e89d6e296a"

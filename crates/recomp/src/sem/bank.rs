@@ -6,9 +6,6 @@ use SizeCode::X;
 // Ctx nor the stack frame has to carry them across a call. x29 stays: the unwinder computes frame addresses from it.
 pub(crate) const BANK: u64 = 0x1ff8_0000 | 0xff00 << 32;
 
-// x9-x18 and v16-v31, to which the AAPCS64 gives no meaning at entry
-pub(super) const STRAY: u64 = 0x7fe00 | 0xffff_0000 << 32;
-
 const NONE: i32 = i32::MIN;
 
 // BANK registers a function reads before writing them, and those it returns changed
@@ -204,6 +201,7 @@ pub(super) struct Step {
 pub(super) struct Bank {
     // by site, the operands that only save a register or load it back
     pub elided: BTreeMap<usize, u8>,
+    pub restored: BTreeMap<usize, u64>,
     // jumps out with the frame in place: a longjmp, an unwinder's last step or another part of the function
     pub transfers: BTreeSet<usize>,
     // every site a path reaches that leaves by a jump
@@ -288,7 +286,7 @@ pub(super) fn saves(
     let states = solve(&solve(&[]));
     let mut bank = Bank::default();
     let (mut sites, mut slots, mut others) = (Vec::new(), BTreeMap::new(), Vec::new());
-    let (mut mixed, mut whole) = (0, true);
+    let (mut mixed, mut used_after, mut whole) = (0, 0, true);
     // registers a return may leave changed: known, not known, and those a return may also leave unchanged
     let (mut written, mut unknown, mut partly) = (0, false, 0);
     // what this function's own caller has to pass for the functions it calls
@@ -311,7 +309,7 @@ pub(super) fn saves(
         walk(&mut s, step, &mut |operand, own, at, size| {
             if let Some(n) = own {
                 saving |= 1 << n;
-                sites.push((k, operand, n));
+                sites.push((k, operand, n, stores));
                 if *slots.entry(at).or_insert(n) != n {
                     mixed |= 1 << n | 1 << slots[&at];
                 }
@@ -327,16 +325,10 @@ pub(super) fn saves(
             let known = states[t].is_some_and(|mut next| !next.meet(&s));
             assert!(known, "a frame state is missing at site {t}");
         }
-        // Once a register is saved its old value means nothing to compiled code. The compiler may still name it where
-        // the result does not depend on it. Assembly means what it names.
         asked |= step.passed & before.may;
         // what is read after it is restored has to be restored
-        mixed |= (step.passed | step.used & !saving) & before.back;
-        let read = step.used & !saving & before.may;
-        let saved = |n: &u64| before.saved[slot(*n)] != NONE;
-        let kept = bits(read).filter(|n| entered == Entered::Function && saved(n));
-        let kept = kept.fold(0, |m, n| m | 1 << n);
-        bank.contract.reads |= read & !kept;
+        used_after |= (step.passed | step.used & !saving) & before.back;
+        bank.contract.reads |= step.used & !saving & before.may;
         if step.exit == Exit::Tail {
             bank.exits.push(k);
         }
@@ -365,9 +357,6 @@ pub(super) fn saves(
         }
     }
     if entered == Entered::Function {
-        // what a function saves is not an argument
-        bank.contract.reads &= !slots.values().fold(0, |m, n| m | 1 << n);
-        // nor does it have to be shown to restore what it does not write
         bank.contract.changes &= written;
         if unknown {
             (bank.contract.changes, partly) = (written, written);
@@ -378,9 +367,14 @@ pub(super) fn saves(
     // what a caller takes back from Ctx it has to put there, unless every way through writes it and none brings the old
     // value back
     bank.contract.reads |= bank.contract.changes & (partly | door) | asked;
-    for (k, operand, n) in sites {
-        if whole && mixed >> n & 1 == 0 {
+    for (k, operand, n, store) in sites {
+        if whole && (mixed | used_after) >> n & 1 == 0 {
             *bank.elided.entry(k).or_default() |= 1u8 << operand;
+        } else {
+            bank.contract.reads |= 1 << n;
+            if !store && entered != Entered::Part && (used_after & !mixed) >> n & 1 != 0 {
+                *bank.restored.entry(k).or_default() |= 1 << n;
+            }
         }
     }
     bank

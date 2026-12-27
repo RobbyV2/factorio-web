@@ -1,6 +1,13 @@
 addToLibrary({
   sdl_first_frame__proxy: 'async',
   sdl_first_frame: () => Module.onFirstFrame?.(),
+  sdl_await_frame__proxy: 'async',
+  sdl_await_frame__sig: 'vpp',
+  sdl_await_frame: (callback, window) => {
+    // Firefox runs a few frames of a hidden page.
+    const frame = () => document.hidden ? requestAnimationFrame(frame) : {{{ makeDynCall('vp', 'callback') }}}(window);
+    requestAnimationFrame(frame);
+  },
   sdl_user_gesture__proxy: 'sync',
   sdl_user_gesture: () => navigator.userActivation.isActive,
   // SDL owns the text. The EditContext holds only a composition.

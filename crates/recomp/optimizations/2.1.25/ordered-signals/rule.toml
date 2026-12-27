@@ -1,0 +1,7 @@
+replace = "signals.cpp"
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "fewer-instructions"]
+
+[functions]
+_ZN7FlatMapI17OptimizedSignalIDiSt4lessIvEE25private_emplace_hint_implIRKS0_JiEEESt4pairIN9__gnu_cxx17__normal_iteratorIP4PairIS0_iESt6vectorISB_SaISB_EEEEbESG_OT_DpOT0_ = "e9210bf0b643d4c642dfe52b7f2c4ca1d200c06a59144e4bc28800982826d4c2"
+_ZNSt6vectorI4PairI17OptimizedSignalIDiESaIS2_EE14_M_emplace_auxIJRKS1_iEEEN9__gnu_cxx17__normal_iteratorIPS2_S4_EENS9_IPKS2_S4_EEDpOT_ = "581de0fe43c54dd36be531cd78dec283c630029961991a0ae1616ccb00215661"
+_ZN35ArithmeticCombinatorControlBehavior13computeOutputER13SignalMapping = "41bba45440f4ec94032fad2b83751243db1aad18b095c0697ef416049b377e40"

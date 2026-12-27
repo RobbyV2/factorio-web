@@ -1,0 +1,6 @@
+replace = "search.cpp"
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "fewer-instructions", "done-at-build-time"]
+[functions]
+_ZN23LogisticCellSearchLogic14findCellNearbyEP15LogisticNetworkRK11MapPosition17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjE8OptionalIS2_18OptionalEmptyValueIS2_EE = "fe7c2f2c57b2c4320f0b921b53c5ad331b067e9ad088fcd36589803c8522ef15"
+_ZNK12LogisticCell10canStationE17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjE = "ddc5805479484de8677701d5c7fd79f630327fd3a88952316278f9f95661acb0"
+_ZNK12LogisticCell15hasFreeSpaceForE17IDWithCountSimpleI13IDWithQualityI2IDI13ItemPrototypetEEjEb = "b17f4cc660c3e6601e552b0b03da43bdb77146636dcbae61540db8d76881dd89"

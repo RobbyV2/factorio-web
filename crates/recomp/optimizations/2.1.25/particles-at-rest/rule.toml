@@ -1,8 +1,8 @@
 # Tested, not proven.
 tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
 [functions]
-_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE = "3c2fa017def83bd771356c7ba95083a594c01c27d853f775507fc474aa7c6cb3"
-_ZN8Particle6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE = "ecaef550711842e7af6c52158221e6e592f7443eb722f1b39bee6d340df62906"
+_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE = "3cf1f182c4b6983e619e5f0a71f24a906be1db0884576ea61105b179cf043a3c"
+_ZN8Particle6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE = "9c9d74c11bd5864ab948e5a2f9bbabd3c2417e765ab17c892ecf22d4456c1063"
 
 [[edit]]
 function = "_ZN13ParticleChunk6updateER7SurfaceR15ParticleSurface9NamedBoolI15IsSImulationTagE"

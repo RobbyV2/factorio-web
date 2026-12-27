@@ -32,7 +32,6 @@ structure Row where
   slot : Mask
   kept : Mask
   old : Mask
-  unset : Mask
   base : Nat
   made : Nat
   low : Nat
@@ -54,8 +53,7 @@ structure Contract where
   args : Mask
   ret : Mask
   keeps : Mask
-  unset : Mask
-  undef : Nat
+  fresh : Mask
   saves : Nat
   part : Nat
   lands : Nat
@@ -69,24 +67,24 @@ structure Table where
 -- Row 0 is no row. As a callee, contract 0 is whatever a register points to.
 def nowhere : Nat := 0
 def savedRegs : Mask := 0xff00bff80000#128
--- x19-x28 and the low halves of v8-v15: a function that sets one keeps it in a local over its calls. No call, return or
--- landing pad carries them in Ctx, but between functions whose contracts say so.
+-- A function keeps x19-x28 and the low halves of v8-v15 in locals across calls.
 def bankRegs : Mask := 0xff001ff80000#128
 -- What outside code leaves in Ctx as it found it: x29 and sp.
 def carriedRegs : Mask := savedRegs &&& ~~~bankRegs
-def argumentRegs : Mask := 0xff000000ffe00001ff#128
+-- The low halves of x0-x7 are also tracked separately.
+def halves : Mask := 0x3fc00000000000000000000000000000#128
+def argumentRegs : Mask := halves ||| 0xffff00ffffff00ffe007ffff#128
+def resumedRegs : Mask := halves ||| 0xffff00ffffff00ffa007ffff#128
 -- What the unwinder sets at a landing pad, and longjmp where setjmp returned: x0, x1 and savedRegs.
 def restoredRegs : Mask := 0xff00bff80003#128
-def resultRegs : Mask := 0xf0000000fa0000003#128
--- resultRegs and the other argument registers. AAPCS64 leaves those unset after a call, and a caller may pass on what is in
--- them, in place of arguments the next callee does not have.
-def passedRegs : Mask := 0xff000000ffa00001ff#128
+-- A caller may pass these slots on unchanged after an indirect call.
+def passedRegs : Mask := 0xc000000000000f0000000fa0000003#128
+-- What a call may change and Ctx carries.
+def scratchRegs : Mask := halves ||| 0xffffffffffff00ff4007ffff#128
 -- What outside code finds that an exception has reached: restoredRegs, but for bankRegs.
 def shownRegs : Mask := restoredRegs &&& ~~~bankRegs
 -- Not registers: what an activation's setjmp calls saved. They stay with the activation.
 def frameRegs : Mask := 0xc0000000000000000000000000000000#128
--- What AAPCS64 lets a call change. Only these are ever unset.
-def volatileRegs : Mask := ~~~(savedRegs ||| frameRegs)
 
 -- What an instruction or statement does: register values, memory, whether a branch is taken, and an address.
 structure Deed (V B : Type) where
@@ -129,7 +127,7 @@ def Omits (r : Row) (p x : Int) : Prop :=
   ∃ o j, Moves r o j ∧ has r.writes j = false ∧ has r.names j = false ∧ p + o ≤ x ∧ x < p + o + 8
 
 -- Each C statement computes its instruction, provided it names only registers the instruction reads and assigns only
--- registers the instruction writes: the same branch and address, the same value for each register it assigns, and the
+-- registers the instruction writes: the same branch and address, the same value for each ordinary assignment (entry copies are checked separately), and the
 -- same memory but for the bytes that `Omits` names. It need not compute what it leaves out, such as flags nothing tests,
 -- and may count on what is known of the registers.
 def Faithful (t : Table) (w : World V B I) : Prop :=
@@ -141,7 +139,7 @@ def Faithful (t : Table) (w : World V B I) : Prop :=
       let a := w.arm k (w.pick r.reads f) m i
       let p := w.place k (w.pick r.reads f) m i
       c.taken = a.taken ∧ c.goes = a.goes ∧ (∀ x, ¬ Omits r p x → c.mem x = a.mem x) ∧
-        ∀ j, has r.sets j = true → c.regs j = a.regs j
+        ∀ j, has r.sets j = true → has (r.direct &&& bankRegs) j = false → c.regs j = a.regs j
 
 def inMemory (a : Int) : Prop := 0 ≤ a ∧ a < 18446744073709551616
 
@@ -165,12 +163,13 @@ def Placed (t : Table) (w : World V B I) : Prop :=
 
 -- What the environment does next. `go`: the input of an instruction and where other threads have stored since the last one.
 -- Otherwise outside code returns, calls or throws with the memory and registers it leaves, and shows `says` to the world,
--- such as a system call. `junk` is what the Arm code finds in the registers of which AAPCS64 says nothing there.
+-- such as a system call. The registers are all of those a call may change, also the ones of which AAPCS64 says nothing:
+-- what a C library leaves in them is its own affair, and the same for both programs here.
 inductive Input (V B I W : Type) where
   | go (i : I) (others : Int → Prop)
-  | ret (m : Int → B) (stores : Int → Prop) (says : W) (v junk : Nat → V)
-  | call (m : Int → B) (stores : Int → Prop) (says : W) (address : Nat) (v junk : Nat → V)
-  | throw (m : Int → B) (stores : Int → Prop) (says : W) (address : Nat) (v junk : Nat → V)
+  | ret (m : Int → B) (stores : Int → Prop) (says : W) (v : Nat → V)
+  | call (m : Int → B) (stores : Int → Prop) (says : W) (address : Nat) (v : Nat → V)
+  | throw (m : Int → B) (stores : Int → Prop) (says : W) (address : Nat) (v : Nat → V)
   | stop
 
 -- `brings`: what longjmp has loaded, if outside code jumped and not the program itself.
@@ -201,27 +200,23 @@ inductive Site where
   | row (k : Nat)
   | outside (callee : Nat)
 
--- A call to return to: where it was made and the registers or locals then, and `own` and `void` of the function.
+-- A call to return to: where it was made and the registers or locals then, and `own` of the function.
 structure Frame (V : Type) where
   site : Site
   regs : Nat → V
-  loose : Bool
   own : Nat → Bool
-  void : Nat → Bool
+  initial : Nat → V
 
--- `loose`: the running activation was entered through a pointer, so its caller finds all but the results unset.
--- `own`: the registers that still or again hold what they did at the entry. `void`: those unset, which is what AAPCS64 leaves
--- so and what `Contract.unset` and `Row.unset` call so, even if a caller or callee has set them.
--- `saves`: bankRegs saved in memory, by address.
+-- `own`: the registers that still or again hold what they did at the entry. `saves`: bankRegs saved in memory, by address.
 structure Arm (V B : Type) where
   mode : Mode V
   regs : Nat → V
-  loose : Bool
   mem : Int → B
   stack : List (Frame V)
   own : Nat → Bool
-  void : Nat → Bool
   saves : Int → Option V
+  -- Ghost state for the frame invariant.
+  initial : Nat → V
 
 structure Emitted (V B : Type) where
   mode : Mode V
@@ -229,6 +224,8 @@ structure Emitted (V B : Type) where
   slots : Nat → V
   mem : Int → B
   stack : List (Frame V)
+  -- Immutable copies of entry slots.
+  initial : Nat → V
 
 -- What the theorem assumes never happens in the original program.
 inductive Breach where
@@ -254,7 +251,7 @@ inductive Breach where
   | returned
   -- a call or jump goes where no function is
   | unknown
-  -- an instruction at which the emitted program stops
+  -- an instruction the translator does not implement
   | stopped
   -- the code before a statement has not left in the registers what is known of them
   | mistaken
@@ -269,17 +266,8 @@ inductive Out (S V B W : Type) where
   | halt (h : Halt)
   | bad
 
--- Other contents of what is indeterminate: of the unset registers an instruction reads and those outside code is shown, and
--- of the bytes of a save that the emitted program leaves out.
-structure Junk (V B : Type) where
-  read : Nat → V
-  shown : Nat → V
-  bytes : Int → B
-
--- The registers as they are found: with v, anything may be in those nobody has set.
-def lax (v : Option (Nat → V)) (void : Nat → Bool) (regs : Nat → V) : Nat → V := match v with
-  | none => regs
-  | some v => fun j => if void j = true then v j else regs j
+-- Other contents of what is indeterminate: the bytes of the saves that the emitted program leaves out.
+abbrev Junk (B : Type) := Int → B
 
 def World.note (w : World V B I) (spot : Spot) (says : Option W) (m : Int → B) : Event V B W :=
   ⟨⟨spot, says⟩, m, fun _ => w.zero⟩
@@ -308,7 +296,7 @@ def vow (t : Table) (g : Nat) : Mask := match t.contracts[g]? with
 -- What a function restores for a call: all that AAPCS64 says, but for the registers its contract admits it breaks. Behind
 -- a pointer (contract 0) that is none.
 def owed (t : Table) : Site → Mask
-  | .outside _ => savedRegs
+  | .outside _ => carriedRegs
   | .row k => match t.rows[k]? with
     | none => savedRegs
     | some r => match t.contracts[r.callee]? with
@@ -324,14 +312,6 @@ def FrameKept (m : Mask) (regs : Nat → V) : List (Frame V) → Prop
 def Strays (regs : Nat → V) : List (Frame V) → Prop
   | [] => False
   | f :: _ => regs 30 ≠ f.regs 30
-
--- The unset registers once those of m are too.
-def unsets (m : Mask) (void : Nat → Bool) : Nat → Bool := fun j => has volatileRegs j && (has m j || void j)
-
--- Those after the call of row r, given those at the callee's return and at the call.
-def after (t : Table) (r : Row) (void old : Nat → Bool) : Nat → Bool := match t.contracts[r.callee]? with
-  | none => old
-  | some c => fun j => has volatileRegs j && (has r.unset j || has (c.out ||| c.ret) j && void j || has c.keeps j && old j)
 
 -- Whether the bytes s include one of the eight at a.
 def hits (s : Int → Prop) (a : Int) : Prop := ∃ x, s x ∧ a ≤ x ∧ x < a + 8
@@ -350,7 +330,7 @@ noncomputable def stored (r : Row) (stores : Int → Prop) (regs : Nat → V) (s
 def above (sp : Int) (saves : Int → Option V) : Int → Option V := fun a => if a < sp then none else saves a
 
 open Classical in
-noncomputable def armReturn (t : Table) (w : World V B I) (vowed : Mask) (left : Option (Nat → V)) (says : Option W)
+noncomputable def armReturn (t : Table) (w : World V B I) (vowed : Mask) (says : Option W)
     (s : Arm V B) (regs : Nat → V) : Out (Arm V B) V B W :=
   match s.stack with
   | [] => .halt .finished
@@ -358,20 +338,18 @@ noncomputable def armReturn (t : Table) (w : World V B I) (vowed : Mask) (left :
     if ¬ FrameKept (owed t f.site ||| vowed) regs s.stack then .breach .unframed
     else
       let own := fun j => f.own j && has (owed t f.site) j
-      let void := if s.loose = true then unsets (~~~resultRegs) s.void else s.void
       let saves := above (w.point (regs 31)) s.saves
       match f.site with
-      | .outside g => .next ⟨.outside g, regs, f.loose, s.mem, rest, own, void, saves⟩
-          ⟨⟨.outside g, says⟩, s.mem, w.pick resultRegs (lax left void regs)⟩
+      | .outside g => .next ⟨.outside g, over bankRegs f.regs regs, s.mem, rest, own, saves, f.initial⟩ ⟨⟨.outside g, says⟩, s.mem, w.pick passedRegs regs⟩
       | .row k => match t.rows[k]? with
         | none => .bad
-        | some r => .next ⟨.run r.next, over frameRegs f.regs regs, f.loose, s.mem, rest, own, after t r void f.void, saves⟩
+        | some r => .next ⟨.run r.next, over frameRegs f.regs regs, s.mem, rest, own, saves, f.initial⟩
             (w.note (.row r.next) says s.mem)
 
 -- `known`: the place of sp is.
 open Classical in
-noncomputable def armEnter (t : Table) (w : World V B I) (g : Nat) (pointer loose known : Bool) (left : Option (Nat → V))
-    (says : Option W) (s : Arm V B) : Out (Arm V B) V B W :=
+noncomputable def armEnter (t : Table) (w : World V B I) (g : Nat) (pointer known : Bool) (says : Option W) (s : Arm V B) :
+    Out (Arm V B) V B W :=
   match t.contracts[g]? with
   | none => if pointer = true then .breach .unknown else .bad
   | some c =>
@@ -379,19 +357,11 @@ noncomputable def armEnter (t : Table) (w : World V B I) (g : Nat) (pointer loos
     let own := if c.part = 1 then s.own else fun _ => true
     if known = false ∧ ∃ a, a < sp ∧ s.saves a ≠ none then .breach .struck
     else if c.kind = 2 then
-      if Strays s.regs s.stack then .breach .strayed else .next ⟨.outside g, s.regs, loose, s.mem, s.stack, own, s.void, above sp s.saves⟩
-        ⟨⟨.outside g, says⟩, s.mem, w.pick c.inn (lax left s.void s.regs)⟩
-    else if c.kind = 0 ∧ pointer = true then .breach .unknown
+      if Strays s.regs s.stack then .breach .strayed
+      else .next ⟨.outside g, s.regs, s.mem, s.stack, own, above sp s.saves, s.regs⟩ ⟨⟨.outside g, says⟩, s.mem, w.pick c.inn s.regs⟩
+    else if c.kind ≠ 1 ∧ pointer = true then .breach .unknown
     else if ¬ FrameKept (vow t g) s.regs s.stack then .breach .unframed
-    else .next ⟨.run c.entry, s.regs, loose, s.mem, s.stack, own, unsets c.unset s.void, above sp s.saves⟩ (w.note (.row c.entry) says s.mem)
-
--- Whether register j still has its caller's value, which means nothing to the function.
-def undefined (t : Table) (g : Nat) (own : Nat → Bool) (j : Nat) : Bool := match t.contracts[g]? with
-  | none => false
-  | some c => has bankRegs j && c.undef.testBit j && own j
-
--- Whether register j is unset where the function of contract g runs.
-def blank (t : Table) (g : Nat) (own void : Nat → Bool) (j : Nat) : Bool := undefined t g own j || void j
+    else .next ⟨.run c.entry, s.regs, s.mem, s.stack, own, above sp s.saves, if c.part = 1 then over savedRegs s.initial s.regs else s.regs⟩ (w.note (.row c.entry) says s.mem)
 
 -- Whether register j is one of bankRegs that the function neither sets nor saves.
 def alone (t : Table) (g : Nat) (own : Nat → Bool) (j : Nat) : Bool := match t.contracts[g]? with
@@ -405,87 +375,85 @@ def given (r : Row) (brings : Option (Nat → V)) (regs : Nat → V) : Nat → V
 
 -- Memory after row r at p. What the bytes of a save hold that the emitted program leaves out is indeterminate.
 open Classical in
-noncomputable def written (r : Row) (junk : Option (Junk V B)) (p : Int) (mem : Int → B) : Int → B := match junk with
+noncomputable def written (r : Row) (junk : Option (Junk B)) (p : Int) (mem : Int → B) : Int → B := match junk with
   | none => mem
-  | some g => fun a => if Omits r p a then g.bytes a else mem a
+  | some g => fun a => if Omits r p a then g a else mem a
 
 -- The registers at landing pad r of the call in frame f. With junk in the saves the unwinder still finds, as a restore does,
 -- what was saved.
-def brought (t : Table) (f : Frame V) (r : Row) (junk : Option (Junk V B)) (regs : Nat → V) : Nat → V := match junk with
+def brought (t : Table) (f : Frame V) (r : Row) (junk : Option (Junk B)) (regs : Nat → V) : Nat → V := match junk with
   | none => regs
   | some _ => if r.toLocal = 0#128 then regs else over (owed t f.site &&& bankRegs) f.regs regs
 
 -- `u.2` is what the machine finds in what is indeterminate, if other than what is there.
 open Classical in
-noncomputable def armStep (t : Table) (w : World V B I) (s : Arm V B) (u : Input V B I W × Option (Junk V B)) : Out (Arm V B) V B W :=
-  let left := u.2.map Junk.shown
+noncomputable def armStep (t : Table) (w : World V B I) (s : Arm V B) (u : Input V B I W × Option (Junk B)) : Out (Arm V B) V B W :=
   let outside (stores : Int → Prop) (o : Out (Arm V B) V B W) : Out (Arm V B) V B W :=
     if ∃ a, s.saves a ≠ none ∧ hits stores a then .breach .struck else o
   match s.mode with
-  | .run k => match u.1 with
-    | .go i others => match t.rows[k]? with
-      | none => .bad
-      | some r =>
-        let f := w.pick r.reads (lax (u.2.map Junk.read) (blank t r.owner s.own s.void) s.regs)
+  | .run k => match t.rows[k]? with
+    | none => .bad
+    | some r => match u.1 with
+      | .go i others =>
+        let f := w.pick r.reads s.regs
         let x := w.arm k f s.mem i
         let p := w.place k f s.mem i
         let regs := over r.writes (fun j => (found r s.saves p j).getD (x.regs j)) s.regs
         let own := fun j => if has r.writes j = true then (found r s.saves p j).isSome else s.own j
-        let void := fun j => !has r.writes j && s.void j
         let saves := stored r (w.stores k f s.mem i) s.regs s.saves p
         let mem := written r u.2 p x.mem
-            let known := decide (r.base ≠ 0)
-        let to (loose : Bool) (stack : List (Frame V)) : Arm V B := ⟨s.mode, regs, loose, mem, stack, own, void, saves⟩
+        let known := decide (r.base ≠ 0)
+        let to (stack : List (Frame V)) : Arm V B := ⟨s.mode, regs, mem, stack, own, saves, s.initial⟩
         if ∃ a, s.saves a ≠ none ∧ hits others a then .breach .crossed
         else if ¬ w.known k f then .breach .mistaken
-        else if ∃ zero, Origin w r (lax (u.2.map Junk.read) (blank t r.owner s.own s.void) s.regs) zero ∧ ¬ Fits r zero then .breach .overrun
+        else if ∃ zero, Origin w r s.regs zero ∧ ¬ Fits r zero then .breach .overrun
         else if r.base = 0 ∧ ∃ a, s.saves a ≠ none ∧ hits (w.stores k f s.mem i) a then .breach (if r.address = 0 then .struck else .edited)
         else if r.kind = 0 then
           let next := if x.taken then r.next else r.other
-          .next { to s.loose s.stack with mode := .run next } (w.note (.row next) none mem)
+          .next { to s.stack with mode := .run next } (w.note (.row next) none mem)
         else if r.kind = 1 then
-          let stack := ⟨.row k, regs, s.loose, own, void⟩ :: s.stack
+          let stack := ⟨.row k, regs, own, s.initial⟩ :: s.stack
           if r.callee = nowhere then match w.resolve x.goes with
             | none => .breach .unknown
-            | some g => armEnter t w g true true known left none (to true stack)
-          else armEnter t w r.callee false false known left none (to false stack)
-        else if r.kind = 2 then if Strays regs s.stack then .breach .strayed else armReturn t w (vow t r.owner) left none (to s.loose s.stack) regs
+            | some g => armEnter t w g true known none (to stack)
+          else armEnter t w r.callee false known none (to stack)
+        else if r.kind = 2 then if Strays regs s.stack then .breach .strayed
+          else armReturn t w (vow t r.owner) none (to s.stack) regs
         else if r.kind = 3 then
           if r.callee = nowhere then match w.resolve x.goes with
             -- the unwinder enters a landing pad
-            | none => if lands t r.owner = true then .next { to s.loose s.stack with mode := .unwind x.goes none } (w.note (.unwind x.goes) none mem)
+            | none => if lands t r.owner = true then .next { to s.stack with mode := .unwind x.goes none } (w.note (.unwind x.goes) none mem)
               else .breach .unknown
             | some g => if silent t r.owner = true then .breach .returned
               else if lands t r.owner = true then .breach .landed
-              else armEnter t w g true true known left none (to true s.stack)
-          else armEnter t w r.callee false s.loose known left none (to s.loose s.stack)
+              else armEnter t w g true known none (to s.stack)
+          else armEnter t w r.callee false known none (to s.stack)
         else .breach .stopped
-    | _ => .halt .idle
+      | _ => .halt .idle
   | .outside g => match u.1 with
     | .go _ _ => .halt .idle
     | .stop => .halt .finished
-    | .ret m stores says v junk =>
+    | .ret m stores says v =>
       if silent t g = true then .breach .returned
-      else outside stores (armReturn t w 0#128 left (some says) { s with mem := m, void := unsets (~~~resultRegs) fun _ => false }
-        (over savedRegs s.regs (over resultRegs v junk)))
-    | .call m stores says a v junk => if quiet t g = true then .breach .returned else match w.resolve a with
+      else outside stores (armReturn t w 0#128 (some says) { s with mem := m } (over savedRegs s.regs v))
+    | .call m stores says a v => if quiet t g = true then .breach .returned else match w.resolve a with
       | none => .breach .unknown
       | some h =>
-        let regs := over savedRegs s.regs (over argumentRegs v junk)
-        outside stores (armEnter t w h true true false left (some says) { s with
-          regs := regs, mem := m, stack := ⟨.outside g, regs, s.loose, s.own, fun _ => false⟩ :: s.stack, void := fun _ => false })
-    | .throw m stores says a v junk => if quiet t g = true then .breach .returned else outside stores (.next { s with
-        mode := .unwind a (some v), regs := over shownRegs v junk, mem := m, void := fun _ => false } (w.note (.unwind a) (some says) m))
+        let regs := over carriedRegs s.regs v
+        outside stores (armEnter t w h true false (some says) { s with
+          regs := regs, mem := m, stack := ⟨.outside g, over savedRegs s.regs v, s.own, s.initial⟩ :: s.stack })
+    | .throw m stores says a v => if quiet t g = true then .breach .returned else outside stores (.next { s with
+        mode := .unwind a (some v), regs := v, mem := m } (w.note (.unwind a) (some says) m))
   | .unwind a brings => match s.stack with
     | [] => .halt .uncaught
     | f :: rest => match f.site with
       -- outside code has bankRegs of its own
       | .outside g => if ∃ j, has carriedRegs j = true ∧ s.regs j ≠ f.regs j then .breach .unwound
-        else .next { s with mode := .outside g, regs := over bankRegs f.regs s.regs, loose := f.loose, stack := rest, own := f.own }
-          ⟨⟨.outside g, none⟩, s.mem, w.pick shownRegs (lax left s.void s.regs)⟩
+        else .next { s with mode := .outside g, regs := over bankRegs f.regs s.regs, stack := rest, own := f.own, initial := f.initial }
+          ⟨⟨.outside g, none⟩, s.mem, w.pick shownRegs s.regs⟩
       | .row k => match t.rows[k]? with
         | none => .bad
-        | some r => .next { s with mode := .seek a brings r.other } (w.note (.seek a r.other) none s.mem)
+        | some r => .next { s with mode := .seek a brings r.other, initial := f.initial } (w.note (.seek a r.other) none s.mem)
   | .seek a brings h => match s.stack with
     | [] => .bad
     | f :: rest =>
@@ -501,20 +469,20 @@ noncomputable def armStep (t : Table) (w : World V B I) (s : Arm V B) (u : Input
               if r.toLocal ≠ 0#128 ∧ ∃ j, has (owed t f.site &&& savedRegs) j = true ∧ back j ≠ f.regs j then .breach .unwound
               else if r.toLocal = 0#128 ∧ (brings.isNone = true ∨ ∃ j, (has carriedRegs j = true ∨ alone t r.owner f.own j = true) ∧
                   back j ≠ f.regs j) then .breach .jumped
-              else .next ⟨.run r.next, over frameRegs f.regs (over restoredRegs back s.regs), f.loose, s.mem, rest,
-                fun j => f.own j && has (owed t f.site) j, fun j => has volatileRegs j && (!has restoredRegs j || s.void j),
-                above (w.point (s.regs 31)) s.saves⟩ (w.note (.row r.next) none s.mem)
-            else .next { s with mode := .seek a brings r.other } (w.note (.seek a r.other) none s.mem)
+              else .next ⟨.run r.next, over frameRegs f.regs back, s.mem, rest,
+                fun j => f.own j && has (owed t f.site) j, above (w.point (s.regs 31)) s.saves, f.initial⟩ (w.note (.row r.next) none s.mem)
+            else .next { s with mode := .seek a brings r.other, initial := f.initial } (w.note (.seek a r.other) none s.mem)
           else .bad
 
 def cReturn (t : Table) (w : World V B I) (says : Option W) (result slots : Nat → V) (m : Int → B) :
     List (Frame V) → Out (Emitted V B) V B W
   | [] => .halt .finished
   | f :: rest => match f.site with
-    | .outside g => .next ⟨.outside g, w.junk, slots, m, rest⟩ ⟨⟨.outside g, says⟩, m, w.pick resultRegs slots⟩
+    | .outside g => .next ⟨.outside g, w.junk, slots, m, rest, f.initial⟩ ⟨⟨.outside g, says⟩, m, w.pick passedRegs slots⟩
     | .row k => match t.rows[k]? with
       | none => .bad
-      | some r => .next ⟨.run r.next, over r.toLocal result f.regs, over r.toSlot result slots, m, rest⟩ (w.note (.row r.next) says m)
+      | some r => .next ⟨.run r.next, over r.toLocal result f.regs, over r.toSlot result slots, m, rest, f.initial⟩
+          (w.note (.row r.next) says m)
 
 -- `locals` and `direct` are the caller's: a typed callee gets its arguments from them or from Ctx.
 def cEnter (t : Table) (w : World V B I) (g : Nat) (pointer : Bool) (direct : Mask) (says : Option W) (locals slots : Nat → V)
@@ -522,9 +490,9 @@ def cEnter (t : Table) (w : World V B I) (g : Nat) (pointer : Bool) (direct : Ma
   match t.contracts[g]? with
   | none => if pointer = true then .halt .unknown else .bad
   | some c =>
-    if c.kind = 2 then .next ⟨.outside g, w.junk, slots, m, stack⟩ ⟨⟨.outside g, says⟩, m, w.pick c.inn slots⟩
-    else if c.kind = 0 ∧ pointer = true then .halt .unknown
-    else .next ⟨.run c.entry, over c.args (over direct locals slots) w.junk, slots, m, stack⟩ (w.note (.row c.entry) says m)
+    if c.kind = 2 then .next ⟨.outside g, w.junk, slots, m, stack, slots⟩ ⟨⟨.outside g, says⟩, m, w.pick c.inn slots⟩
+    else if c.kind ≠ 1 ∧ pointer = true then .halt .unknown
+    else .next ⟨.run c.entry, over c.args (over direct locals slots) w.junk, slots, m, stack, slots⟩ (w.note (.row c.entry) says m)
 
 -- x30 carries the address while the frames unwind.
 def carry (w : World V B I) (a : Nat) (slots : Nat → V) : Nat → V := fun j => if j = 30 then w.link a else slots j
@@ -538,13 +506,14 @@ noncomputable def cStep (t : Table) (w : World V B I) (s : Emitted V B) (u : Inp
       | some r =>
         let loaded := over r.load s.slots s.locals
         let x := w.c k (w.pick r.names loaded) s.mem i
-        let locals := over r.sets x.regs loaded
+        -- a register it assigns and the row does not say so holds something else then
+        let locals := over r.sets (over (r.direct &&& bankRegs) s.initial x.regs) (over r.writes w.junk loaded)
         let slots := over r.store locals (over r.spoil x.regs s.slots)
         if r.kind = 0 then
           let next := if x.taken then r.next else r.other
-          .next ⟨.run next, locals, slots, x.mem, s.stack⟩ (w.note (.row next) none x.mem)
+          .next ⟨.run next, locals, slots, x.mem, s.stack, s.initial⟩ (w.note (.row next) none x.mem)
         else if r.kind = 1 then
-          let stack := ⟨.row k, locals, false, fun _ => false, fun _ => false⟩ :: s.stack
+          let stack := ⟨.row k, locals, fun _ => false, s.initial⟩ :: s.stack
           if r.callee = nowhere then match w.resolve x.goes with
             | none => .halt .unknown
             | some g => cEnter t w g true r.direct none locals slots x.mem stack
@@ -552,7 +521,7 @@ noncomputable def cStep (t : Table) (w : World V B I) (s : Emitted V B) (u : Inp
         else if r.kind = 2 then cReturn t w none locals slots x.mem s.stack
         else if r.kind = 3 then
           if r.callee = nowhere then match w.resolve x.goes with
-            | none => .next ⟨.unwind x.goes none, w.junk, carry w x.goes slots, x.mem, s.stack⟩ (w.note (.unwind x.goes) none x.mem)
+            | none => .next ⟨.unwind x.goes none, w.junk, carry w x.goes slots, x.mem, s.stack, s.initial⟩ (w.note (.unwind x.goes) none x.mem)
             | some g => cEnter t w g true r.direct none locals slots x.mem s.stack
           else cEnter t w r.callee false r.direct none locals slots x.mem s.stack
         else .halt .trap
@@ -560,31 +529,30 @@ noncomputable def cStep (t : Table) (w : World V B I) (s : Emitted V B) (u : Inp
   | .outside g => match u with
     | .go _ _ => .halt .idle
     | .stop => .halt .finished
-    | .ret m _ says v _ => cReturn t w (some says) w.junk (over carriedRegs s.slots v) m s.stack
-    | .call m _ says a v _ => match w.resolve a with
+    | .ret m _ says v => cReturn t w (some says) w.junk (over carriedRegs s.slots v) m s.stack
+    | .call m _ says a v => match w.resolve a with
       | none => .halt .unknown
       | some h => cEnter t w h true 0#128 (some says) w.junk (over carriedRegs s.slots v) m
-          (⟨.outside g, w.junk, false, fun _ => false, fun _ => false⟩ :: s.stack)
-    | .throw m _ says a v _ => .next ⟨.unwind a (some v), w.junk, carry w a v, m, s.stack⟩ (w.note (.unwind a) (some says) m)
+          (⟨.outside g, w.junk, fun _ => false, s.initial⟩ :: s.stack)
+    | .throw m _ says a v => .next ⟨.unwind a (some v), w.junk, carry w a v, m, s.stack, s.initial⟩ (w.note (.unwind a) (some says) m)
   | .unwind a brings => match s.stack with
     | [] => .halt .uncaught
     | f :: rest => match f.site with
-      | .outside g => .next ⟨.outside g, w.junk, s.slots, s.mem, rest⟩
-          ⟨⟨.outside g, none⟩, s.mem, w.pick shownRegs s.slots⟩
+      | .outside g => .next ⟨.outside g, w.junk, s.slots, s.mem, rest, f.initial⟩ ⟨⟨.outside g, none⟩, s.mem, w.pick shownRegs s.slots⟩
       | .row k => match t.rows[k]? with
         | none => .bad
-        | some r => .next ⟨.seek a brings r.other, s.locals, s.slots, s.mem, s.stack⟩ (w.note (.seek a r.other) none s.mem)
+        | some r => .next { s with mode := .seek a brings r.other, initial := f.initial } (w.note (.seek a r.other) none s.mem)
   | .seek a brings h => match s.stack with
     | [] => .bad
     | f :: rest =>
-      if h = nowhere then .next ⟨.unwind a brings, s.locals, s.slots, s.mem, rest⟩ (w.note (.unwind a) none s.mem)
+      if h = nowhere then .next { s with mode := .unwind a brings, stack := rest } (w.note (.unwind a) none s.mem)
       else match t.rows[h]? with
         | none => .bad
         | some r =>
           if r.kind = 5 then
             if r.address = a ∧ ∀ j, has r.names j = true → s.slots 31 = f.regs j then
-              .next ⟨.run r.next, f.regs, s.slots, s.mem, rest⟩ (w.note (.row r.next) none s.mem)
-            else .next ⟨.seek a brings r.other, s.locals, s.slots, s.mem, s.stack⟩ (w.note (.seek a r.other) none s.mem)
+              .next ⟨.run r.next, f.regs, s.slots, s.mem, rest, f.initial⟩ (w.note (.row r.next) none s.mem)
+            else .next { s with mode := .seek a brings r.other, initial := f.initial } (w.note (.seek a r.other) none s.mem)
           else .bad
 
 inductive End where
@@ -615,12 +583,23 @@ def decides {S : Type} (r : List (Event V B W) × Now S) : List (Sight W) × Opt
 
 -- The first n steps of the original program with junk in what is indeterminate, and as it is.
 noncomputable def original (t : Table) (w : World V B I) (env : List (Event V B W) → Input V B I W) (a : Arm V B) (n : Nat)
-    (junk : Nat → Option (Junk V B)) : List (Event V B W) × Now (Arm V B) := run (armStep t w) env junk a n
+    (junk : Nat → Option (Junk B)) : List (Event V B W) × Now (Arm V B) := run (armStep t w) env junk a n
 
-def untouched : Nat → Option (Junk V B) := fun _ => none
+def untouched : Nat → Option (Junk B) := fun _ => none
 
 noncomputable def emitted (t : Table) (w : World V B I) (env : List (Event V B W) → Input V B I W) (c : Emitted V B) (n : Nat) :
     List (Event V B W) × Now (Emitted V B) := run (fun s u => cStep t w s u.1) env (fun _ => ()) c n
+
+-- Apply the emitted save policy only to omitted stack bytes, using the full Arm register file.
+noncomputable def saveBytes (t : Table) (w : World V B I) (a : Arm V B) (u : Input V B I W) : Junk B := match a.mode, u with
+  | .run k, .go i _ => match t.rows[k]? with
+    | some r => (w.c k (w.pick r.names a.regs) a.mem i).mem
+    | none => a.mem
+  | _, _ => a.mem
+
+noncomputable def registers (t : Table) (w : World V B I) (env : List (Event V B W) → Input V B I W) (a : Arm V B) (n : Nat) :
+    List (Event V B W) × Now (Arm V B) :=
+  run (fun s u => armStep t w s (u.1, some (saveBytes t w s u.1))) env (fun _ => ()) a n
 
 -- What is assumed of the original program over its first n steps: none of the breaches happens, whatever is in what is
 -- indeterminate.
@@ -638,28 +617,23 @@ def finds (t : Table) (c : Emitted V B) : Nat → V := match c.mode with
     | none => c.locals
   | _ => c.locals
 
--- Whether both programs are at the same row and each register that its statement names, from its local or from Ctx, is the
--- original's or one that nobody has set.
+-- Whether both programs are at the same row, and each register that its statement names, from its local or from Ctx, holds
+-- what it does in the original.
 def Reads (t : Table) (c : Now (Emitted V B)) (a : Now (Arm V B)) : Prop :=
   ∀ (c' : Emitted V B) (k : Nat) (r : Row), c = .at c' → c'.mode = .run k → t.rows[k]? = some r → ∃ a', a = .at a' ∧ a'.mode = .run k ∧
-    ∀ j, has r.names j = true → finds t c' j = a'.regs j ∨ blank t r.owner a'.own a'.void j = true
+    ∀ j, has r.names j = true → finds t c' j = a'.regs j
 
--- One thread; the others are part of the environment, with what the emitted program leaves in memory for them. A block of a
--- rule counts as one instruction of the original.
--- Whatever the instructions compute and the environment does, the emitted program does, step by step, exactly what the
--- original does with certain other contents of what is indeterminate: the unset registers and the bytes of the saves that
--- the emitted program leaves out. So all that holds of the original with any contents there holds of the emitted program.
--- And as long as nothing the original decides depends on them, the emitted program decides what the original does as it
--- is: it takes the same branches, makes the same calls, shows the world the same and ends the same way. Then after every
--- step each byte of memory, each register outside code is shown and each register the next statement names is the
--- original's or indeterminate: unset, or another one with other contents of those.
+-- Registers compare against every Arm write with the same stack saves. Only the memory comparison varies omitted bytes.
 def Refines (t : Table) : Prop :=
   ∀ (V B I W : Type) (w : World V B I), Faithful t w → Placed t w →
-    ∀ (env : List (Event V B W) → Input V B I W) (g : Nat) (regs locals slots : Nat → V) (loose : Bool) (m : Int → B),
+    ∀ (env : List (Event V B W) → Input V B I W) (g : Nat) (regs locals slots : Nat → V) (m : Int → B),
       (∀ j, has carriedRegs j = true → slots j = regs j) →
-        let a : Arm V B := ⟨.outside g, regs, loose, m, [], fun _ => true, fun _ => false, fun _ => none⟩
+        let a : Arm V B := ⟨.outside g, regs, m, [], fun _ => true, fun _ => none, regs⟩
         let arm := original t w env a
-        let c := emitted t w env ⟨.outside g, locals, slots, m, []⟩
+        let c := emitted t w env ⟨.outside g, locals, slots, m, [], slots⟩
+        (∀ n, (∀ b, (decides (registers t w env a n)).2 ≠ some (.breach b)) →
+          (c n).1 = (registers t w env a n).1 ∧ decides (c n) = decides (registers t w env a n) ∧
+            (decides (c n)).2 ≠ some .bad ∧ Reads t (c n).2 (registers t w env a n).2) ∧
         (∃ junk, ∀ n, Spared t w env a n →
           (c n).1 = (arm n junk).1 ∧ decides (c n) = decides (arm n junk) ∧ (decides (c n)).2 ≠ some .bad ∧ Reads t (c n).2 (arm n junk).2) ∧
         ∀ n, Spared t w env a n → Steady t w env a n →
@@ -669,15 +643,15 @@ def Refines (t : Table) : Prop :=
             ∀ j, e.seen j = e'.seen j ∨ ∃ junk e'', (arm n junk).1[i]? = some e'' ∧ e''.seen j ≠ e'.seen j) ∧
           ∀ (c' : Emitted V B) (k : Nat) (r : Row), (c n).2 = .at c' → c'.mode = .run k → t.rows[k]? = some r →
             ∃ a', (arm n untouched).2 = .at a' ∧ a'.mode = .run k ∧ ∀ j, has r.names j = true → finds t c' j = a'.regs j ∨
-              ∃ junk a'', (arm n junk).2 = .at a'' ∧ (blank t r.owner a''.own a''.void j = true ∨ a''.regs j ≠ a'.regs j)
+              ∃ junk a'', (arm n junk).2 = .at a'' ∧ a''.regs j ≠ a'.regs j
 
 -- That all of this can hold at once: over a whole run, with a byte that is indeterminate though no save ever lies there.
 def Met (t : Table) : Prop :=
   ∃ (V B I W : Type) (w : World V B I) (env : List (Event V B W) → Input V B I W) (regs : Nat → V) (m : Int → B) (n : Nat),
-    let a : Arm V B := ⟨.outside 0, regs, false, m, [], fun _ => true, fun _ => false, fun _ => none⟩
+    let a : Arm V B := ⟨.outside 0, regs, m, [], fun _ => true, fun _ => none, regs⟩
     Faithful t w ∧ Placed t w ∧ (∀ n', Spared t w env a n' ∧ Steady t w env a n') ∧
       (decides (original t w env a n untouched)).2 = some (.halt .finished) ∧
-      ∃ (junk : Nat → Option (Junk V B)) (i : Nat) (e e' : Event V B W) (x : Int),
+      ∃ (junk : Nat → Option (Junk B)) (i : Nat) (e e' : Event V B W) (x : Int),
         (original t w env a n junk).1[i]? = some e ∧ (original t w env a n untouched).1[i]? = some e' ∧ e.mem x ≠ e'.mem x ∧
           ∀ (n' : Nat) (s : Arm V B), (original t w env a n' untouched).2 = .at s → ∀ y, s.saves y ≠ none → x < y ∨ y + 8 ≤ x
 
@@ -690,15 +664,15 @@ def sample (whole : Bool) : Table :=
   let bank := 0xff001ff80000
   let sp := 0x8000000080000000
   { contracts := [
-      ⟨0, 2, 0, 0, argumentRegs, passedRegs, z, z, savedRegs, z, 0, 0, 0, 0, 0, fun _ => 0⟩,
-      ⟨1, 0, 0, 0, carriedRegs, carriedRegs, z, z, savedRegs, z, 0, 0, 0, 0, 0, fun _ => 0⟩,
-      ⟨3, 0, 0, 0, entry, carriedRegs ||| 3#128, z, z, savedRegs, z, 0, 0, 0, 0, 0, fun _ => 0⟩]
+      ⟨0, 2, 0, 0, argumentRegs, passedRegs, z, z, savedRegs, z, 0, 0, 0, 0, fun _ => 0⟩,
+      ⟨1, 0, 0, 0, carriedRegs, carriedRegs, z, z, savedRegs, z, 0, 0, 0, 0, fun _ => 0⟩,
+      ⟨3, 0, 0, 0, entry, carriedRegs ||| 3#128, z, z, savedRegs, z, 0, 0, 0, 0, fun _ => 0⟩]
     rows := [
-      ⟨4, 0, 0, 0, 0, 0, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩,
-      ⟨1, 2, 0, 2, 1, 0, z, written, z, written, z, if whole then written else 0x40000001#128, z, z, z, z, z, carriedRegs, ~~~z, z, z,
+      ⟨4, 0, 0, 0, 0, 0, z, z, z, z, z, z, z, z, z, z, z, z, z, z, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩,
+      ⟨1, 2, 0, 2, 1, 0, z, written, z, written, z, if whole then written else 0x40000001#128, z, z, z, z, z, carriedRegs, ~~~z, z,
         sp, 0, 0, 0x80000000, 0, sp, 0, 0, 0, bank⟩,
-      ⟨2, 0, 0, 0, 1, 0, z, z, z, z, z, z, z, z, z, z, z, carriedRegs ||| 3#128, carriedRegs ||| 3#128, z, z, sp, 0, 0, 0, 0, sp, 0, 0, 0, bank⟩,
-      ⟨2, 0, 0, 0, 2, 0, 3#128, 1#128, 3#128, 1#128, 3#128, 1#128, z, z, z, z, z, entry, ~~~z, z, z, sp, 0, 0, 0, 0, sp, 0, 0, 0, bank⟩] }
+      ⟨2, 0, 0, 0, 1, 0, z, z, z, z, z, z, z, z, z, z, z, carriedRegs ||| 3#128, carriedRegs ||| 3#128, z, sp, 0, 0, 0, 0, sp, 0, 0, 0, bank⟩,
+      ⟨2, 0, 0, 0, 2, 0, 3#128, 1#128, 3#128, 1#128, 3#128, 1#128, z, z, z, z, z, entry, ~~~z, z, sp, 0, 0, 0, 0, sp, 0, 0, 0, bank⟩] }
 
 section Encoding
 open Trusted.MirAst Trusted.MirSemantics
@@ -709,11 +683,11 @@ noncomputable def mask (x : Mask) : Val := .scalar ⟨.i128, false, x⟩
 -- The Rust structs, field by field in declaration order.
 noncomputable def rowVal (r : Row) : Val := .tuple [word r.kind, word r.next, word r.other, word r.callee, word r.owner,
   word r.address, mask r.names, mask r.sets, mask r.reads, mask r.writes, mask r.load, mask r.store, mask r.spoil, mask r.direct, mask r.toLocal,
-  mask r.toSlot, mask r.loc, mask r.slot, mask r.kept, mask r.old, mask r.unset, word r.base, word r.made, word r.low, word r.high, word r.moves,
+  mask r.toSlot, mask r.loc, mask r.slot, mask r.kept, mask r.old, word r.base, word r.made, word r.low, word r.high, word r.moves,
   word r.a, word r.b, word r.c, word r.d, word r.bank]
 
 noncomputable def contractVal (c : Contract) : Val := .tuple [word c.entry, word c.kind, word c.never, word c.early, mask c.inn,
-  mask c.out, mask c.args, mask c.ret, mask c.keeps, mask c.unset, word c.undef, word c.saves, word c.part, word c.lands, word c.quiet, word (c.home 19),
+  mask c.out, mask c.args, mask c.ret, mask c.keeps, mask c.fresh, word c.saves, word c.part, word c.lands, word c.quiet, word (c.home 19),
   word (c.home 20), word (c.home 21), word (c.home 22), word (c.home 23), word (c.home 24), word (c.home 25), word (c.home 26),
   word (c.home 27), word (c.home 28), word (c.home 40), word (c.home 41), word (c.home 42), word (c.home 43), word (c.home 44),
   word (c.home 45), word (c.home 46), word (c.home 47)]
@@ -731,7 +705,7 @@ noncomputable def elemTy (body : Body) (k : Nat) : MirTy := match Trusted.MirSem
 -- The arguments of `check` are a table.
 noncomputable def Holds (body : Body) (q : Query) (t : Table) : Prop :=
   ∃ (p s : PtrVal) (n m : UInt64), q.args = [.slicePtr p n, .slicePtr s m] ∧
-    Slice q (elemTy body 1) 368 p n (t.rows.map rowVal) ∧ Slice q (elemTy body 2) 320 s m (t.contracts.map contractVal)
+    Slice q (elemTy body 1) 352 p n (t.rows.map rowVal) ∧ Slice q (elemTy body 2) 304 s m (t.contracts.map contractVal)
 
 noncomputable def named (p : Program) (name : String) (k : Nat) (body : Body) : Prop :=
   Trusted.MirSemantics.getElem? p.bodies k = some body ∧ body.identity = name

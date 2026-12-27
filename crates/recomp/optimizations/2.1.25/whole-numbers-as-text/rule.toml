@@ -5,4 +5,4 @@ tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistake
 [functions]
 trio_sprintf = "1b195b7f27b18623868da9733cdcd7c566bc58ee5e31464e93274507987f3a20"
 TrioParse = "3b758ea264ecb521b9247dd1684aafeb11c6259a18eff70e4196dcfaa769d91a"
-TrioFormatProcess = "f36a977111cb1aa90df36239f74fce55d2ac96b8c574ba4bbf9690745d63a854"
+TrioFormatProcess = "24069036dcbea234f3811c42d873687bb2cfded057df013d41ec15431ca28506"

@@ -1,32 +1,31 @@
-use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
 
-use crate::list;
+use crate::{bundle, choice, choice::Entry, list};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+const RULES: &str = "crates/recomp/optimizations";
 
 // tested-in-play: it ran in the game, nothing was compared.
 const EVIDENCE: &str = "proven proven-in-part tested-in-all-cases tested-byte-for-byte tested-pixel-for-pixel \
-    tested-by-checksum tested-by-planted-mistakes tested-with-random-waits tested-in-multiplayer tested-in-play";
+    tested-by-checksum tested-by-planted-mistakes tested-with-random-waits tested-in-multiplayer tested-in-play compiled-only";
 // what gets faster or smaller
 const GAIN: &str = "game-update drawing loading saving sound network download-size memory-use";
 const MEANS: &str = "skips-work fewer-instructions several-threads reads-ahead merges-calls better-layout \
     done-at-build-time";
-const PLACE: &str = "webgl2-only webgpu-only 64-bit-only needs-a-profile needs-8-workers";
+const PLACE: &str = "webgl2-only webgpu-only 64-bit-only site-only needs-a-profile needs-8-workers";
 // The game world stays the same even with these. Without them, so do the picture and what the game reads.
-const DIFFERENCE: &str = "differs-in-unused-memory differs-in-draw-times differs-in-moment-of-saving \
-    differs-in-moment-of-logging differs-in-sound-delay differs-in-distant-sprites";
+const DIFFERENCE: &str = "differs-in-camera-motion differs-in-unused-memory differs-in-draw-times differs-in-moment-of-saving \
+    differs-in-moment-of-logging differs-in-sound-delay differs-in-distant-sprites differs-in-distant-shadows-and-smoke \
+    differs-in-smoothness-of-windows differs-in-smoothness-of-sounds";
 // Nobody playing can tell, or a player can: that is off until asked for.
 const RELAXED: &str = "safe-relaxed unsafe-relaxed";
-
-#[derive(Deserialize)]
-pub struct Entry {
-    tags: Vec<String>,
-    #[serde(default)]
-    files: Vec<String>,
-}
 
 fn known(tags: &[String]) -> Result<()> {
     let all = [EVIDENCE, GAIN, MEANS, PLACE, DIFFERENCE, RELAXED].join(" ");
@@ -37,33 +36,31 @@ fn known(tags: &[String]) -> Result<()> {
     })
 }
 
-impl Entry {
-    fn has(&self, group: &str) -> bool {
-        group.split(' ').any(|g| self.tags.iter().any(|t| t == g))
+fn check(entry: &Entry) -> Result<()> {
+    known(&entry.tags)?;
+    ensure!(entry.has(EVIDENCE), "no tag for its evidence");
+    ensure!(entry.has(GAIN), "no tag for what gets faster or smaller");
+    let relaxed = RELAXED.split(' ').filter(|r| entry.has(r)).count();
+    ensure!(
+        relaxed == usize::from(entry.has(DIFFERENCE)),
+        "a tag for what differs goes with one of {RELAXED}"
+    );
+    ensure!(
+        !entry.has("compiled-only") || entry.has("unsafe-relaxed"),
+        "an untested optimization cannot be on by default"
+    );
+    ensure!(!entry.files.is_empty(), "no files");
+    let mut proof = false;
+    for file in &entry.files {
+        let path = Path::new(ROOT).join(file);
+        ensure!(path.exists(), "no file {file}");
+        proof |= path.join("Proof.lean").is_file();
     }
-
-    fn check(&self) -> Result<()> {
-        known(&self.tags)?;
-        ensure!(self.has(EVIDENCE), "no tag for its evidence");
-        ensure!(self.has(GAIN), "no tag for what gets faster or smaller");
-        let relaxed = RELAXED.split(' ').filter(|r| self.has(r)).count();
-        ensure!(
-            relaxed == usize::from(self.has(DIFFERENCE)),
-            "a tag for what differs goes with one of {RELAXED}"
-        );
-        ensure!(!self.files.is_empty(), "no files");
-        let mut proof = false;
-        for file in &self.files {
-            let path = Path::new(ROOT).join(file);
-            ensure!(path.exists(), "no file {file}");
-            proof |= path.join("Proof.lean").is_file();
-        }
-        ensure!(
-            proof == self.has("proven proven-in-part"),
-            "a proof without its tag, or the tag without a proof"
-        );
-        Ok(())
-    }
+    ensure!(
+        proof == entry.has("proven proven-in-part"),
+        "a proof without its tag, or the tag without a proof"
+    );
+    Ok(())
 }
 
 fn folders(dir: &str) -> Result<Vec<String>> {
@@ -77,20 +74,28 @@ fn folders(dir: &str) -> Result<Vec<String>> {
 
 /// Every optimization, the rules named by version, or what is wrong with one
 pub fn read() -> Result<BTreeMap<String, Entry>> {
-    let mut entries: BTreeMap<String, Entry> = toml::from_str(include_str!("optimizations.toml"))?;
-    let rules = "crates/recomp/optimizations";
-    for folder in folders(rules)?.iter().map(|v| folders(v)) {
+    let mut entries = choice::general()?;
+    for folder in folders(RULES)?.iter().map(|v| folders(v)) {
         for folder in folder? {
             let text = fs::read_to_string(Path::new(ROOT).join(&folder).join("rule.toml"))
                 .with_context(|| folder.clone())?;
             let mut entry: Entry = toml::from_str(&text).with_context(|| folder.clone())?;
-            let name = folder[rules.len() + 1..].to_owned();
+            let name = folder[RULES.len() + 1..].to_owned();
             entry.files.push(folder);
+            entry.switch = true;
             entries.insert(name, entry);
         }
     }
     for (name, entry) in &entries {
-        entry.check().with_context(|| name.clone())?;
+        check(entry).with_context(|| name.clone())?;
+        if let Some(other) = &entry.needs {
+            let beside = name.rsplit_once('/');
+            let beside = beside.map_or(other.clone(), |(version, _)| format!("{version}/{other}"));
+            ensure!(
+                entries.contains_key(&beside),
+                "{name} needs {other}, which is not there"
+            );
+        }
     }
     for part in folders("crates")? {
         let proofs = part + "/proof";
@@ -105,17 +110,45 @@ pub fn read() -> Result<BTreeMap<String, Entry>> {
     Ok(entries)
 }
 
-/// A table of those that have all the given tags
-pub fn table(tags: &[String]) -> Result<String> {
+/// A table of those that have all the given tags: + is in the build of a choice, - is left out, and the others always are
+pub fn table(tags: &[String], choice: &str) -> Result<String> {
     known(tags)?;
     let mut entries = read()?;
+    let names: Vec<String> = entries.keys().cloned().collect();
+    let mut off = BTreeSet::new();
+    for folder in folders(RULES)? {
+        let version = &folder[RULES.len() + 1..];
+        let list = choice::list(&bundle(&Path::new(ROOT).join(&folder))?)?;
+        for name in choice::off(&list, choice, &elsewhere(&names))? {
+            off.insert(format!("{version}/{name}"));
+            off.insert(name);
+        }
+    }
     entries.retain(|_, e| tags.iter().all(|t| e.tags.contains(t)));
     let width = entries.keys().map(String::len).max().unwrap_or(0);
     let mut table = String::new();
     for (name, entry) in entries {
-        writeln!(table, "{name:width$}  {}", entry.tags.join(" "))?;
+        let mark = match (entry.switch, off.contains(&name)) {
+            (false, _) => ' ',
+            (true, false) => '+',
+            (true, true) => '-',
+        };
+        writeln!(table, "{mark} {name:width$}  {}", entry.tags.join(" "))?;
     }
     Ok(table)
+}
+
+/// The folder of the newest version with rules
+pub fn newest() -> Result<PathBuf> {
+    let number = |f: &String| -> Vec<u32> { f.split(['/', '.']).flat_map(str::parse).collect() };
+    let newest = folders(RULES)?.into_iter().max_by_key(number);
+    Ok(Path::new(ROOT).join(newest.context("no rules of any version")?))
+}
+
+/// The names without their version
+pub fn elsewhere(names: &[String]) -> BTreeSet<&str> {
+    let names = names.iter();
+    names.filter_map(|n| Some(n.rsplit_once('/')?.1)).collect()
 }
 
 #[cfg(test)]
@@ -125,6 +158,19 @@ mod tests {
     #[test]
     fn every_entry_is_right() {
         read().unwrap();
+    }
+
+    // A switch is a pass of the translator, or the runtime looks it up in one of the files.
+    #[test]
+    fn every_switch_is_in_the_code() {
+        for (name, entry) in choice::general().unwrap() {
+            let quoted = format!("= \"{name}\"");
+            let read = |f: &String| fs::read_to_string(Path::new(ROOT).join(f)).unwrap_or_default();
+            let runtime = ["crates/runtime/src/start.rs".to_owned()];
+            let mut files = entry.files.iter().chain(&runtime);
+            let found = recomp::is_pass(&name) || files.any(|f| read(f).contains(&quoted));
+            assert_eq!(found, entry.switch, "{name}");
+        }
     }
 
     #[test]
@@ -159,10 +205,10 @@ mod tests {
             let entry = Entry {
                 tags: tags.split(' ').map(str::to_owned).collect(),
                 files: vec![file.to_owned()],
+                needs: None,
+                switch: false,
             };
-            let found = entry
-                .check()
-                .map_or_else(|e| e.to_string(), |()| String::new());
+            let found = check(&entry).map_or_else(|e| e.to_string(), |()| String::new());
             assert!(
                 found.contains(why) && found.is_empty() == why.is_empty(),
                 "{tags}: {found}"

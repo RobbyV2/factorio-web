@@ -21,18 +21,26 @@ theorem down (x : U64) : x - 0x20#64 = x + 0xffffffffffffffe0#64 := by bv_omega
 theorem seen_eq : Spec.seen c m = st128 m (at' (c.sp + 0xffffffffffffffe0#64)) (of64 c.x29 c.x30) := by rw [Spec.seen, down]
 -- the call of the runtime
 def asked (c : Ctx) : Ctx := { c with x0 := 0#64, x1 := c.sp + 0xffffffffffffffe0#64 + 0x10#64, x29 := c.sp + 0xffffffffffffffe0#64 + 0#64, x30 := 0x23fba38#64, sp := c.sp + 0xffffffffffffffe0#64 }
-def locals (c : Ctx) : R := { sp := c.sp + 0xffffffffffffffe0#64, x0 := 0#64, x1 := c.sp + 0xffffffffffffffe0#64 + 0x10#64, x2 := 0#64, x29 := c.sp + 0xffffffffffffffe0#64 + 0#64 }
+def locals (c : Ctx) : R := { sp := c.sp + 0xffffffffffffffe0#64, x0 := 0#64, x1 := c.sp + 0xffffffffffffffe0#64 + 0x10#64, x2 := 0#64, x29 := c.sp + 0xffffffffffffffe0#64 + 0#64, x30 := c.x30 }
+def finish (s : St R) : Step L R :=
+  let r := s.r
+  if !inside s.m r.sp 0 16 then .trap else
+  let t := ld128 s.m (at' r.sp)
+  .ret { s.c with x0 := r.x1 + r.x2 * 1000000000#64, x1 := r.x1, x2 := r.x2, x29 := lane 64 t 0, x30 := lane 64 t 1, sp := r.sp + 0x20#64 } s.m 0
+
 theorem old_shape : Old.entry c m = if !inside m (c.sp + 0xffffffffffffffe0#64) 0 16 then .trap else
     .call (.host "imp_clock_gettime") (asked c) (Spec.seen c m) (fun c m => .throw c m) fun c1 m1 _ =>
       if !inside m1 (c.sp + 0xffffffffffffffe0#64) 16 8 then .trap else if !inside m1 (c.sp + 0xffffffffffffffe0#64) 24 8 then .trap else
-      New.now_end ⟨c1, m1, { locals c with x1 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x18), x2 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x10) }⟩ := by rw [seen_eq]; rfl
+      finish ⟨c1, m1, { locals c with x1 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x18), x2 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x10) }⟩ := by rw [seen_eq]; rfl
 theorem new_shape : New.entry_1 ⟨c, Spec.seen c m, locals c⟩ =
     .call (.host "imp_clock_gettime") (asked c) (Spec.seen c m) (fun c m => .throw c m) fun c1 m1 _ =>
       if !inside m1 (c.sp + 0xffffffffffffffe0#64) 16 8 then .trap else if !inside m1 (c.sp + 0xffffffffffffffe0#64) 24 8 then .trap else
-      .goto .now_end ⟨c1, m1, { locals c with x1 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x18), x2 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x10) }⟩ := rfl
-theorem last_ends (s : St R) : ∃ f, Runs call New.step (New.now_end s) w f ∧ Runs call Old.step (New.now_end s) w f := by
-  unfold New.now_end; dsimp only
-  split <;> exact ⟨_, Runs.now rfl, Runs.now rfl⟩
+      .goto .now_end ⟨c1, m1, { locals c with x0 := 1000000000#64, x30 := 0x23fba38#64, x1 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x18), x2 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x10) }⟩ := rfl
+theorem last_ends (s : St R) : ∃ f, Runs call New.step (New.now_end {s with r := { s.r with x0 := 1000000000#64, x30 := 0x23fba38#64 }}) w f ∧
+    Runs call Old.step (finish s) w f := by
+  unfold New.now_end finish; dsimp only
+  split; · exact ⟨_, Runs.now rfl, Runs.now rfl⟩
+  exact ⟨_, Runs.goto (Runs.now rfl), Runs.now rfl⟩
 
 -- where the block does nothing both versions end alike
 theorem passes (h : inside m (c.sp + 0xffffffffffffffe0#64) 0 16 = true → New.entry c m = .goto .entry_1 ⟨c, Spec.seen c m, locals c⟩)
@@ -56,27 +64,34 @@ theorem passes (h : inside m (c.sp + 0xffffffffffffffe0#64) 0 16 = true → New.
     obtain ⟨f, p, q⟩ := last_ends (call := call) (w := w1) ⟨c1, m1, { locals c with x1 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x18), x2 := ld64 m1 (at' (c.sp + 0xffffffffffffffe0#64) + 0x10) }⟩
     exact ⟨f, q, Runs.goto p⟩
 
+theorem unedited (d : Spec.closing c.x30 = false) (i : inside m (c.sp + 0xffffffffffffffe0#64) 0 16 = true) :
+    New.entry c m = .goto .entry_1 ⟨c, Spec.seen c m, locals c⟩ := by
+  unfold Spec.closing Spec.draw at d
+  unfold New.entry; dsimp only [pick]; rw [i, seen_eq]; bools
+  simp only [Bool.or_eq_false_iff] at d
+  rw [d.1, d.2]; rfl
+
 theorem others : Spec.others := by
   intro σ call w c m h f
-  have h' : BitVec.ule (c.x30 - 0x453ead0#64) 0x138#64 = false := h
-  obtain ⟨g, p, q⟩ := passes (call := call) (w := w) (c := c) (m := m) (fun i => by unfold New.entry; dsimp only; rw [i, h', seen_eq]; bools; rfl)
+  obtain ⟨g, p, q⟩ := passes (call := call) (w := w) (c := c) (m := m) (unedited h)
     (fun i => by unfold New.entry; dsimp only; rw [i]; rfl)
   exact ⟨fun r => Runs.unique p r ▸ q, fun r => Runs.unique q r ▸ p⟩
 
 -- the block's test, once a draw calls: its reads lie in the memory
-theorem test (i : inside m (c.sp + 0xffffffffffffffe0#64) 0 16 = true) (h : BitVec.ule (c.x30 - Spec.draw) 0x138#64 = true) (t : Spec.there (Spec.seen c m) = true) :
+theorem test (i : inside m (c.sp + 0xffffffffffffffe0#64) 0 16 = true) (h : Spec.closing c.x30 = true) (t : Spec.there (Spec.seen c m) = true) :
     New.entry c m = if Spec.never (Spec.seen c m) then
-      .goto .now_end ⟨{ c with x3 := 0#64, x4 := 0#64, x5 := 0#64, x6 := 0#64, x7 := 0#64, x8 := 0#64, v0 := 0#128, v1 := 0#128, v2 := 0#128, v3 := 0#128, v4 := 0#128, v5 := 0#128, v6 := 0#128, v7 := 0#128 },
-        st64 (Spec.seen c m) (at' (Spec.statistics (Spec.seen c m)) + 0x98) 0xa000000000000000#64, { locals c with x1 := 0#64, x2 := 0#64 }⟩
+      .goto .now_end ⟨c,
+        st64 (Spec.seen c m) (at' (Spec.statistics (Spec.seen c m)) + 0x98) 0xa000000000000000#64, { locals c with x1 := 1#64, x2 := 0#64 }⟩
       else .goto .entry_1 ⟨c, Spec.seen c m, locals c⟩ := by
-  have h' : BitVec.ule (c.x30 - 0x453ead0#64) 0x138#64 = true := h
+  unfold Spec.closing Spec.draw at h
   simp only [Spec.there, Bool.and_eq_true] at t
   obtain ⟨⟨⟨t1, t2⟩, t3⟩, t4⟩ := t
   have t6 : inside (Spec.seen c m) (ld64 (Spec.seen c m) (at' Spec.global)) 472 8 = true := by
     simp only [inside, decide_eq_true_eq] at t2 ⊢; omega
   rw [seen_eq] at *
   unfold New.entry; dsimp only [pick]
-  rw [i, h']; bools
+  rw [i]; bools
+  rw [h]; bools
   generalize st128 m _ _ = m1 at *
   unfold Spec.never Spec.settings Spec.statistics Spec.global at *
   rw [t1, t2]; bools
@@ -99,8 +114,8 @@ theorem skips : Spec.skips := by
   unfold New.now_end; dsimp only [locals]
   rw [back, show inside (st64 (Spec.seen c m) (at' (Spec.statistics (Spec.seen c m)) + 0x98) 0xa000000000000000#64) (c.sp + 0xffffffffffffffe0#64) 0 16 = true from i]
   bools
-  refine Runs.now ?_
-  simp only [Step.eval, lane_of64_0, lane_of64_1, BitVec.zero_mul, BitVec.add_zero, show c.sp + 0xffffffffffffffe0#64 + 0x20#64 = c.sp by bv_omega]
+  refine Runs.goto (Runs.now ?_)
+  simp only [New.step, New.now_return, Step.eval, lane_of64_0, lane_of64_1, show c.sp + 0xffffffffffffffe0#64 + 0x20#64 = c.sp by bv_omega]
   rfl
 
 theorem old_stops {call : World σ} : ∃ f, (Old.entry c m).eval call w = .inr f := by
@@ -114,17 +129,51 @@ theorem old_stops {call : World σ} : ∃ f, (Old.entry c m).eval call w = .inr 
     dsimp only
     split; · exact ⟨_, rfl⟩
     split; · exact ⟨_, rfl⟩
-    unfold New.now_end; dsimp only
+    unfold finish; dsimp only
     split <;> exact ⟨_, rfl⟩
 theorem final_inj {L R : Type} : ∀ {a b : Answer σ}, a.final (L := L) (R := R) = b.final → a = b
   | .ret .., .ret .., h => by simp only [Answer.final, Final.ret.injEq] at h; simp only [h]
   | .throw .., .throw .., h => by simp only [Answer.final, Final.throw.injEq] at h; simp only [h]
   | .trap, .trap, _ => rfl
 
--- a call that finds an option on is answered alike in both worlds
-theorem calls_eq {plain : σ → Callee → Ctx → Mem → Bool} {old new : World σ} (ws : Spec.Worlds plain old new) (h : (Spec.there (Spec.seen c m) && !Spec.never (Spec.seen c m)) = true) :
+theorem same (on : Spec.closing c.x30 = false ∨ (Spec.there (Spec.seen c m) && !Spec.never (Spec.seen c m)) = true) :
+    ∃ f, Runs call Old.step (Old.entry c m) w f ∧ Runs call New.step (New.entry c m) w f := by
+  refine passes ?_ (fun i => by unfold New.entry; dsimp only; rw [i]; rfl)
+  intro i
+  cases d : Spec.closing c.x30
+  · exact unedited d i
+  · have h := on.resolve_left (by rw [d]; decide)
+    rw [Bool.and_eq_true, Bool.not_eq_true'] at h
+    rw [test i d h.1, h.2]; rfl
+
+variable {w' : σ} {c' : Ctx} {m' : Mem} {v : V128}
+theorem ordinary (h : Runs call Old.step (Old.entry c m) w (.ret w' c' m' v)) :
+    c'.x0 = c'.x1 + c'.x2 * 1000000000#64 := by
+  obtain ⟨f,e⟩ := old_stops (call := call) (w := w) (c := c) (m := m)
+  rw [Runs.unique (Runs.now e) h] at e
+  rw [old_shape] at e
+  split at e; · cases e
+  simp only [Step.eval] at e
+  cases z : call w (.host "imp_clock_gettime") (asked c) (Spec.seen c m) <;> rw [z] at e
+  · dsimp only at e
+    split at e; · cases e
+    split at e; · cases e
+    unfold finish at e; dsimp only at e
+    split at e; · cases e
+    cases e; rfl
+  · cases e
+  · cases e
+
+theorem normal (on : Spec.closing c.x30 = false ∨ (Spec.there (Spec.seen c m) && !Spec.never (Spec.seen c m)) = true)
+    (h : Runs call New.step (New.entry c m) w (.ret w' c' m' v)) :
+    c'.x0 = c'.x1 + c'.x2 * 1000000000#64 := by
+  obtain ⟨_, p, q⟩ := same (call := call) (w := w) on
+  exact ordinary (Runs.unique q h ▸ p)
+
+variable {plain : σ → Callee → Ctx → Mem → Bool} {old new : World σ}
+theorem matching (ws : Spec.Worlds plain old new)
+    (on : Spec.closing c.x30 = false ∨ (Spec.there (Spec.seen c m) && !Spec.never (Spec.seen c m)) = true) :
     new w (.guest Spec.now) c m = old w (.guest Spec.now) c m := by
-  rw [Bool.and_eq_true, Bool.not_eq_true'] at h
   obtain ⟨f, e⟩ := old_stops (call := old) (w := w) (c := c) (m := m)
   have e' : (Old.entry c m).eval new w = .inr f := by
     rw [← e, old_shape]
@@ -133,21 +182,25 @@ theorem calls_eq {plain : σ → Callee → Ctx → Mem → Bool} {old new : Wor
     split
     · split; · rfl
       split; · rfl
-      unfold New.now_end; dsimp only
+      unfold finish; dsimp only
       split <;> rfl
     · rfl
     · rfl
-  obtain ⟨g, p, q⟩ := passes (call := new) (w := w) (c := c) (m := m)
-    (fun i => by
-      cases d : BitVec.ule (c.x30 - Spec.draw) 0x138#64
-      · have d : BitVec.ule (c.x30 - 0x453ead0#64) 0x138#64 = false := d
-        unfold New.entry; dsimp only; rw [i, d, seen_eq]; bools; rfl
-      · rw [test i d h.1, h.2]; rfl)
-    (fun i => by unfold New.entry; dsimp only; rw [i]; rfl)
+  obtain ⟨g, p, q⟩ := same (call := new) (w := w) on
   cases Runs.unique p (Runs.now e')
   have a := ws.fast w c m f q; have b := ws.slow w c m f (Runs.now e)
   simp only [Step.eval, Sum.inr.injEq] at a b
   exact final_inj (a.trans b.symm)
+
+theorem calls_eq (ws : Spec.Worlds plain old new) (h : (Spec.there (Spec.seen c m) && !Spec.never (Spec.seen c m)) = true) :
+    new w (.guest Spec.now) c m = old w (.guest Spec.now) c m := matching ws (.inr h)
+
+theorem opening (ws : Spec.Worlds plain old new) (h : c.x30 = Spec.draw + 0x34#64) :
+    new w (.guest Spec.now) c m = old w (.guest Spec.now) c m := matching ws (.inl (by rw [h]; decide))
+theorem seconds : Spec.seconds := by
+  rintro σ call w w' c c' m m' v (h | ⟨on,h⟩)
+  · exact ordinary h
+  · exact normal on h
 end ClockProof
 
 namespace DrawProof
@@ -188,7 +241,6 @@ theorem runs_loose {L R : Type} {step : L → St R → Step L R} {a b : World σ
       · exact r
       · exact ih r
 
-theorem step_eq : New.step = Old.step := by funext l s; cases l <;> rfl
 theorem entry_eq : New.entry = Old.entry := rfl
 theorem timing_le (plain : σ → Callee → Ctx → Mem → Bool) (call : World σ) (w : σ) (f : Callee) (c : Ctx) (m : Mem) :
     Spec.timing plain call w f c m = .trap ∨ Spec.timing plain call w f c m = call w f c m := by
@@ -215,12 +267,6 @@ theorem timing_eq {plain : σ → Callee → Ctx → Mem → Bool} {old new : Wo
     split
     · rename_i p; exact (ws.rest w _ c m p (h _)).symm
     · rfl
-theorem shown : Spec.shown := by
-  intro σ plain old new ws w c m f ne r
-  rw [step_eq, entry_eq, ← timing_eq ws, or_self] at r
-  rw [step_eq, entry_eq]
-  exact ⟨runs_loose (timing_le plain old) ne r, runs_loose (timing_le plain new) ne (timing_eq ws ▸ r)⟩
-
 /-! Both settings at "never": the two runs go side by side -/
 open Spec (Near Clear Side Kept Thrown Args Asks Alike Ends)
 
@@ -263,38 +309,166 @@ theorem side_kept {a b a' b' : Ctx} (h : Side a b) (k : Kept a a') (g : Kept b b
     k.v15.trans (h.v15.trans g.v15.symm)⟩
 
 section
-variable {L R : Type} {step : L → St R → Step L R} {old new : World σ} {Rel : σ → L → St R → St R → Prop} {Q : Final σ L R → Final σ L R → Prop}
+variable {old new : World σ} {Rel : σ → L → St R → St R → Prop} {Q : Final σ L R → Final σ L R → Prop}
+-- The two elapsed-time labels take one extra block before the same exit.
 def Meets (old new : World σ) (Rel : σ → L → St R → St R → Prop) (Q : Final σ L R → Final σ L R → Prop) (a b : Step L R) (w : σ) : Prop :=
-  match a.eval old w, b.eval new w with
-  | .inl (w1, l1, s), .inl (w2, l2, t) => w1 = w2 ∧ l1 = l2 ∧ Rel w1 l1 s t
-  | .inr f, .inr g => Q f g
-  | _, _ => False
-theorem lock (h : ∀ w l s t, Rel w l s t → Meets old new Rel Q (step l s) (step l t) w) (n : Nat) : ∀ {a b : Step L R} {w : σ}, Meets old new Rel Q a b w →
-    (∀ f, run old step n a w = some f → ∃ g, run new step n b w = some g ∧ Q f g) ∧ (∀ g, run new step n b w = some g → ∃ f, run old step n a w = some f ∧ Q f g) := by
-  induction n with
-  | zero => intro a b w _; exact ⟨fun f r => by simp [run] at r, fun f r => by simp [run] at r⟩
-  | succ n ih =>
+  (∃ i j u l s t, Comes old Old.step i a w u l s ∧ Comes new New.step j b w u l t ∧ Rel u l s t) ∨
+  (∃ f g, Runs old Old.step a w f ∧ Runs new New.step b w g ∧ Q f g)
+
+theorem lock (h : ∀ w l s t, Rel w l s t → Meets old new Rel Q (Old.step l s) (New.step l t) w) (n : Nat) :
+    ∀ {a b : Step L R} {w : σ}, Meets old new Rel Q a b w →
+    (∀ f, run old Old.step n a w = some f → ∃ g, Runs new New.step b w g ∧ Q f g) ∧
+    (∀ g, run new New.step n b w = some g → ∃ f, Runs old Old.step a w f ∧ Q f g) := by
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
     intro a b w m
-    unfold Meets at m
-    simp only [run]
-    split at m
-    · rename_i e1 e2; rw [e1, e2]; obtain ⟨rfl, rfl, r⟩ := m; exact ih (h _ _ _ _ r)
-    · rename_i e1 e2; rw [e1, e2]
-      exact ⟨fun _ r => ⟨_, rfl, Option.some.inj r ▸ m⟩, fun _ r => ⟨_, rfl, Option.some.inj r ▸ m⟩⟩
-    · exact m.elim
+    rcases m with ⟨i,j,u,l,s,t,x,y,r⟩ | ⟨f,g,x,y,r⟩
+    · constructor
+      · intro f p
+        have := x.short p
+        obtain ⟨k, rfl⟩ : ∃ k, n = i + 1 + k := ⟨n - (i+1), by omega⟩
+        rw [x.run k] at p
+        obtain ⟨g,q,z⟩ := (ih k (by omega) (h u l s t r)).1 f p
+        exact ⟨g,y.runs q,z⟩
+      · intro g p
+        have := y.short p
+        obtain ⟨k, rfl⟩ : ∃ k, n = j + 1 + k := ⟨n - (j+1), by omega⟩
+        rw [y.run k] at p
+        obtain ⟨f,q,z⟩ := (ih k (by omega) (h u l s t r)).2 g p
+        exact ⟨f,x.runs q,z⟩
+    · exact ⟨fun _ p => ⟨g,y,Runs.unique x ⟨n,p⟩ ▸ r⟩, fun _ p => ⟨f,x,Runs.unique y ⟨n,p⟩ ▸ r⟩⟩
+
+variable {a b a' b' : Step L R} {w w' : σ}
+theorem ends {f g : Final σ L R} (r : Q f g) (x : a.eval old w = .inr f := by rfl) (y : b.eval new w = .inr g := by rfl) :
+    Meets old new Rel Q a b w := .inr ⟨f,g,Runs.now x,Runs.now y,r⟩
+theorem run_same {X : L → St R → Step L R} {f : Final σ L R}
+    (e : a.eval old w = a'.eval old w') (r : Runs old X a' w' f) : Runs old X a w f := by
+  obtain ⟨n,r⟩ := r
+  cases n
+  · cases r
+  · rename_i n; exact ⟨n+1, by simpa only [run,e] using r⟩
+theorem across (x : a.eval old w = a'.eval old w') (y : b.eval new w = b'.eval new w')
+    (h : Meets old new Rel Q a' b' w') : Meets old new Rel Q a b w := by
+  rcases h with ⟨i,j,u,l,s,t,p,q,r⟩ | ⟨f,g,p,q,r⟩
+  · exact .inl ⟨i,j,u,l,s,t,Comes.of_eval x p,Comes.of_eval y q,r⟩
+  · exact .inr ⟨_,_,run_same x p,run_same y q,r⟩
+theorem more {l : L} {s : St R} (h : Meets old new Rel Q a (New.step l s) w) :
+    Meets old new Rel Q a (.goto l s) w := by
+  rcases h with ⟨i,j,u,l',s',t,p,q,r⟩ | ⟨f,g,p,q,r⟩
+  · exact .inl ⟨i,j+1,u,l',s',t,p,⟨w,l,s,rfl,q⟩,r⟩
+  · exact .inr ⟨_,_,p,Runs.goto q,r⟩
 theorem meets_call {f f' : Callee} {c c' : Ctx} {m m' : Mem} {pad pad' : Ctx → Mem → Step L R} {k k' : Ctx → Mem → V128 → Step L R} {w : σ}
     (h : match old w f c m, new w f' c' m' with
       | .ret w1 c1 m1 v1, .ret w2 c2 m2 v2 => w1 = w2 ∧ Meets old new Rel Q (k c1 m1 v1) (k' c2 m2 v2) w1
       | .throw w1 c1 m1, .throw w2 c2 m2 => w1 = w2 ∧ Meets old new Rel Q (pad c1 m1) (pad' c2 m2) w1
       | .trap, .trap => Q .trap .trap
       | _, _ => False) : Meets old new Rel Q (.call f c m pad k) (.call f' c' m' pad' k') w := by
-  unfold Meets; simp only [Step.eval]
   split at h
-  · rename_i e1 e2; rw [e1, e2]; obtain ⟨rfl, h⟩ := h; exact h
-  · rename_i e1 e2; rw [e1, e2]; obtain ⟨rfl, h⟩ := h; exact h
-  · rename_i e1 e2; rw [e1, e2]; exact h
+  · rename_i e1 e2; obtain ⟨rfl,h⟩ := h
+    exact across (by simp only [Step.eval,e1]) (by simp only [Step.eval,e2]) h
+  · rename_i e1 e2; obtain ⟨rfl,h⟩ := h
+    exact across (by simp only [Step.eval,e1]) (by simp only [Step.eval,e2]) h
+  · rename_i e1 e2; exact ends h (by simp only [Step.eval,e1]) (by simp only [Step.eval,e2])
   · exact h.elim
 end
+
+-- A real return never takes the branch reserved for a skipped clock.
+theorem even (x y : U64) : ((x + y * 1000000000#64) ^^^ x) &&& 1#64 = 0#64 := by
+  have e := BitVec.and_setWidth_allOnes 63 1 ((x + y * 1000000000#64) ^^^ x)
+  rw [BitVec.setWidth_xor, BitVec.setWidth_add _ _ (by decide), BitVec.setWidth_mul _ _ (by decide),
+    show (1000000000#64).setWidth 1 = 0#1 by decide, BitVec.mul_zero, BitVec.add_zero, BitVec.xor_self] at e
+  exact e
+
+section
+variable {plain : σ → Callee → Ctx → Mem → Bool} {old new : World σ} {call : World σ} {w : σ}
+theorem real (ws : Spec.Worlds plain old new) {c m w' c' m' v}
+    (e : Spec.timing plain old w (.guest Spec.now) c m = .ret w' c' m' v) :
+    ((c'.x0 ^^^ c'.x1) &&& 1#64) = 0#64 := by
+  rcases timing_le plain old w (.guest Spec.now) c m with t | t
+  · rw [t] at e; cases e
+  rw [t] at e
+  obtain ⟨f,h⟩ := ClockProof.old_stops (call := old) (w := w) (c := c) (m := m)
+  have p := ws.slow w c m f (Runs.now h)
+  simp only [Step.eval, e, Answer.final, Sum.inr.injEq] at p
+  subst f
+  rw [ClockProof.ordinary (Runs.now h)]
+  exact even _ _
+
+def common : L → Prop
+  | .draw_elapsed | .unwind_elapsed => False
+  | _ => True
+def Identical (_ : σ) (l : L) (s t : St R) : Prop := common l ∧ s = t
+local notation "Pair" => Meets call call Identical Eq
+theorem same_step {t : Step L R} (h : Leads call (fun _ l _ => common l) (fun _ => True) t w) : Pair t t w := by
+  cases e : t.eval call w with
+  | inl p =>
+    obtain ⟨u,l,s⟩ := p
+    exact .inl ⟨0,0,u,l,s,s,e,e,h.next e,rfl⟩
+  | inr f => exact .inr ⟨f,f,Runs.now e,Runs.now e,rfl⟩
+
+theorem together {f c m pad} {k k' : Ctx → Mem → V128 → Step L R}
+    (ok : ∀ w' c' m' v, call w f c m = .ret w' c' m' v → Pair (k c' m' v) (k' c' m' v) w')
+    (ex : ∀ w' c' m', Pair (pad c' m') (pad c' m') w') :
+    Pair (.call f c m pad k) (.call f c m pad k') w := by
+  refine meets_call ?_
+  cases e : call w f c m with
+  | ret => exact ⟨rfl,ok _ _ _ _ e⟩
+  | throw => exact ⟨rfl,ex _ _ _⟩
+  | trap => rfl
+
+theorem pair_guard {p : Bool} {a b : Step L R} (h : Pair a b w) : Pair (if !p then .trap else a) (if !p then .trap else b) w := by
+  cases p
+  · exact .inr ⟨.trap,.trap,Runs.now rfl,Runs.now rfl,rfl⟩
+  · exact h
+
+variable (ws : Spec.Worlds plain old new)
+local notation "Timed" => Spec.timing plain old
+include ws in
+theorem timed_steps (w : σ) (l : L) (s t : St R) (h : Identical w l s t) :
+    Meets Timed Timed Identical Eq (Old.step l s) (New.step l t) w := by
+  obtain ⟨valid,rfl⟩ := h
+  cases l
+  case draw_elapsed | unwind_elapsed => exact valid.elim
+  case L130 =>
+    dsimp only [Old.step, New.step, Old.L130, New.L130]
+    refine together ?_ (fun _ _ _ => same_step (by leads))
+    intro u c m v e
+    rw [real ws e]
+    refine more ?_
+    dsimp only [New.step, New.unwind_elapsed]
+    refine same_step ?_
+    leads <;> trivial
+  case Lc8 =>
+    dsimp only [Old.step, New.step, Old.Lc8, New.Lc8]
+    refine pair_guard (pair_guard (together ?_ (fun _ _ _ => same_step (by leads <;> trivial))))
+    intro u c m v _
+    refine pair_guard (pair_guard (together ?_ (fun _ _ _ => same_step (by leads))))
+    intro u' c' m' v' e
+    rw [real ws e]
+    refine more ?_
+    dsimp only [New.step, New.draw_elapsed]
+    refine same_step ?_
+    leads <;> trivial
+  all_goals
+    refine same_step ?_
+    dsimp only [Old.step, Old.L124, Old.L128, Old.L12c, Old.L84, Old.Lac, Old.Lb0, Old.Lc0, Old.R128, Old.R12c, Old.R130, Old.unwind_, Old.unwind__1]
+    leads <;> trivial
+end
+
+theorem shown : Spec.shown := by
+  intro σ plain old new ws w c m f ne r
+  rw [entry_eq, ← timing_eq ws] at r
+  rw [entry_eq]
+  have start : Meets (Spec.timing plain old) (Spec.timing plain old) Identical Eq (Old.entry c m) (Old.entry c m) w := by
+    refine same_step ?_
+    unfold Old.entry; dsimp only
+    leads <;> trivial
+  have h := fun n => lock (timed_steps ws) n start
+  suffices Runs (Spec.timing plain old) Old.step (Old.entry c m) w f ∧ Runs (Spec.timing plain old) New.step (Old.entry c m) w f from
+    ⟨runs_loose (timing_le plain old) ne this.1, runs_loose (timing_le plain new) ne (timing_eq ws ▸ this.2)⟩
+  rcases r with ⟨n,p⟩ | ⟨n,p⟩
+  · obtain ⟨g,q,rfl⟩ := (h n).1 f p; exact ⟨⟨n,p⟩,q⟩
+  · obtain ⟨g,q,rfl⟩ := (h n).2 f p; exact ⟨q,⟨n,p⟩⟩
 
 -- addresses a little below the stack pointer
 theorem at_down {x : U64} (k : U64) (h : 65536 ≤ (at' x).toNat) (hk : k.toNat ≤ 65536) : at' (x - k) = at' x - k := by
@@ -356,7 +530,7 @@ theorem clock_old (h : Good w m) (csp : c.sp = sp) : ∃ c1 m1, old w (.guest Sp
     rw [ClockProof.old_shape, i 0 16]; bools
     refine Runs.call e ?_
     rw [j 16 8, j 24 8]; bools
-    unfold Clock.New.now_end; dsimp only [ClockProof.locals]
+    unfold ClockProof.finish; dsimp only [ClockProof.locals]
     rw [j 0 16, back]; bools
     exact Runs.now rfl
   have q := ws.slow _ _ _ _ q
@@ -364,8 +538,8 @@ theorem clock_old (h : Good w m) (csp : c.sp = sp) : ∃ c1 m1, old w (.guest Sp
   refine ⟨_, _, ClockProof.final_inj (L := Clock.L) (R := Clock.R) q, ⟨k.x19, k.x20, k.x21, k.x22, k.x23, k.x24, k.x25, k.x26, k.x27, k.x28,
     by simp only [lane_of64_0], by show c.sp + 0xffffffffffffffe0#64 + 0x20#64 = c.sp; bv_omega, k.v8, k.v9, k.v10, k.v11, k.v12, k.v13, k.v14, k.v15⟩, ?_⟩
   exact near_trans n1 (near_dead t (by bv_omega))
-theorem clock_new (h : Good w m) (csp : c.sp = sp) (d : BitVec.ule (c.x30 - Spec.draw) 0x138#64 = true) :
-    ∃ c1 m1, new w (.guest Spec.now) c m = .ret w c1 m1 0 ∧ Kept c c1 ∧ Near (at' sp) (at' G + 0x98) m m1 := by
+theorem clock_new (h : Good w m) (csp : c.sp = sp) (d : Spec.closing c.x30 = true) :
+    ∃ c1 m1, new w (.guest Spec.now) c m = .ret w c1 m1 0 ∧ Kept c c1 ∧ c1.x0 = 0 ∧ c1.x1 = 1 ∧ Near (at' sp) (at' G + 0x98) m m1 := by
   have n1 := seen_near (m := m) g csp
   have g1 := g.near _ _ _ h n1
   obtain ⟨a, b, e⟩ := g.never w _ g1
@@ -377,14 +551,14 @@ theorem clock_new (h : Good w m) (csp : c.sp = sp) (d : BitVec.ule (c.x30 - Spec
     constructor <;> bv_omega)
   have q := ws.fast _ _ _ _ q
   simp only [Step.eval, Sum.inr.injEq] at q
-  refine ⟨_, _, ClockProof.final_inj (L := Clock.L) (R := Clock.R) q, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
+  refine ⟨_, _, ClockProof.final_inj (L := Clock.L) (R := Clock.R) q, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl, ?_⟩
   rw [e]
   exact near_trans n1 (near_field (Same.refl.put (by simp)))
 end
 
 -- what holds of the two states at a label
 structure In (Good : Mem → Prop) (sp F : U64) (s t : St R) : Prop where
-  r : t.r = { s.r with x19 := t.r.x19 }
+  r : t.r = { s.r with x8 := t.r.x8, x9 := t.r.x9 }
   rsp : s.r.sp = sp
   side : Side s.c t.c
   mem : Near (at' sp) F s.m t.m
@@ -398,7 +572,7 @@ def Rel (Good : σ → Mem → Prop) (Bound : σ → Prop) (Flies : U64 → Prop
   | .L128 | .L12c | .L130 => s.c.sp = sp ∧ Flies s.r.x0
   | .R128 | .R12c | .R130 => s.c.sp = sp ∧ Thrown s.c t.c ∧ Flies s.c.x0
   | .unwind_ | .unwind__1 => Thrown s.c t.c ∧ Flies s.c.x0
-  | .Lac | .Lb0 | .L124 => False
+  | .Lac | .Lb0 | .L124 | .draw_elapsed | .unwind_elapsed => False
 
 section
 variable (g : Spec.Game old plain Good Bound Flies gl binds verts buf count start S E G sp) (ws : Spec.Worlds plain old new)
@@ -424,14 +598,23 @@ theorem both {a : U64} {n : Nat} {pad pad' : Ctx → Mem → Step L R} {k k' : C
   | trap => trivial
 -- a call of the clock in both: they answer on their own, and the runs go on with near memories
 theorem clocks {pad pad' : Ctx → Mem → Step L R} {k k' : Ctx → Mem → V128 → Step L R} (side : Side c c') (csp : c.sp = sp)
-    (d : BitVec.ule (c'.x30 - Spec.draw) 0x138#64 = true) (near : Near (at' sp) F m m') (good : Good w m) (good' : Good w m')
-    (h : ∀ c1 c1' m1 m1', Side c1 c1' → c1.sp = sp → Near (at' sp) F m1 m1' → Good w m1 → Good w m1' → Go (k c1 m1 0) (k' c1' m1' 0) w) :
+    (d : Spec.closing c'.x30 = true) (near : Near (at' sp) F m m') (good : Good w m) (good' : Good w m')
+    (h : ∀ c1 c1' m1 m1', c1'.x0 = 0 → c1'.x1 = 1 → Side c1 c1' → c1.sp = sp → Near (at' sp) F m1 m1' → Good w m1 → Good w m1' → Go (k c1 m1 0) (k' c1' m1' 0) w) :
     Go (.call (.guest Spec.now) c m pad k) (.call (.guest Spec.now) c' m' pad' k') w := by
   obtain ⟨c1, m1, e1, k1, n1⟩ := clock_old (w := w) (c := c) g ws good csp
-  obtain ⟨c2, m2, e2, k2, n2⟩ := clock_new (w := w) (c := c') g ws good' (side.sp ▸ csp) d
+  obtain ⟨c2, m2, e2, k2, z, o, n2⟩ := clock_new (w := w) (c := c') g ws good' (side.sp ▸ csp) d
   refine meets_call ?_
   rw [e1, e2]
-  exact ⟨rfl, h _ _ _ _ (side_kept side k1 k2) (k1.sp.trans csp) (near_trans (near_symm n1) (near_trans near n2)) (g.near _ _ _ good n1) (g.near _ _ _ good' n2)⟩
+  exact ⟨rfl, h _ _ _ _ z o (side_kept side k1 k2) (k1.sp.trans csp) (near_trans (near_symm n1) (near_trans near n2)) (g.near _ _ _ good n1) (g.near _ _ _ good' n2)⟩
+theorem opening_call {pad : Ctx → Mem → Step L R} {k : Ctx → Mem → V128 → Step L R} (csp : c.sp = sp)
+    (d : c.x30 = Spec.draw + 0x34#64) (good : Good w m)
+    (h : ∀ c1 m1, Side c1 c1 → c1.sp = sp → Near (at' sp) F m1 m1 → Good w m1 → Good w m1 → Go (k c1 m1 0) (k c1 m1 0) w) :
+    Go (.call (.guest Spec.now) c m pad k) (.call (.guest Spec.now) c m pad k) w := by
+  obtain ⟨c1,m1,e,k1,n⟩ := clock_old (w := w) (c := c) g ws good csp
+  have good1 := g.near _ _ _ good n
+  refine meets_call ?_
+  rw [ClockProof.opening ws d, e]
+  exact ⟨rfl,h _ _ ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩ (k1.sp.trans csp) near_refl good1 good1⟩
 -- the addition in both, of different times
 theorem adds {pad pad' : Ctx → Mem → Step L R} {k k' : Ctx → Mem → V128 → Step L R} {d d' : U64} (side : Side c c') (csp : c.sp = sp)
     (near : Near (at' sp) F m m') (good : Good w m) (good' : Good w m')
@@ -450,7 +633,7 @@ theorem args1 (a : c.x0 = c'.x0) : Args 1 c c' := ⟨fun _ => a, fun x => absurd
 omit g ws in
 theorem args2 (a : c.x0 = c'.x0) (b : c.x1 = c'.x1) : Args 2 c c' := ⟨fun _ => a, fun _ => b, fun x => absurd x (by decide), fun x => absurd x (by decide)⟩
 omit g ws in
-theorem trap : Go .trap .trap w := trivial
+theorem trap : Go .trap .trap w := ends (f := .trap) (g := .trap) trivial
 omit g ws in
 theorem guard {p : Bool} {a b : Step L R} (h : Go a b w) : Go (if !p then .trap else a) (if !p then .trap else b) w := by
   cases p
@@ -460,13 +643,13 @@ omit g ws in
 theorem branch {p : Prop} [Decidable p] {a b a' b' : Step L R} (x : Go a a' w) (y : Go b b' w) : Go (if p then a else b) (if p then a' else b') w := by
   split <;> assumption
 omit g ws in
-theorem to {l : L} {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w l s t) : Go (.goto l s) (.goto l t) w := ⟨rfl, rfl, h⟩
+theorem to {l : L} {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w l s t) : Go (.goto l s) (.goto l t) w := .inl ⟨0,0,w,l,s,t,rfl,rfl,h⟩
 
 theorem bc0 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .Lc0 s t) : Go (Old.Lc0 s) (Old.Lc0 t) w := by
   obtain ⟨c, m, r⟩ := s; obtain ⟨c', m', r'⟩ := t
   obtain ⟨⟨e, rsp, side, mem, good, good'⟩, csp, rfl, rfl, rfl, p21, p22, bd⟩ := h
   dsimp only at *
-  generalize r'.x19 = y at e; subst e
+  generalize r'.x8 = y at e; generalize r'.x9 = z at e; subst e
   subst rsp
   obtain ⟨-, -, -, -, -, -, c7, -⟩ := g.clear
   unfold Old.Lc0; dsimp only
@@ -478,7 +661,7 @@ theorem b84 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .
   obtain ⟨c, m, r⟩ := s; obtain ⟨c', m', r'⟩ := t
   obtain ⟨⟨e, rsp, side, mem, good, good'⟩, csp, rfl, rfl, rfl, p21, p22⟩ := h
   dsimp only at *
-  generalize r'.x19 = y at e; subst e
+  generalize r'.x8 = y at e; generalize r'.x9 = z at e; subst e
   subst rsp
   obtain ⟨-, -, -, -, -, c6, -, c8, c9, c10, -⟩ := g.clear
   unfold Old.L84; dsimp only
@@ -486,7 +669,7 @@ theorem b84 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .
   refine guard ?_
   refine guard ?_
   refine guard ?_
-  refine both g ws { side with } csp rfl mem good good' (.buffer rfl rfl rfl)
+  refine both g ws (by constructor <;> first | rfl | exact side.x29 | exact side.sp) csp rfl mem good good' (.buffer rfl rfl rfl)
     (near_ld64 mem c10 ▸ .buffer rfl (by dsimp only; rw [near_ld32 mem c8]) rfl) (args2 rfl rfl) ?_ ?_
   · intro w1 c1 c1' m1 m1' v _ e1 si csp1 n g1 g2
     have bd : Bound w1 := g.fixes _ _ _ _ _ _ _ good rfl rfl e1
@@ -518,38 +701,42 @@ theorem frame_clear (k : U64) (n : Nat) (h : k.toNat + n ≤ 80) (hn : 0 < n) : 
   have := g.room
   exact ⟨by constructor <;> bv_omega, (show Rt.Apart (at' sp) 80 F 8 from g.frame).within k n h hn⟩
 
-theorem b130 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .L130 s t) : Go (Old.L130 s) (Old.L130 t) w := by
+theorem b130 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .L130 s t) : Go (Old.L130 s) (New.L130 t) w := by
   obtain ⟨c, m, r⟩ := s; obtain ⟨c', m', r'⟩ := t
   obtain ⟨⟨e, rsp, side, mem, good, good'⟩, csp, f⟩ := h
   dsimp only at *
-  generalize r'.x19 = y at e; subst e
-  unfold Old.L130; dsimp only
+  generalize r'.x8 = y at e; generalize r'.x9 = z at e; subst e
+  unfold Old.L130 New.L130; dsimp only
   refine clocks g ws { side with } csp (by dsimp only; decide) mem good good' ?_
-  intro c1 c1' m1 m1' si csp1 n g1 g2
+  intro c1 c1' m1 m1' z0 z1 si csp1 n g1 g2
+  rw [z0, z1]
+  refine more ?_
+  dsimp only [New.step, New.unwind_elapsed]
   obtain ⟨p1, i1, j1⟩ := place g g1; obtain ⟨p2, i2, j2⟩ := place g g2
   try dsimp only
   rw [p1, p2, i1, i2, j1, j2]; bools
-  refine adds g ws { si with } csp1 n g1 g2 ?_
+  refine adds (d' := 0#64) g ws { si with } csp1 n g1 g2 ?_
   intro c2 c2' m2 m2' v v' si csp2 n g1 g2
   have f : Flies (0#64 ||| (0#64 ||| r.x0)) := by simpa only [BitVec.zero_or] using f
-  refine both g ws { si with } csp2 rfl n g1 g2 (.resume f rfl) (.resume f rfl) (args1 rfl) ?_ ?_
+  refine both g ws (by constructor <;> first | rfl | exact si.x29 | exact si.sp) csp2 rfl n g1 g2 (.resume f rfl) (.resume f rfl) (args1 rfl) ?_ ?_
   · intro w1 c1 c1' m1 m1' v v' e
     exact absurd e (g.noreturn _ _ _ _ _ _ _ g1 f rfl)
   · intro w1 c1 c1' m1 m1' si th n g1 g2
+    refine ends ?_ rfl rfl
     exact ⟨rfl, si, th.1, n⟩
 
-theorem bc8 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .Lc8 s t) : Go (Old.Lc8 s) (Old.Lc8 t) w := by
+theorem bc8 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .Lc8 s t) : Go (Old.Lc8 s) (New.Lc8 t) w := by
   obtain ⟨c, m, r⟩ := s; obtain ⟨c', m', r'⟩ := t
   obtain ⟨⟨e, rsp, side, mem, good, good'⟩, csp, rfl, rfl, rfl, p21, p22, bd⟩ := h
   dsimp only at *
-  generalize r'.x19 = y at e; subst e
+  generalize r'.x8 = y at e; generalize r'.x9 = z at e; subst e
   subst rsp
   obtain ⟨-, c2, -, c4, -, -, -, -, -, -, c11⟩ := g.clear
-  unfold Old.Lc8; dsimp only
+  unfold Old.Lc8 New.Lc8; dsimp only
   rw [near_in mem, near_in mem, near_ld32 mem c4, near_ld64 mem c11]
   refine guard ?_
   refine guard ?_
-  refine both g ws { side with } csp rfl mem good good' (.elements bd rfl (by dsimp only; rw [p21, back32, BitVec.zero_or]) rfl (by dsimp only; rw [p22]) rfl)
+  refine both g ws (by constructor <;> first | rfl | exact side.x29 | exact side.sp) csp rfl mem good good' (.elements bd rfl (by dsimp only; rw [p21, back32, BitVec.zero_or]) rfl (by dsimp only; rw [p22]) rfl)
     (near_ld64 mem c11 ▸ .elements bd (by dsimp only; rw [near_ld32 mem c4]) (by dsimp only; rw [p21, back32, BitVec.zero_or]) rfl (by dsimp only; rw [p22]) rfl) ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl⟩ ?_ ?_
   · intro w1 c1 c1' m1 m1' v _ _ si csp1 n g1 g2
     try dsimp only
@@ -559,17 +746,21 @@ theorem bc8 {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F w .
     refine clocks g ws ?_ ?_ ?_ (near_put n) (g.counted _ _ g1) (near_ld64 n c2 ▸ g.counted _ _ g2) ?_
     · exact { si with }
     · exact csp1
-    · show BitVec.ule (0x453ebc4#64 - Spec.draw) 0x138#64 = true; decide
-    intro c1 c1' m1 m1' si csp1 n g1 g2
+    · show Spec.closing 0x453ebc4#64 = true; decide
+    intro c1 c1' m1 m1' z0 z1 si csp1 n g1 g2
+    rw [z0, z1]
+    refine more ?_
+    dsimp only [New.step, New.draw_elapsed]
     obtain ⟨p1, i1, j1⟩ := place g g1; obtain ⟨p2, i2, j2⟩ := place g g2
     try dsimp only
     rw [p1, p2, i1, i2, j1, j2]; bools
-    refine adds g ws { si with } csp1 n g1 g2 ?_
+    refine adds (d' := 0#64) g ws { si with } csp1 n g1 g2 ?_
     intro c2 c2' m2 m2' v v' si csp2 n g1 g2
     have f0 : Clear (at' r.sp) F (at' r.sp) 16 := by simpa using frame_clear g 0 16 (by decide) (by decide)
     try dsimp only
     rw [near_in n, near_ld128 n f0]
     refine guard ?_
+    refine ends ?_ rfl rfl
     exact ⟨rfl, rfl, { si with x29 := rfl, sp := rfl }, rfl, n⟩
   · intro w1 c1 c1' m1 m1' si th n g1 g2
     exact to ⟨⟨rfl, rfl, si, n, g1, g2⟩, th⟩
@@ -585,10 +776,10 @@ theorem bunwind {s t : St R} (h : Rel Good Bound Flies gl buf count start S sp F
     | exact to ⟨i, eq_of_beq (by assumption), th⟩
     | exact to ⟨i, th⟩
 
-theorem blocks (w : σ) (l : L) (s t : St R) (h : Rel Good Bound Flies gl buf count start S sp F w l s t) : Go (Old.step l s) (Old.step l t) w := by
+theorem blocks (w : σ) (l : L) (s t : St R) (h : Rel Good Bound Flies gl buf count start S sp F w l s t) : Go (Old.step l s) (New.step l t) w := by
   have land (l : L) (i : In (Good w) sp F s t) (csp : s.c.sp = sp) (th : Thrown s.c t.c)
       (fl : Flies s.c.x0) (up : ∀ s' t', In (Good w) sp F s' t' → s'.c.sp = sp → Flies s'.r.x0 → Rel Good Bound Flies gl buf count start S sp F w l s' t') : Rel Good Bound Flies gl buf count start S sp F w l
-      ⟨s.c, s.m, { s.r with sp := s.c.sp, x0 := s.c.x0 }⟩ ⟨t.c, t.m, { t.r with sp := t.c.sp, x0 := t.c.x0 }⟩ :=
+      ⟨s.c, s.m, { s.r with sp := s.c.sp, x0 := s.c.x0, x8 := s.c.x8, x9 := s.c.x9 }⟩ ⟨t.c, t.m, { t.r with sp := t.c.sp, x0 := t.c.x0, x8 := t.c.x8, x9 := t.c.x9 }⟩ :=
     up _ _ ⟨by dsimp only; rw [th.x0, i.side.sp]; conv => lhs; rw [i.r], csp, i.side, i.mem, i.good, i.good'⟩ csp fl
   cases l
   case L84 => exact b84 g ws h
@@ -604,7 +795,11 @@ theorem blocks (w : σ) (l : L) (s t : St R) (h : Rel Good Bound Flies gl buf co
   case R12c => exact to (land _ h.1 h.2.1 h.2.2.1 h.2.2.2 fun _ _ a b f => ⟨a, b, f⟩)
   case R130 => exact to (land _ h.1 h.2.1 h.2.2.1 h.2.2.2 fun _ _ a b f => ⟨a, b, f⟩)
   case unwind_ => exact bunwind g ws h
-  case unwind__1 => exact ⟨rfl, h.1.side, h.2.1, h.1.mem⟩
+  case unwind__1 =>
+    refine ends ?_ rfl rfl
+    exact ⟨rfl, h.1.side, h.2.1, h.1.mem⟩
+  case draw_elapsed => exact h.2.elim
+  case unwind_elapsed => exact h.2.elim
 
 omit g in
 theorem enters (g : Spec.Game old plain Good Bound Flies c.x0 c.x1 c.x2 c.x3 c.x4 c.x5 S E G (c.sp - 0x50#64)) (gM : Good w (Spec.pushed c m)) :
@@ -615,29 +810,25 @@ theorem enters (g : Spec.Game old plain Good Bound Flies c.x0 c.x1 c.x2 c.x3 c.x
   refine guard ?_
   unfold Spec.pushed at gM
   generalize c.sp - 0x50#64 = sp at g gM ⊢
-  refine clocks g ws ?_ ?_ ?_ near_refl gM gM ?_
-  · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  refine opening_call g ws ?_ ?_ gM ?_
   · rfl
-  · show BitVec.ule (0x453eb04#64 - Spec.draw) 0x138#64 = true; decide
-  intro c1 c1' m1 m1' si csp1 n g1 g2
-  refine both g ws { si with } csp1 rfl n g1 g2 (.bind rfl rfl rfl) (.bind rfl rfl rfl) (args2 rfl rfl) ?_ ?_
+  · rfl
+  intro c1 m1 si csp1 n g1 g2
+  refine both g ws (by constructor <;> rfl) csp1 rfl n g1 g2 (.bind rfl rfl rfl) (.bind rfl rfl rfl) (args2 rfl rfl) ?_ ?_
   · intro w1 c2 c2' m2 m2' v _ _ si csp2 n g1 g2
     obtain ⟨-, -, a3, -, a5, -, a7, -⟩ := g.clear
     rw [near_in n, g.state _ _ g1, g.state _ _ g2]
     refine guard ?_
-    refine both g ws { si with } csp2 rfl n g1 g2 (.attach rfl rfl rfl) (.attach rfl rfl rfl) (args2 rfl rfl) ?_ ?_
+    refine both g ws (by constructor <;> first | rfl | exact si.x19 | exact si.x20 | exact si.x29 | exact si.sp) csp2 rfl n g1 g2 (.attach rfl rfl rfl) (.attach rfl rfl rfl) (args2 rfl rfl) ?_ ?_
     · intro w1 c3' c3'' m3 m3' v _ _ si csp3 n g1 g2
       rw [near_in n, near_in n, near_in n, near_ld64 n a3, near_ld64 n a7, near_ld32 n a5]
       refine guard (guard ?_)
-      have i : In (Good w1) sp F ⟨c3', m3, { sp := sp, x0 := S + 0x28#64, x19 := c1.x0, x20 := c.x0, x21 := (c.x4.setWidth 32).setWidth 64, x22 := (c.x5.setWidth 32).setWidth 64, x23 := c.x3, x25 := S }⟩
-          ⟨c3'', m3', { sp := sp, x0 := S + 0x28#64, x19 := c1'.x0, x20 := c.x0, x21 := (c.x4.setWidth 32).setWidth 64, x22 := (c.x5.setWidth 32).setWidth 64, x23 := c.x3, x25 := S }⟩ :=
-        ⟨rfl, rfl, si, n, g1, g2⟩
       rw [g.kind _ _ g1]
       split
       · rename_i e
-        exact to ⟨i, csp3, rfl, rfl, rfl, rfl, rfl, g.held _ _ g1 (eq_of_beq e)⟩
+        exact to ⟨⟨rfl, rfl, { si with }, n, g1, g2⟩, csp3, rfl, rfl, rfl, rfl, rfl, g.held _ _ g1 (eq_of_beq e)⟩
       · refine guard ?_
-        exact to (l := .L84) ⟨{ i with r := rfl, rsp := rfl }, csp3, rfl, rfl, rfl, rfl, rfl⟩
+        exact to (l := .L84) ⟨⟨rfl, rfl, si, n, g1, g2⟩, csp3, rfl, rfl, rfl, rfl, rfl⟩
     · intro w1 c1 c1' m1 m1' si th n g1 g2
       exact to ⟨⟨rfl, rfl, si, n, g1, g2⟩, th⟩
   · intro w1 c1 c1' m1 m1' si th n g1 g2
@@ -646,9 +837,9 @@ end
 
 theorem hidden : Spec.hidden := by
   intro σ plain old new ws Good Bound Flies S E G w c m g good
-  rw [step_eq, entry_eq]
+  rw [entry_eq]
   have l := fun n => lock (blocks g ws) n (enters (w := w) ws g good)
-  exact ⟨fun f ⟨n, r⟩ => let ⟨f', r', q⟩ := (l n).1 f r; ⟨f', ⟨n, r'⟩, q⟩, fun f ⟨n, r⟩ => let ⟨f', r', q⟩ := (l n).2 f r; ⟨f', ⟨n, r'⟩, q⟩⟩
+  exact ⟨fun f ⟨n, r⟩ => let ⟨f', r', q⟩ := (l n).1 f r; ⟨f', r', q⟩, fun f ⟨n, r⟩ => let ⟨f', r', q⟩ := (l n).2 f r; ⟨f', r', q⟩⟩
 end DrawProof
 
 theorem inside_low {m : Mem} {x : U64} {k n j i : Nat} (h : inside m x k n = true) (l : j + i ≤ k + n := by decide) : inside m x j i = true := by
@@ -1036,7 +1227,7 @@ macro "plains" : tactic => `(tactic| repeat' with_reducible first
 theorem slow : Is (calls Clock.Old.step Clock.Old.entry) Spec.now Clock.Old.step Clock.Old.entry :=
   is (fun l _ => by cases l <;> exact plain_trap) (fun _ _ => by unfold Clock.Old.entry; dsimp only; plains) (fun l _ => by cases l <;> stays) (fun _ _ => by stays)
 theorem fast : Is (calls Clock.New.step Clock.New.entry) Spec.now Clock.New.step Clock.New.entry :=
-  is (fun l _ => by cases l <;> (dsimp only [Clock.New.step]; first | (unfold Clock.New.entry_1; dsimp only; plains) | (unfold Clock.New.now_end; dsimp only; plains)))
+  is (fun l _ => by cases l <;> (dsimp only [Clock.New.step]; first | (unfold Clock.New.entry_1; dsimp only; plains) | (unfold Clock.New.now_end; dsimp only; plains) | (unfold Clock.New.now_return; dsimp only; plains)))
     (fun _ _ => by unfold Clock.New.entry; dsimp only [pick]; plains) (fun l _ => by cases l <;> stays) (fun _ _ => by unfold Clock.New.entry; dsimp only [pick]; stays)
 
 -- places of the objects, 64 KiB apart, and what the draw finds there
@@ -1143,7 +1334,7 @@ end Met
 
 theorem Proof.same : Spec.same :=
   ⟨ClockProof.others, ClockProof.skips, DrawProof.shown, DrawProof.hidden, ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, Met.worlds, Met.game, Met.good⟩,
-    FrameProof.frames, LargestProof.largest, OverlayProof.waits⟩
+    FrameProof.frames, LargestProof.largest, OverlayProof.waits, ClockProof.seconds⟩
 
 theorem Proof.verify : Expected.claim :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, Accessed.safe _, Accessed.holds, Proof.same⟩

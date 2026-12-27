@@ -1,0 +1,14 @@
+tags = ["compiled-only", "drawing", "skips-work", "unsafe-relaxed", "differs-in-smoothness-of-windows"]
+replace = "windows.cpp"
+
+[functions]
+_ZN10InputState6updateERK5Event = "40458a897f8c070668e6b2d601f51faf3da7f8710a26095552e4793b5b0e72d0"
+_ZN11GuiRenderer17acknowledgeResizeEss = "1364d4ac2d64961e68ffff52561dc2f22e50092ace2c2d41398408390b870499"
+_ZN11GuiRenderer7prepareEv = "d6de2aa1387ab17fac48df784cd86a2aa0cb065df524f76b71e7f6798ccb7caf"
+_ZN11WrappedFontD2Ev = "1a37593b92425be74876c364c51f1cbca69b45b32ff9e785c4d23a5c9cbebe64"
+_ZN17VideoBitmapOpenGL8swapWithER11VideoBitmap = "8dbd7f5b880e14696ab140a92f1ef84a6f80ba565fdc158ed60760cf4e77999f"
+_ZN17VideoBitmapOpenGLD0Ev = "360b579608aa9ba2016a2b6b5dcdb0897e9f6ec2bff19b05c7a3124741ea942c"
+_ZN17VideoBitmapOpenGLD2Ev = "201d49e4ae869320d4321c1403df4fc0cf7babd930fe1cc7544a83765c2876f9"
+_ZN19GameViewWidgetLogic14renderGameViewERN4agui6WidgetERKNS0_10PaintEventERKNS0_5PointER36GarbageCollectableEngineFramebuffers21RendererAndParametersb = "d62a64cdfd29bdb1f4a268dc387d9f66e78229a4f0660c8116e6a7320846c5ef"
+_ZN4agui6WidgetD2Ev = "9704ba2813ac4f4abeebed59e6be3010a39352475ae5af749b3cccee07d2df5e"
+_ZN8MainLoop7prepareEv = "385aca2b08d106085071baaf81a5bb513cfd42509399422b9e7f99c2533a4c09"

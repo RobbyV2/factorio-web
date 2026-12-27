@@ -14,6 +14,8 @@ use recomp::{
     lean::{Options, lean},
 };
 
+mod choice;
+mod configure;
 mod relay;
 mod tags;
 
@@ -27,8 +29,23 @@ enum Command {
     /// Start the optimizations of a new version with those of another that still apply, and put the texts of the
     /// functions behind the rest side by side
     Adapt(Adapt),
-    /// List the optimizations that have all the given tags
-    Optimizations { tags: Vec<String> },
+    /// List the optimizations that have all the given tags, and which of them a choice has
+    Optimizations {
+        tags: Vec<String>,
+        #[arg(long, default_value = "default")]
+        choice: String,
+    },
+    /// Choose the optimizations of the builds to come from a list in the terminal, or take the given choice
+    Configure {
+        /// The file that keeps OPTIMIZATIONS
+        env: PathBuf,
+        /// The choice so far
+        #[arg(long, default_value = "default")]
+        choice: String,
+        /// default, all or none, then -<name> and +<name>
+        #[arg(last = true)]
+        new: Vec<String>,
+    },
     /// Write the Lean definitions a proof speaks about, over crates/recomp/lean/Rt.lean
     Lean(Lean),
     /// Record how often a linked module takes its branches, and pass that on to the browser's compiler
@@ -101,6 +118,8 @@ struct Translate {
     /// logs it less the load base
     #[arg(long)]
     trace: bool,
+    #[arg(long, conflicts_with = "trace")]
+    verify: bool,
     /// Directory of CPU, indirect call and allocation profiles for this executable
     #[arg(long, conflicts_with = "trace")]
     profile: Option<PathBuf>,
@@ -111,6 +130,9 @@ struct Translate {
     /// The folder optimizations/<version> of the game's version
     #[arg(long, conflicts_with = "trace")]
     optimizations: Option<PathBuf>,
+    /// The optimizations to use: default, all or none, then -<name> and +<name>
+    #[arg(long, default_value = "default")]
+    choice: String,
 }
 
 #[derive(Args)]
@@ -159,6 +181,13 @@ struct Subject {
 
 #[derive(Subcommand)]
 enum Branches {
+    /// Add the static branch hints used by the browser builder
+    Predict {
+        module: PathBuf,
+        map: PathBuf,
+        #[arg(long, default_value = "default")]
+        choice: String,
+    },
     /// Count every branch: rewrites the module and lists its branches in a key
     Count {
         module: PathBuf,
@@ -177,6 +206,11 @@ enum Branches {
         module: PathBuf,
         map: PathBuf,
         profile: PathBuf,
+        /// Share cold translated bodies that differ only in integer constants
+        #[arg(long)]
+        share: bool,
+        #[arg(long, default_value = "default")]
+        choice: String,
     },
 }
 
@@ -189,6 +223,9 @@ struct Check {
     optimizations: Option<PathBuf>,
     #[arg(long)]
     runtime: Option<PathBuf>,
+    /// The choice it was translated with
+    #[arg(long, default_value = "default")]
+    choice: String,
 }
 
 #[derive(Args)]
@@ -257,30 +294,57 @@ fn bundle(dir: &Path) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(version, sources(dir)?))?)
 }
 
+// What a translation has of the rules in `dir` and of all else that can be left out
+fn chosen(dir: Option<&Path>, binary: &[u8], choice: &str) -> Result<Optimizations> {
+    let names: Vec<String> = tags::read()?.into_keys().collect();
+    let bundle = dir.map(bundle).transpose()?.unwrap_or_default();
+    let off = choice::off(&choice::list(&bundle)?, choice, &tags::elsewhere(&names))?;
+    let rules = match dir {
+        Some(_) => Optimizations::new(&bundle, binary)?,
+        None => Optimizations::default(),
+    };
+    Ok(rules.without(off))
+}
+
 // How the rules in `dir` apply to an executable, from a translation that writes nothing
-fn applied(binary: &[u8], program: &Program, dir: &Path, runtime: &Path) -> Result<Report> {
-    let rules = Optimizations::new(&bundle(dir)?, binary)?;
-    let runtime = recomp::defined(&read(runtime)?)?;
+fn applied(
+    binary: &[u8],
+    program: &Program,
+    dir: &Path,
+    runtime: &Path,
+    choice: &str,
+    translated: Option<&Path>,
+) -> Result<Report> {
+    let mut rules = chosen(Some(dir), binary, choice)?;
+    let runtime = rules.runtime(&read(runtime)?)?;
+    if let Some(out) = translated {
+        ensure!(
+            fs::read_to_string(out.join("clock-runtime"))? == rules.clock_runtime(),
+            "clock runtime changed"
+        );
+    }
     let mut drop = |_: &str, _: &[u8]| Ok(());
     Ok(recomp::translate(program, &mut drop, false, &runtime, None, &rules)?.optimizations)
 }
 
 impl Translate {
     fn run(self) -> Result<()> {
-        tags::read()?;
         let binary = read(&self.binary)?;
-        let rules = match self.optimizations {
-            Some(dir) => Optimizations::new(&bundle(&dir)?, &binary)?,
-            None => Optimizations::default(),
-        };
-        show(recomp::translate_into(
-            &Program::parse(&binary)?,
+        let mut rules = chosen(self.optimizations.as_deref(), &binary, &self.choice)?;
+        let program = Program::parse(&binary)?;
+        let stats = recomp::translate_into(
+            &program,
             &self.out,
             self.trace,
-            &recomp::defined(&read(&self.runtime)?)?,
+            &rules.runtime(&read(&self.runtime)?)?,
             self.profile.as_deref(),
             &rules,
-        )?)
+        )?;
+        show(&stats)?;
+        if self.verify {
+            verify(&program, &self.out, &stats.optimizations.inserts)?;
+        }
+        Ok(())
     }
 }
 
@@ -288,7 +352,10 @@ impl Adapt {
     fn run(self) -> Result<()> {
         let Self { from, to, .. } = &self;
         ensure!(!to.exists(), "{} exists", to.display());
-        let report = |binary: &[u8]| applied(binary, &Program::parse(binary)?, from, &self.runtime);
+        let report = |binary: &[u8]| {
+            let program = Program::parse(binary)?;
+            applied(binary, &program, from, &self.runtime, "all", None)
+        };
         let binary = read(&self.binary)?;
         let new = report(&binary)?;
         let old = match &self.old {
@@ -316,12 +383,41 @@ impl Adapt {
     }
 }
 
+// A function can share a file with an edit in one profile and not in another.
+fn original(source: &Path, text: &str) -> Result<String> {
+    let dir = source.parent().context("source directory")?;
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("file name")?;
+    let hashes: BTreeMap<String, String> =
+        serde_json::from_slice(&read(&dir.join("sources.json"))?)?;
+    ensure!(
+        hashes.get(name) == Some(&recomp::digest(text.as_bytes())),
+        "changed translation {name}"
+    );
+    let path = source.with_extension("c.old");
+    let expected = hashes.get(&format!("{name}.old"));
+    match fs::read_to_string(&path) {
+        Ok(old) => {
+            ensure!(
+                expected == Some(&recomp::digest(old.as_bytes())),
+                "unexpected original for {name}"
+            );
+            Ok(old)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && expected.is_none() => {
+            Ok(text.to_owned())
+        }
+        Err(e) => Err(e).with_context(|| path.display().to_string()),
+    }
+}
+
 impl Lean {
     fn run(self) -> Result<()> {
         let binary = read(&self.binary)?;
         let mut program = None;
-        let mut sources = list(&self.translated)?;
-        sources.retain(|p| p.extension().is_some_and(|e| e == "c"));
+        let sources = check::translated_files(&self.translated)?;
         let folder = self.code.parent().unwrap_or(Path::new("."));
         for line in fs::read_to_string(&self.code)?.lines() {
             let s = Subject::try_parse_from(line.split_whitespace())?;
@@ -346,14 +442,18 @@ impl Lean {
                 let a = a.with_context(|| format!("no {}", s.symbol))?;
                 let function = format!("f_{a:x}");
                 let head = format!("\nvoid {function}(Ctx *c) {{\n");
-                let has = |p: &&PathBuf| fs::read_to_string(p).is_ok_and(|t| t.contains(&head));
-                let source = sources.iter().find(has);
-                let source = source.with_context(|| format!("no C of {}", s.symbol))?;
-                let text = fs::read_to_string(source)?;
-                match fs::read_to_string(source.with_extension("c.old")) {
-                    Ok(old) => lean(&options, &[&function], &old, Some(&text)),
-                    Err(_) => lean(&options, &[&function], &text, None),
+                let mut found = None;
+                for source in &sources {
+                    let text =
+                        fs::read_to_string(source).with_context(|| source.display().to_string())?;
+                    if text.contains(&head) {
+                        found = Some((source, text));
+                        break;
+                    }
                 }
+                let (source, text) = found.with_context(|| format!("no C of {}", s.symbol))?;
+                let old = original(source, &text)?;
+                lean(&options, &[&function], &old, Some(&text))
             };
             let lean = lean.with_context(|| line.to_owned())?;
             fs::write(self.out.join(s.module + ".lean"), lean)?;
@@ -365,6 +465,19 @@ impl Lean {
 impl Branches {
     fn run(self) -> Result<()> {
         match self {
+            Branches::Predict {
+                module,
+                map,
+                choice,
+            } => {
+                if !choice::linked(&choice, "static-branch-hints")? {
+                    return Ok(());
+                }
+                let (code, hints) =
+                    hints::static_hints(&read(&module)?, &fs::read_to_string(map)?)?;
+                fs::write(&module, code)?;
+                println!("{hints} branch hints in {}", module.display());
+            }
             Branches::Count { module, map, key } => {
                 let (code, list) = hints::count(&read(&module)?, &fs::read_to_string(map)?)?;
                 fs::write(module, code)?;
@@ -378,9 +491,24 @@ impl Branches {
                 module,
                 map,
                 profile,
+                share,
+                choice,
             } => {
                 let (map, profile) = (fs::read_to_string(map)?, fs::read_to_string(profile)?);
-                let (code, hints) = hints::hint(&read(&module)?, &map, &profile)?;
+                let bytes = read(&module)?;
+                let (mut code, hints) = match choice::linked(&choice, "branch-hints")? {
+                    true => hints::hint(&bytes, &map, &profile)?,
+                    false => (bytes, 0),
+                };
+                if share && choice::linked(&choice, "shared-cold-bodies")? {
+                    let before = code.len();
+                    let (smaller, copies, bodies) = recomp::share::cold(code, &map, &profile)?;
+                    code = smaller;
+                    println!(
+                        "{copies} functions share {bodies} bodies, {} bytes saved",
+                        before - code.len()
+                    );
+                }
                 fs::write(&module, code)?;
                 println!("{hints} branch hints in {}", module.display());
             }
@@ -391,37 +519,56 @@ impl Branches {
 
 impl Check {
     fn run(self) -> Result<()> {
-        let binary = read(&self.binary)?;
+        // The executable stays unchanged during verification, so its pages can be reclaimed.
+        let binary = fs::File::open(&self.binary)
+            .and_then(|f| unsafe { memmap2::MmapOptions::new().map_copy_read_only(&f) })
+            .with_context(|| format!("mapping {}", self.binary.display()))?;
         let program = Program::parse(&binary)?;
         let inserts = match (self.optimizations, self.runtime) {
-            (Some(dir), Some(runtime)) => applied(&binary, &program, &dir, &runtime)?.inserts,
+            (Some(dir), Some(runtime)) => {
+                applied(
+                    &binary,
+                    &program,
+                    &dir,
+                    &runtime,
+                    &self.choice,
+                    Some(&self.out),
+                )?
+                .inserts
+            }
             _ => Vec::new(),
         };
-        let report = check::run(&program, &self.out, &inserts)?;
-        show(&report)?;
-        let rejected = report.rejected.iter();
-        let rejected = rejected.map(|(f, why)| format!("{f}\t{why}\n"));
-        fs::write(self.out.join("rejected.tsv"), rejected.collect::<String>())?;
-        let unset = report.unset.iter();
-        let unset = unset.map(|(f, a, m, why)| format!("{f}\t{a:x}\t{m}\t{why}\n"));
-        fs::write(self.out.join("unset.tsv"), unset.collect::<String>())?;
-        for (name, list) in [
-            ("idle.tsv", &report.idle),
-            ("spare.tsv", &report.spare),
-            ("saves.tsv", &report.saves),
-        ] {
-            let lines = list.iter().map(|(f, a, m)| format!("{f}\t{a:x}\t{m}\n"));
-            fs::write(self.out.join(name), lines.collect::<String>())?;
-        }
-        // the proof ends where such a jump leads to a function
-        if let Some(f) = report.lands.iter().find(|f| !f.contains(" _Unwind_")) {
-            bail!("{f} jumps through a register with its frame in place");
-        }
-        if !report.together || !report.rejected.is_empty() {
-            bail!("{} functions rejected", report.rejected.len());
-        }
-        Ok(())
+        verify(&program, &self.out, &inserts)
     }
+}
+
+fn verify(program: &Program, out: &Path, inserts: &[recomp::Insert]) -> Result<()> {
+    let report = check::run(program, out, inserts)?;
+    show(&report)?;
+    let rejected = report.rejected.iter();
+    let rejected = rejected.map(|(f, why)| format!("{f}\t{why}\n"));
+    fs::write(out.join("rejected.tsv"), rejected.collect::<String>())?;
+    for (name, list) in [
+        ("unset.tsv", &report.stale),
+        ("spare.tsv", &report.spare),
+        ("saves.tsv", &report.saves),
+    ] {
+        let lines = list.iter().map(|(f, a, m)| format!("{f}\t{a:x}\t{m}\n"));
+        fs::write(out.join(name), lines.collect::<String>())?;
+    }
+    // The checker no longer classifies stale reads as idle.
+    let idle = out.join("idle.tsv");
+    if idle.try_exists()? {
+        fs::remove_file(idle)?;
+    }
+    // the proof ends where such a jump leads to a function
+    if let Some(f) = report.lands.iter().find(|f| !f.contains(" _Unwind_")) {
+        bail!("{f} jumps through a register with its frame in place");
+    }
+    if !report.together || !report.rejected.is_empty() || !report.stale.is_empty() {
+        bail!("{} functions rejected", report.rejected.len());
+    }
+    Ok(())
 }
 
 fn stand_in(out: &Path, optimizations: &Path) -> Result<()> {
@@ -446,11 +593,13 @@ fn stand_in(out: &Path, optimizations: &Path) -> Result<()> {
     )?;
     // Rules call the runtime by name.
     let mut called = BTreeSet::new();
+    let mut calls = |text: &str| {
+        let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        called.extend(words.filter_map(|w| strong.get(w)).cloned());
+    };
+    recomp::INCLUDED.into_iter().for_each(&mut calls);
     for version in list(optimizations)? {
-        for text in sources(&version)?.values() {
-            let words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            called.extend(words.filter_map(|w| strong.get(w)));
-        }
+        sources(&version)?.values().for_each(|text| calls(text));
     }
     let options = out.join("image.rsp");
     let mut text = fs::read_to_string(&options)?;
@@ -467,7 +616,12 @@ fn main() -> Result<()> {
         Command::Inspect { binary } => show(Program::parse(&read(&binary)?)?),
         Command::Translate(c) => c.run(),
         Command::Adapt(c) => c.run(),
-        Command::Optimizations { tags } => show(tags::table(&tags)?),
+        Command::Optimizations { tags, choice } => show(tags::table(&tags, &choice)?),
+        Command::Configure { env, choice, new } => {
+            let list = choice::list(&bundle(&tags::newest()?)?)?;
+            let new = new.join(" ");
+            configure::run(&list, &choice, (!new.is_empty()).then_some(&new), &env)
+        }
         Command::Lean(c) => c.run(),
         Command::Branches(c) => c.run(),
         Command::Settle { module, map } => {
@@ -521,5 +675,40 @@ fn main() -> Result<()> {
         }
         Command::Serve { dir, port } => assets::site::serve(&dir, port),
         Command::Relay(options) => options.run(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_original_after_edit() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("fw-lean-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let draw = dir.join("f0012.c");
+        let old = draw.with_extension("c.old");
+        let changed = "void f_123(Ctx *c) { PX(9); }";
+        let plain = "void f_123(Ctx *c) { }";
+        let record = |files: &BTreeMap<&str, String>| {
+            fs::write(dir.join("sources.json"), serde_json::to_vec(files)?)
+        };
+        let mut files = BTreeMap::from([("f0012.c", recomp::digest(plain.as_bytes()))]);
+        record(&files)?;
+        assert_eq!(original(&draw, plain)?, plain);
+        assert!(original(&draw, changed).is_err());
+        fs::create_dir(&old)?;
+        assert!(original(&draw, plain).is_err());
+        fs::remove_dir(&old)?;
+        files.insert("f0012.c.old", recomp::digest(plain.as_bytes()));
+        files.insert("f0012.c", recomp::digest(changed.as_bytes()));
+        record(&files)?;
+        assert!(original(&draw, changed).is_err());
+        fs::write(&old, changed)?;
+        assert!(original(&draw, changed).is_err());
+        fs::write(&old, plain)?;
+        assert_eq!(original(&draw, changed)?, plain);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

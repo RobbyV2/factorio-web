@@ -115,9 +115,17 @@ pub fn shaders(shaders: Vec<(String, String)>) -> Result<(String, Stats)> {
         files.len()
     );
     let mut buffers = 0;
+    let mut records = [String::from("0"), String::from("0")];
     for (src, name, stage) in &files {
         let es = essl(src, *stage).with_context(|| format!("converting {name}"))?;
         buffers += usize::from(src.contains("samplerBuffer"));
+        let paired = pair(src, *stage);
+        if paired.is_some() {
+            match stage {
+                Stage::Vertex => records[0] = literal(&record_vertex(src)),
+                Stage::Fragment => records[1] = literal(&record_fragment(src)),
+            }
+        }
         writeln!(
             c,
             "    /* {name} */\n    {{\n{},\n        {},\n{},\n        {},\n{},\n    }},",
@@ -125,7 +133,7 @@ pub fn shaders(shaders: Vec<(String, String)>) -> Result<(String, Stats)> {
             src.len(),
             literal(&es),
             es.len(),
-            match pair(src, *stage) {
+            match paired {
                 None => "        {0}".into(),
                 Some(s) if s.is_empty() => "        {\"\", \"\"}".into(),
                 Some(s) => format!(
@@ -137,6 +145,11 @@ pub fn shaders(shaders: Vec<(String, String)>) -> Result<(String, Stats)> {
         )?;
     }
     c.push_str("};\n");
+    writeln!(
+        c,
+        "const char *const gl_records[2] = {{\n{},\n{}\n}};",
+        records[0], records[1]
+    )?;
     let stats = Stats {
         shaders: files.len(),
         buffers,
@@ -163,6 +176,44 @@ fn paired_fragment(src: &str) -> String {
             "texture(tex1, vUV)",
             "mix(texture(tex1, vUV), texture(atlas2, vUV), bvec4((vExtra & 64u) != 0u))",
         )
+}
+
+// A sprite as one record: its corners by the number of the vertex.
+fn record_vertex(src: &str) -> String {
+    let corner = |v: &str| {
+        format!("(gl_VertexID & 2) != 0 ? {v}.z : {v}.x, (gl_VertexID & 1) != 0 ? {v}.w : {v}.y")
+    };
+    src.replace("in vec3 position;", "in vec4 corners;")
+        .replace("in vec2 uv;", "in vec4 rectangle;")
+        .replace(
+            "vec4(position, 1.0)",
+            &format!("vec4({}, 0.0, 1.0)", corner("corners")),
+        )
+        .replace(
+            "vUV = uv;",
+            &format!("vUV = vec2({});", corner("rectangle")),
+        )
+}
+
+// The atlas selector is flat across each triangle.
+fn record_fragment(src: &str) -> String {
+    const ATLASES: usize = 8;
+    let mut uniforms = String::new();
+    let mut pick = String::from("vec4 atlas()\n{\n    uint i = (vExtra >> 8) & 7u;\n");
+    for i in 0..ATLASES {
+        uniforms += &format!("uniform sampler2D atlas{i};\n");
+        if i + 1 < ATLASES {
+            pick += &format!(
+                "    if (i == {i}u)\n    {{\n        return texture(atlas{i}, vUV);\n    }}\n"
+            );
+        } else {
+            pick += &format!("    return texture(atlas{i}, vUV);\n}}\n\n");
+        }
+    }
+    src.replace("uniform sampler2D tex1;\n", &uniforms)
+        .replace("uniform sampler2D tex2;\n", "")
+        .replace("vec3 colorToLut16Index", &(pick + "vec3 colorToLut16Index"))
+        .replace("texture(tex1, vUV)", "atlas()")
 }
 
 fn essl(src: &str, stage: Stage) -> Result<String> {
@@ -332,6 +383,21 @@ mod tests {
         assert!(out.contains("vExtra & 64u"));
         assert!(pair(src, Stage::Fragment).is_none());
         assert!(pair(src, Stage::Vertex).is_none());
+    }
+
+    #[test]
+    fn records() {
+        let v = record_vertex(
+            "layout(location = 0) in vec3 position;\nlayout(location = 1) in vec2 uv;\n p = m * vec4(position, 1.0);\n vUV = uv;",
+        );
+        assert!(v.contains("in vec4 corners;") && v.contains("in vec4 rectangle;"));
+        assert!(!v.contains("position") && !v.contains("= uv;"));
+        let f = record_fragment(
+            "uniform sampler2D tex1;\nuniform sampler2D tex2;\nvec3 colorToLut16Index(vec3 c)\n p = texture(tex1, vUV);\n fragColor = color;",
+        );
+        assert!(!f.contains("tex1") && !f.contains("tex2"));
+        assert_eq!(f.matches("uniform sampler2D atlas").count(), 8);
+        assert_eq!(f.matches("return texture(atlas").count(), 8);
     }
 
     #[test]

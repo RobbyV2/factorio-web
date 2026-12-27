@@ -13,8 +13,8 @@ open Spec
 def within (a b : Mask) : Bool := (a &&& ~~~b) == 0#128
 def apart (a b : Mask) : Bool := (a &&& b) == 0#128
 
-def noRow : Row := ⟨6, 0, 0, 0, 0, 0, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
-def noContract : Contract := ⟨0, 3, 0, 0, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0, 0, 0, 0, 0, fun _ => 0⟩
+def noRow : Row := ⟨7, 0, 0, 0, 0, 0, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+def noContract : Contract := ⟨0, 4, 0, 0, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0, 0, 0, 0, fun _ => 0⟩
 
 def Table.row (t : Table) (k : Nat) : Row := (t.rows[k]?).getD noRow
 def Table.contract (t : Table) (k : Nat) : Contract := (t.contracts[k]?).getD noContract
@@ -101,58 +101,46 @@ def frameTests (r next other : Row) (own callee : Contract) : List Bool :=
 
 def Row.loaded (r : Row) : Mask := r.loc &&& ~~~r.load ||| r.load &&& r.slot
 def Row.moving (r : Row) : Mask := wide (first r.moves ||| second r.moves)
-def Row.after (r : Row) : Mask := (Row.loaded r) &&& ~~~r.writes ||| r.sets &&& ~~~(Row.moving r)
-def Row.vague (r : Row) (own : Contract) : Mask := wide (first (own.undef &&& r.bank))
+def Row.after (r : Row) : Mask := (Row.loaded r) &&& ~~~r.writes ||| r.sets &&& (~~~(Row.moving r) ||| r.direct)
 def Row.stored (r : Row) : Mask := r.store &&& (Row.after r)
 def Row.lost (r : Row) : Mask := r.writes ||| r.store ||| r.spoil
 def Row.slots (r : Row) : Mask := r.slot &&& ~~~(Row.lost r) ||| Row.stored r
-def Row.keeps (r : Row) (own : Contract) : Mask := r.kept &&& ~~~(Row.lost r) ||| Row.stored r &&& ~~~(wide own.undef)
--- of the slots, what the callee may read
-def Row.passed (r : Row) (own callee : Contract) : Mask := Row.slots r &&& ~~~(wide (own.undef &&& nt (first callee.undef)))
-
-
+def Row.keeps (r : Row) : Mask := r.kept &&& ~~~(Row.lost r) ||| Row.stored r
 def Row.holds (r : Row) : Mask := r.old &&& ~~~(r.store ||| r.spoil)
 
 -- Its landing pads, given the caller's locals they may read.
-def handled (r other : Row) (own : Contract) (loc : Mask) : Bool :=
-  r.other == 0 || other.kind == 5 && other.owner == r.owner && within other.loc (loc ||| Row.vague other own)
+def handled (r other : Row) (loc : Mask) : Bool := r.other == 0 || other.kind == 5 && other.owner == r.owner && within other.loc loc
 
-def follows (r : Row) (own : Contract) (next : Row) (loc slot kept old : Mask) : Bool :=
-  next.owner == r.owner && within next.loc (loc ||| Row.vague next own) && within next.slot (slot ||| Row.vague next own) &&
-    within next.kept kept && within next.old old
+def follows (r next : Row) (loc slot kept old : Mask) : Bool :=
+  next.owner == r.owner && within next.loc loc && within next.slot slot && within next.kept kept && within next.old old
 
-def flowOk (r next other : Row) (own : Contract) : Bool :=
-  follows r own next (Row.after r) (Row.slots r) (Row.keeps r own) (Row.holds r) &&
-    follows r own other (Row.after r) (Row.slots r) (Row.keeps r own) (Row.holds r)
+def flowOk (r next other : Row) : Bool :=
+  follows r next (Row.after r) (Row.slots r) (Row.keeps r) (Row.holds r) && follows r other (Row.after r) (Row.slots r) (Row.keeps r) (Row.holds r)
 
--- What a function does not keep: it leaves that right in every slot of its `out`, whatever was there.
-def loses (c : Contract) : Mask := bankRegs &&& ~~~c.keeps
-
-def callOk (r next other : Row) (own callee : Contract) : Bool :=
-  handled r other own ((Row.after r) &&& (callee.keeps ||| ~~~bankRegs)) &&
-    within (callee.inn ||| callee.args &&& ~~~r.direct) (Row.passed r own callee) &&
+def callOk (r next other : Row) (callee : Contract) : Bool :=
+  handled r other ((Row.after r) &&& (callee.keeps ||| ~~~bankRegs)) &&
+    within (callee.inn ||| callee.args &&& ~~~r.direct) (Row.slots r) &&
     within (callee.args &&& r.direct) (Row.after r) && within (r.toLocal ||| r.toSlot) callee.ret &&
-    apart r.unset (savedRegs ||| frameRegs ||| resultRegs) &&
-    (callee.never == 1 || follows r own next ((Row.after r) &&& (callee.keeps ||| frameRegs) ||| r.toLocal ||| r.unset)
-      ((Row.slots r ||| loses callee) &&& callee.out ||| r.toSlot ||| r.unset) ((Row.keeps r own ||| loses callee) &&& callee.out ||| r.toSlot) 0#128)
+    (callee.never == 1 || follows r next ((Row.after r) &&& (callee.keeps ||| frameRegs) ||| r.toLocal)
+      ((Row.slots r ||| callee.fresh) &&& callee.out ||| r.toSlot) ((Row.keeps r ||| callee.fresh) &&& callee.out ||| r.toSlot) 0#128)
 
 def retOk (r : Row) (own : Contract) : Bool :=
-  own.never == 0 && within own.out ((Row.keeps r own ||| (Row.holds r) &&& own.keeps &&& savedRegs &&& ~~~bankRegs) &&& ~~~(loses own) |||
-    Row.slots r &&& loses own) && within own.ret ((Row.after r) &&& resultRegs)
+  own.never == 0 && within own.out ((Row.keeps r ||| (Row.holds r) &&& own.keeps &&& savedRegs &&& ~~~bankRegs) &&& ~~~own.fresh |||
+    Row.slots r &&& own.fresh) && within own.ret (Row.after r)
 
 def tailOk (r : Row) (own callee : Contract) : Bool :=
-  within callee.inn (Row.passed r own callee) && callee.args == 0#128 && own.ret == 0#128 &&
-    within own.out ((Row.keeps r own &&& ~~~(loses own) ||| (Row.slots r ||| loses callee) &&& loses own) &&& callee.out) &&
-    (own.never == 0 || callee.never == 1 || r.callee == 0)
+  within callee.inn (Row.slots r) && callee.args == 0#128 && own.ret == 0#128 &&
+    within own.out ((Row.keeps r &&& ~~~own.fresh ||| (Row.slots r ||| callee.fresh) &&& own.fresh) &&& callee.out) && (own.never == 0 || callee.never == 1 || r.callee == 0)
 
-def handlerOk (r next other : Row) (own : Contract) : Bool :=
-  within r.names (r.loc &&& (frameRegs ||| savedRegs &&& ~~~bankRegs)) && within r.toLocal bankRegs && handled r other own r.loc && follows r own next (r.loc &&& (frameRegs ||| r.toLocal))
-    ((passedRegs ||| bankRegs) &&& ~~~r.toLocal) ((passedRegs ||| bankRegs) &&& ~~~r.toLocal) 0#128
+def handlerOk (r next other : Row) : Bool :=
+  within r.names (r.loc &&& (frameRegs ||| savedRegs &&& ~~~bankRegs)) && within r.toLocal bankRegs && handled r other r.loc && follows r next (r.loc &&& (frameRegs ||| r.toLocal))
+    ((resumedRegs ||| bankRegs) &&& ~~~r.toLocal) ((resumedRegs ||| bankRegs) &&& ~~~r.toLocal) 0#128
 
 def maskTests (r next other : Row) (own callee : Contract) : List Bool :=
-  [Nat.ble own.kind 1 && within r.names ((Row.loaded r) &&& r.reads) && within r.sets r.writes && Nat.ble r.kind 5,
-    r.kind != 0 || flowOk r next other own, r.kind != 1 || callOk r next other own callee, r.kind != 2 || retOk r own,
-    r.kind != 3 || tailOk r own callee, r.kind != 5 || handlerOk r next other own]
+  [Nat.ble own.kind 1 && within r.names ((Row.loaded r) &&& r.reads) && within r.sets r.writes && Nat.ble r.kind 5 &&
+      (r.direct &&& bankRegs == 0#128 || own.part == 0 && within (r.direct &&& bankRegs) (Row.moving r &&& own.inn &&& r.sets)),
+    r.kind != 0 || flowOk r next other, r.kind != 1 || callOk r next other callee, r.kind != 2 || retOk r own,
+    r.kind != 3 || tailOk r own callee, r.kind != 5 || handlerOk r next other]
 
 def rowOk (r next other : Row) (own callee : Contract) : Bool :=
   (frameTests r next other own callee ++ maskTests r next other own callee).all id
@@ -162,22 +150,21 @@ def freshOk (c : Contract) (entry : Row) : Bool :=
     (entry.c == 0 || entry.c == entrySp) && (entry.d == 0 || entry.d == entrySp)
 
 def bodyOk (c : Contract) (k : Nat) (entry : Row) : Bool :=
-  entry.owner == k && within entry.loc (c.args ||| Row.vague entry c ||| c.unset) && within entry.slot (c.inn ||| Row.vague entry c ||| c.unset) &&
-    apart c.unset (savedRegs ||| frameRegs ||| argumentRegs ||| c.inn ||| c.args) &&
-    (entry.a ||| entry.b ||| entry.c ||| entry.d) &&& gpr &&& word64 c.unset == 0 && (c.early == 1 && c.part == 0 || entry.old == 0#128) &&
-    inside c.undef (first (word64 c.keeps)) && (freshOk c entry || c.part == 1 && c.kind == 0)
+  entry.owner == k && within entry.loc c.args && within entry.slot c.inn && (c.early == 1 && c.part == 0 || entry.old == 0#128) &&
+    (freshOk c entry || c.part == 1 && c.kind == 0)
 
 -- What AAPCS64 says of a callee's inputs.
-def plainOk (c : Contract) : Bool := within c.inn argumentRegs && c.args == 0#128 && c.ret == 0#128
+def plainOk (p c : Contract) : Bool := within c.inn p.inn && c.args == 0#128 && c.ret == 0#128
 
-def contractOk (c : Contract) (k : Nat) (entry : Row) : Bool :=
-  within (c.out ||| c.ret) (~~~frameRegs) && within (c.args ||| c.ret) (~~~bankRegs) && (c.kind == 0 && bodyOk c k entry ||
-    c.kind == 1 && bodyOk c k entry && (plainOk c && within resultRegs c.out && (c.never == 1 || within savedRegs c.keeps)) ||
-    c.kind == 2 && (plainOk c && within carriedRegs c.inn && within c.out passedRegs && within c.keeps savedRegs && c.part == 0))
+def contractOk (p c : Contract) (k : Nat) (entry : Row) : Bool :=
+  within (c.out ||| c.ret) (~~~frameRegs) && within (c.args ||| c.ret) (~~~bankRegs) &&
+    (c.kind == 0 && bodyOk c k entry ||
+      c.kind == 1 && bodyOk c k entry && (plainOk p c && within p.out c.out && (c.never == 1 || within savedRegs c.keeps)) ||
+      c.kind == 2 && (plainOk p c && within carriedRegs c.inn && within c.out (scratchRegs ||| savedRegs &&& ~~~bankRegs) && within c.keeps savedRegs && c.part == 0))
 
 def reservedOk (r : Row) (c : Contract) : Bool :=
-  r.owner == 0 && c.kind == 2 && c.never == 0 && c.early == 0 && c.inn == argumentRegs && c.out == passedRegs && c.args == 0#128 &&
-    c.ret == 0#128 && c.keeps == savedRegs && c.part == 0 && c.quiet == 0
+  r.owner == 0 && c.kind == 2 && c.never == 0 && c.early == 0 && within argumentRegs c.inn && (within passedRegs c.out && within c.out (scratchRegs ||| carriedRegs)) && c.args == 0#128 &&
+    c.ret == 0#128 && c.keeps == savedRegs && c.fresh == 0#128 && c.part == 0 && c.quiet == 0
 
 def Table.rowAccepted (t : Table) (k : Nat) : Bool :=
   let r := (Table.row t) k
@@ -188,7 +175,7 @@ def Table.rowAccepted (t : Table) (k : Nat) : Bool :=
 
 def Table.contractAccepted (t : Table) (k : Nat) : Bool :=
   let c := (Table.contract t) k
-  if Nat.blt c.entry t.rows.length = true then contractOk c k ((Table.row t) c.entry) else false
+  if Nat.blt c.entry t.rows.length = true then contractOk ((Table.contract t) 0) c k ((Table.row t) c.entry) else false
 
 -- Whether p holds from k up to n.
 def allFrom (p : Nat → Bool) (k n : Nat) : Bool := (List.range (n - k)).all (fun j => p (k + j))

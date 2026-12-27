@@ -1,7 +1,7 @@
 tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions"]
 [functions]
-_ZN7Surface21collideWithTileCommonERK11BoundingBoxS2_RK13CollisionMask = "d59968d3ae55c1a9e0e023d99d78bd33359485bd05487b8e5742967690a22bf8"
-_ZN9TileProxy7getTileE12TilePosition = "d865f98015459302c32bdeae9768b2a9ccbfc536a7ca559f419a41d016db7735"
+_ZN7Surface21collideWithTileCommonERK11BoundingBoxS2_RK13CollisionMask = "213835ddcdad2d836a4b75e0b566c5f63955c8bc8015643d4a7bed3840b609ce"
+_ZN9TileProxy7getTileE12TilePosition = "7c5bf5128783db89978b7935f0cdb53b010423b70b394a64f80f165e152934ec"
 
 [[edit]]
 function = "_ZN7Surface21collideWithTileCommonERK11BoundingBoxS2_RK13CollisionMask"

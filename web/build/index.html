@@ -5,32 +5,33 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Build Factorio from your game files</title>
 <link rel="icon" href="data:,">
+<link rel="stylesheet" href="factorio.css">
 <link rel="stylesheet" href="style.css">
 <script src="install.js" defer></script>
 <script src="build.js" defer></script>
 </head>
-<body data-state="loading">
-<main class="window">
-  <header class="bar"><h1>Build from your game files</h1><span class="grip"></span></header>
-  <div class="panel">
-    <div class="subheader" role="status">
+<body class="fui" data-state="loading">
+<main class="fui-window">
+  <header class="fui-bar"><h1 class="fui-title">Build from your game files</h1><span class="fui-grip"></span></header>
+  <div class="fui-panel">
+    <div class="fui-subheader" role="status">
       <h2 data-in="loading">Starting</h2>
       <h2 data-in="empty">Add your game archive</h2>
-      <h2 data-in="partial"><i class="dot no"></i>The Linux arm64 game is still missing</h2>
-      <h2 data-in="ready"><i class="dot ok"></i>Ready to build</h2>
-      <h2 data-in="building"><i class="dot busy"></i><span>Building <span data-text="game"></span></span></h2>
-      <h2 data-in="done"><i class="dot ok"></i><span><span data-text="game"></span> is ready</span></h2>
-      <h2 data-in="error"><i class="dot no"></i><span data-text="problem"></span></h2>
+      <h2 data-in="partial"><i class="fui-lamp fui-error"></i>The Linux arm64 game is still missing</h2>
+      <h2 data-in="ready"><i class="fui-lamp fui-ok"></i>Ready to build</h2>
+      <h2 data-in="building"><i class="fui-lamp fui-warn"></i><span>Building <span data-text="game"></span></span></h2>
+      <h2 data-in="done"><i class="fui-lamp fui-ok"></i><span><span data-text="game"></span> is ready</span></h2>
+      <h2 data-in="error"><i class="fui-lamp fui-error"></i><span data-text="problem"></span></h2>
     </div>
-    <div class="body">
+    <div class="fui-body">
       <p data-in="empty partial" data-text="kept" hidden></p>
-      <ul class="files deep" data-in="partial ready"></ul>
+      <ul class="files fui-deep" data-in="partial ready"></ul>
 
-      <label class="drop deep" data-in="empty partial">
+      <label class="drop fui-deep" data-in="empty partial">
         <input type="file" accept=".xz,application/x-xz" multiple>
         <strong data-in="empty">Drop the archive here</strong>
         <strong data-in="partial">Drop another archive here</strong>
-        <span class="btn">Choose file</span>
+        <span class="fui-button">Choose file</span>
         <span class="hint" data-in="empty">Factorio for Linux arm64 from your downloads on <a href="https://factorio.com">factorio.com</a>, with or without Space Age, such as <b>factorio-space-age_linux-arm64_2.1.25.tar.xz</b></span>
       </label>
       <section data-in="empty">
@@ -43,49 +44,70 @@
       </section>
 
       <dl class="kv facts" data-in="ready">
-        <dt>Storage</dt><dd><span data-text="storage"></span><span class="meter"><i></i></span></dd>
+        <dt>Storage</dt><dd><span data-text="storage"></span><progress class="fui-progress" aria-label="Storage required"></progress></dd>
+        <dt class="fixed">Optimizations</dt><dd class="fixed" data-text="choice"></dd>
       </dl>
+      <section class="choice" data-in="ready">
+        <h3 id="choice">Optimizations</h3>
+        <div class="presets" role="radiogroup" aria-labelledby="choice"></div>
+        <div class="noticeable"></div>
+        <details>
+          <summary>Choose one by one</summary>
+          <div class="groups fui-deep" tabindex="-1"></div>
+          <label class="written"><span>As text, for a build by hand</span><input class="fui-input" type="text" spellcheck="false" autocapitalize="off" autocomplete="off"></label>
+        </details>
+        <p role="status"></p>
+      </section>
 
       <ol class="steps" data-in="building error">
-        <li data-step="unpack"><i class="dot"></i><span>Read archive and store game data</span><span class="num"></span></li>
-        <li data-step="translate"><i class="dot"></i><span>Translate game code</span><span class="num"></span></li>
-        <li data-step="compile"><i class="dot"></i><span>Compile parts</span><span class="num"></span><div class="slots deep" hidden></div></li>
-        <li data-step="link"><i class="dot"></i><span>Link</span><span class="num"></span></li>
-        <li data-step="install"><i class="dot"></i><span>Install</span><span class="num"></span></li>
+        <li data-step="unpack"><i class="fui-lamp"></i><span>Read archive and store game data</span><span class="num"></span></li>
+        <li data-step="translate"><i class="fui-lamp"></i><span>Translate game code</span><span class="num"></span></li>
+        <li data-step="compile"><i class="fui-lamp"></i><span>Compile parts</span><span class="num"></span><div class="slots fui-deep" hidden></div></li>
+        <li data-step="link"><i class="fui-lamp"></i><span>Link</span><span class="num"></span></li>
+        <li data-step="install"><i class="fui-lamp"></i><span>Install</span><span class="num"></span></li>
       </ol>
-      <dl class="stats deep" data-in="building">
+      <dl class="stats fui-deep" data-in="building">
         <div><dt>Elapsed</dt><dd data-text="elapsed"></dd></div>
         <div><dt>Remaining</dt><dd data-text="remaining"></dd></div>
       </dl>
       <p data-in="building">Keep this tab open until the build finishes.</p>
-      <div class="alert deep" data-in="error"><p data-text="cause"></p><p data-text="advice"></p></div>
+      <div class="fui-notice fui-error" data-in="error"><p data-text="cause"></p><p data-text="advice"></p></div>
 
       <dl class="kv facts" data-in="done">
         <dt>Storage used</dt><dd data-text="used"></dd>
         <dt>Built</dt><dd data-text="built"></dd>
+        <dt class="chosen">Optimizations</dt><dd class="chosen" data-text="choice"></dd>
       </dl>
       <p data-in="done" data-text="newer" hidden>This page has changed since the build. Rebuild from the archive to get its newest version.</p>
       <p data-in="done">Rebuild starts again from an archive, for example after a game update. Delete removes the built game; saves and mods stay.</p>
     </div>
   </div>
-  <footer class="actions">
-    <button class="btn stop" data-in="partial ready" data-do="clear">Remove files</button>
-    <button class="btn stop" data-in="building" data-do="cancel">Cancel</button>
-    <button class="btn stop" data-in="done" data-do="remove">Delete</button>
-    <button class="btn stop" data-in="error" data-do="back">Back</button>
-    <button class="btn" data-in="done" data-do="again">Rebuild</button>
-    <span class="grip"></span>
-    <button class="btn go" data-in="empty partial" disabled>Build</button>
-    <button class="btn go" data-in="ready" data-do="build">Build</button>
-    <button class="btn go" data-in="building" disabled>Play</button>
-    <button class="btn go" data-in="done" data-do="play">Play</button>
-    <button class="btn go" data-in="error" data-do="build">Try again</button>
+  <footer class="fui-actions">
+    <button class="fui-button fui-back fui-danger" data-in="partial ready" data-do="clear">Remove files</button>
+    <button class="fui-button fui-back fui-danger" data-in="building" data-do="cancel">Cancel</button>
+    <button class="fui-button fui-back fui-danger" data-in="done" data-do="remove">Delete</button>
+    <button class="fui-button fui-back" data-in="error" data-do="back">Back</button>
+    <button class="fui-button" data-in="done" data-do="again">Rebuild</button>
+    <span class="fui-grip"></span>
+    <button class="fui-button fui-confirm" data-in="empty partial" disabled>Build</button>
+    <button class="fui-button fui-confirm" data-in="ready" data-do="build">Build</button>
+    <button class="fui-button fui-confirm" data-in="building" disabled>Play</button>
+    <button class="fui-button fui-confirm" data-in="done" data-do="play">Play</button>
+    <button class="fui-button fui-confirm" data-in="error" data-do="build">Try again</button>
   </footer>
 </main>
 <p class="note">Your archive and the built game stay on this device. Nothing is uploaded. <a href="licenses.txt">Licenses</a></p>
+<dialog class="fui-window" aria-labelledby="notice">
+  <header class="fui-bar"><h2 class="fui-title" id="notice">Build from your game files</h2><span class="fui-grip"></span></header>
+  <p class="fui-notice fui-error"></p>
+  <form method="dialog" class="fui-actions"><span class="fui-grip"></span><button class="fui-button fui-confirm">Confirm</button></form>
+</dialog>
+<template id="option">
+  <label class="option"><input class="fui-check"><span><b></b><small></small></span><span class="num"></span></label>
+</template>
 <template id="file">
   <li>
-    <div class="head"><i class="dot busy"></i><b></b><span class="num"></span></div>
+    <div class="head"><i class="fui-lamp fui-warn"></i><b></b><span class="num"></span></div>
     <dl class="kv"></dl>
     <p></p>
   </li>

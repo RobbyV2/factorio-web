@@ -1,0 +1,16 @@
+# Tested, not proven.
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "fewer-instructions"]
+
+[functions]
+_ZN4Math4atanEd = "59ff6ff91209b6c7075073f30efbd0be4a39b3ac5fab17834d1365a3688519d7"
+_ZNK6Vector14getOrientationEv = "df891d35b98d82b891b97ab119221a38072820713a185d8310a4f97f6bf12c68"
+
+[[edit]]
+function = "_ZNK6Vector14getOrientationEv"
+at = 0x4
+insert = "orientation.h"
+
+[[edit]]
+function = "_ZNK6Vector14getOrientationEv"
+at = 0xa0
+insert = "orientation_done: "

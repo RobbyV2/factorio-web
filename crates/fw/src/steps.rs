@@ -1,12 +1,16 @@
 #![cfg(target_family = "wasm")]
 //! What web/build/worker.js calls: files come in through `alloc`, results leave through `write`.
 use std::{
+    collections::BTreeSet,
     io::{self, BufReader, Read},
     slice, str,
 };
 
-use anyhow::{Error, Result, bail};
+use anyhow::{Error, Result};
 use recomp::{Optimizations, Program};
+
+mod choice;
+use choice::Choice;
 
 // Both suspend the step. A failed write ends it.
 #[link(wasm_import_module = "page")]
@@ -44,7 +48,7 @@ fn bytes(at: *const u8, len: usize) -> &'static [u8] {
 
 #[unsafe(no_mangle)]
 extern "C" fn alloc(len: usize) -> *mut u8 {
-    vec![0; len].leak().as_mut_ptr()
+    Box::into_raw(vec![0u8; len].into_boxed_slice()).cast()
 }
 
 #[unsafe(no_mangle)]
@@ -67,6 +71,31 @@ fn share(threads: usize) -> Result<()> {
         .build_global()?)
 }
 
+// `optimizations` are the rules of the game's version, or nothing. Answers what the page's list shows for a choice.
+#[unsafe(no_mangle)]
+extern "C" fn choose(
+    optimizations: *const u8,
+    optimizations_len: usize,
+    choice: *const u8,
+    choice_len: usize,
+    bits: u32,
+) {
+    // This worker lives across clicks, unlike the single-use build workers.
+    let take = |p: *const u8, n| unsafe {
+        Box::from_raw(std::ptr::slice_from_raw_parts_mut(p.cast_mut(), n))
+    };
+    let (bundle, text) = (
+        take(optimizations, optimizations_len),
+        take(choice, choice_len),
+    );
+    let run = || {
+        let list = choice::list(&bundle)?;
+        let choice = Choice::read(&list, str::from_utf8(&text)?);
+        put("choice", &serde_json::to_vec(&choice.view(Some(bits)))?)
+    };
+    finish(run())
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn translate(
     exe: *const u8,
@@ -75,20 +104,26 @@ extern "C" fn translate(
     runtime_len: usize,
     optimizations: *const u8,
     optimizations_len: usize,
+    choice: *const u8,
+    choice_len: usize,
     threads: usize,
 ) {
     let run = || {
         share(threads)?;
-        let runtime = recomp::defined(bytes(runtime, runtime_len))?;
+        let archive = bytes(runtime, runtime_len);
         let exe = bytes(exe, exe_len);
-        let optimizations = match bytes(optimizations, optimizations_len) {
+        let bundle = bytes(optimizations, optimizations_len);
+        let choice = str::from_utf8(bytes(choice, choice_len))?;
+        let off = choice::off(&choice::list(bundle)?, choice, &BTreeSet::new())?;
+        let mut optimizations = match bundle {
             [] => Optimizations::default(),
             bundle => Optimizations::new(bundle, exe)?,
-        };
+        }
+        .without(off);
+        let runtime = optimizations.runtime(archive)?;
         let program = Program::parse(exe)?;
-        let stats = recomp::translate(&program, &mut put, false, &runtime, None, &optimizations)?;
-        let checked = match &stats.optimizations.checked {
-            Some(text) if *text != stats.text => bail!("not the translation that was checked"),
+        let stats = optimizations.translate_browser(&program, &mut put, &runtime, choice)?;
+        let checked = match stats.optimizations.checked {
             Some(_) => "checked",
             None => "not checked",
         };
@@ -104,15 +139,20 @@ extern "C" fn settle(
     wasm_len: usize,
     map: *const u8,
     map_len: usize,
+    choice: *const u8,
+    choice_len: usize,
     threads: usize,
 ) {
     let run = || {
         share(threads)?;
         let map = str::from_utf8(bytes(map, map_len))?;
-        put(
-            "game.wasm",
-            &recomp::open::settle(bytes(wasm, wasm_len), map)?.0,
-        )
+        let (code, _) = recomp::open::settle(bytes(wasm, wasm_len), map)?;
+        let choice = str::from_utf8(bytes(choice, choice_len))?;
+        let code = match choice::linked(choice, "static-branch-hints")? {
+            true => recomp::hints::static_hints(&code, map)?.0,
+            false => code,
+        };
+        put("game.wasm", &code)
     };
     finish(run())
 }

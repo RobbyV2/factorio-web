@@ -1,0 +1,11 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "fewer-instructions", "skips-work"]
+[functions]
+_ZN8Steering14calcSeparationER7SurfacePK11CommandabledddR15RandomGenerator = "2ed0cb9c606abc63da6596dbb23eb22c1f851ea0d115b63b561e97161d48f236"
+_ZN4Unit13asCommandableEv = "919e49eb8fc72db80d695f635c96494844afc8e69bad58fc6e4ced4096f41ac4"
+_ZN4Unit6asUnitEv = "4ea9c0a67067c59eca6a028255a382089f08892a79b496b469986ca4925a6233"
+_ZThn264_NK4Unit11getPositionEv = "308a96fe6c70169fa0c1670e644feee17be0d1ab78c2dbd9f00fa02f0d680a50"
+
+[[edit]]
+function = "_ZN8Steering14calcSeparationER7SurfacePK11CommandabledddR15RandomGenerator"
+at = 0x3f4
+insert = "spacing.h"

@@ -47,7 +47,8 @@ function downloads(scope, objects, existing, [count, packs, , startup = count], 
   async function write({ hash, size, file, name, encoded, i, seed, hint }, worker, signal) {
     const handle = existing.get(name);
     if (!handle || (await handle.getFile()).size != (name == hash ? size : encoded)) {
-      const priority = !signal || i < startup || seed || hint ? 'high' : stream ? 'low' : 'auto';
+      const first = !signal || i < startup || hint || (seed && !worker.overlap);
+      const priority = first ? 'high' : stream && !seed ? 'low' : 'auto';
       const res = await fetch(new URL('data/' + file, scope), { cache: 'no-store', priority, signal });
       if (!res.ok) throw new Error(`${file}: HTTP ${res.status}`);
       const wire = name == hash ? null : await res.blob();
@@ -103,27 +104,35 @@ function downloads(scope, objects, existing, [count, packs, , startup = count], 
     }
   }
 
-  async function run(initial = false, place) {
-    const queue = initial ? all.filter((p) => p.seed || (startup && p.i == 0)) : all.slice();
-    total = queue.reduce((sum, p) => sum + p.size, 0);
+  async function run(needed, place, overlap = false) {
+    const queue = needed ? all.filter((p) => needed.has(p.name) || (startup && p.i == 0)) : all.slice();
+    total = needed && !overlap
+      ? queue.reduce((sum, p) => sum + (p.request ? 0 : p.size), stored)
+      : all.reduce((sum, p) => sum + p.size, 0);
     const abort = new AbortController();
     const workers = Array.from({ length: 3 }, async (_, slot) => {
-      const worker = { place };
+      const worker = { place, overlap };
+      // One worker follows the recorded reads while the others assemble the atlas.
+      const ahead = overlap && !slot;
+      let next = 0;
       while (queue.length && !abort.signal.aborted) {
+        if (ahead && !(all[next]?.i < startup)) break;
         // leaves disk and CPU time for the running game
-        if (stream && !initial && slot && queue[0].i >= startup) break;
-        const p = hints.shift();
+        if (stream && !needed && slot && queue[0].i >= startup) break;
+        const p = ahead ? all[next++] : !needed && hints.shift();
         if (p) {
           try {
             await start(p, worker, abort.signal);
           } catch (e) {
-            if (!abort.signal.aborted) console.warn('Could not prepare a menu scene', e);
+            if (!abort.signal.aborted) console.warn('Could not prepare a game pack', e);
+            if (ahead) break;
           }
         } else await start(queue.shift(), worker, abort.signal);
       }
     });
     try {
-      await Promise.all(workers);
+      // The full install joins any speculative request still running.
+      await Promise.all(overlap ? workers.slice(1) : workers);
     } catch (e) {
       abort.abort();
       await Promise.allSettled(workers);
@@ -138,6 +147,7 @@ async function seedHome(scope, state, root, objects, [, packs, seeds], fill) {
   const home = await root.getDirectoryHandle('web_user', { create: true });
   const outputs = [];
   const pending = new Map();
+  let empty = true;
   async function place(stored, bytes) {
     const part = pending.get(stored);
     if (!part) return;
@@ -159,7 +169,10 @@ async function seedHome(scope, state, root, objects, [, packs, seeds], fill) {
       const file = await dir.getFileHandle(name, { create: true });
       const key = new URL('.seed/' + path, scope);
       // The game replaces its own caches when mods change.
-      if ((await file.getFile()).size && await (await state.match(key))?.text() == id) continue;
+      if ((await file.getFile()).size) {
+        if (await (await state.match(key))?.text() == id) continue;
+        empty = false;
+      }
       const writer = (await file.createWritable()).getWriter();
       outputs.push({ key, id, writer });
       let offset = 0;
@@ -171,7 +184,7 @@ async function seedHome(scope, state, root, objects, [, packs, seeds], fill) {
     }
 
     // verified bytes, before the downloads reuse their buffers
-    if (fill) await fill(place);
+    if (fill) await fill(place, pending, empty);
     let buffer;
     for (const [stored, { hash, size }] of pending) {
       const src = await (await objects.getFileHandle(stored)).getFile();
@@ -191,7 +204,7 @@ async function seedHome(scope, state, root, objects, [, packs, seeds], fill) {
   }
 }
 
-async function installGame(scope, build, progress, stream = false) {
+async function installGame(scope, build, progress, stream = false, play) {
   const site = scope + ' ' + build;
   const state = await caches.open(scope);
   const previous = await (await state.match(scope))?.text();
@@ -217,7 +230,18 @@ async function installGame(scope, build, progress, stream = false) {
     const early = stream && !previous;
     const jobs = downloads(scope, objects, existing, next, progress, early);
     if (!previous) {
-      await seedHome(scope, state, root, objects, next, (place) => jobs.run(early, place));
+      const [count, packs, seeds, startup] = next;
+      const seed = (files, launch = false) => seedHome(scope, state, root, objects, [count, packs, files],
+        (place, pending, empty) => {
+          const overlap = launch && empty && pending.size > 0;
+          if (overlap) play(jobs);
+          return jobs.run(early && pending, place, overlap);
+        });
+      const later = early && play && startup && seeds.filter(([, a, b]) => b - a > 1);
+      if (later?.length) {
+        await seed(seeds.filter((s) => !later.includes(s)));
+        await navigator.locks.request('seeds:' + scope, () => seed(later, true));
+      } else await seed(seeds);
     } else {
       await jobs.run();
       await seedHome(scope, state, root, objects, next);

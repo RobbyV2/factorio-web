@@ -210,8 +210,15 @@ impl Session {
     }
 }
 
+pub(super) const HEADER: usize = 5;
+
+pub(super) fn header(ty: u8, id: u32) -> [u8; HEADER] {
+    let [a, b, c, d] = id.to_le_bytes();
+    [ty, a, b, c, d]
+}
+
 pub(super) fn packet(ty: u8, id: u32, body: &[u8]) -> Vec<u8> {
-    [&[ty][..], &id.to_le_bytes(), body].concat()
+    [&header(ty, id)[..], body].concat()
 }
 
 fn extension(mut exts: &[u8], id: u8) -> Option<&[u8]> {

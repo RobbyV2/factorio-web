@@ -1,0 +1,92 @@
+# Nests and units are updated by a helper beside the lists before them.
+# Tested, not proven.
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-with-random-waits", "game-update", "several-threads", "safe-relaxed", "differs-in-unused-memory"]
+replace = "units.cpp"
+border = "border"
+
+[functions]
+_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE = "1e78c0ce0e9dee8a037ed9b2c4abf84bc1a55bc98c403fd1c27b1757b9f9270f"
+_ZN14CircularBufferIdE12emplace_backIJRdEEES2_DpOT_ = "0dccdece47de43018dc2133d9364a8dcc7386a2d70972f87fb25b70d651f6a33"
+_ZN15UpdatableEntity10deactivateER6Entity = "1122acdaa2228d7041257eb4ed97631b5dc5b9065433ee76eafb2d64a95b3e26"
+_ZN15UpdatableEntity14attachInternalER6Entity = "b18ed264370614a2bf4e90ef68b82aef2bdb754207b646b631fd01757204623d"
+_ZN15UpdatableEntity20updatableUpdateChunkER6Entity = "a5d063d17c3b7f07992ff785238c724b8007e10b543748fcea6a3f83a8aa4fa8"
+_ZN6Entity5setupERK9SetupData = "320d53250fca79908772e33b272271469ca87cb099e0a43cf0b96e17e206e483"
+_ZN6Entity9onDestroyEv = "8b855a755df237d53f5ada77b4068d10be582cca4babf456dbee0c68e35e3b16"
+
+# The loops over nests and units begin where the helper stopped.
+[[edit]]
+function = "_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE"
+at = 0x23f0
+insert = """{
+  u64 list_ = x24;
+  if (border_list == list_) { x8 = border_next; x25 = border_done; goto nests_begun; }
+}
+"""
+
+[[edit]]
+function = "_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE"
+at = 0x23f4
+insert = "nests_begun: "
+
+[[edit]]
+function = "_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE"
+at = 0x4098
+insert = """{
+  u64 list_ = x22;
+  if (border_list == list_) { x8 = border_next; x23 = border_done; goto units_begun; }
+}
+"""
+
+[[edit]]
+function = "_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE"
+at = 0x409c
+insert = "units_begun: "
+
+# The loop over the nests for one of them: x0 the nest, x1 the head of the list, x2 where the cursor is
+[[copy]]
+function = "_ZN18EntityOrderHelpers15EntityOrderListIJ13LogisticRobot17ConstructionRobot8Inserter8Roboport6Loader17AssemblingMachine17AgriculturalTower20OldAgriculturalTower7Furnace11MiningDrill10FluidWagon14ArtilleryWagon18InfinityCargoWagon10CargoWagon10Locomotive9Character6Boiler9Generator15BurnerGenerator7Reactor3Lab8LandMine14ArtilleryFlare19ArtilleryProjectile15ArtilleryTurret4Beam3Car13SpiderVehicle18TemporaryContainer15CharacterCorpse11CombatRobot12CaptureRobot6Corpse23ElectricEnergyInterface12EnemySpawner9Explosion21FlameThrowerExplosion11FluidStream11FluidTurret16FlyingTextEntity15FusionGenerator13FusionReactor4Gate13HeatInterface18HighlightBoxEntity17InfinityContainer12InfinityPipe16ItemRequestProxy12OffshorePump14ParticleSource11PowerSwitch10Projectile4Pump5Valve5Radar19ProgrammableSpeaker10RocketSilo16RocketSiloRocket8CargoPod16SmokeWithTrigger12SpeechBubble7Sticker6Turret17AsteroidCollector8Asteroid8Thruster10SpiderUnit4UnitEE6updateERSt5arrayINS_19ActiveEntitiesEntryELm68EEbRN27IntrusiveListImplementationI15UpdatableEntityvLb0ELb0EE8IteratorE"
+change = [
+  { old = "x29 = sp + 0x10u;", new = "x29 = sp + 0x10u; x8 = x0 + 0xb8u; x24 = x1; x19 = x2; x26 = 0x8888888888888889ull; x27 = 60; x28 = 40; goto L+246c;" },
+  { old = "CALL_RET( f_@_ZN12EnemySpawner12spawnEnemiesEv(c);, c->x[30] != @+245c) (void)0;", new = "f_@_ZN12EnemySpawner12spawnEnemiesEv(c); return;" },
+]
+
+# The count of active entities and the cursor of the walk
+[[copy]]
+function = "_ZN15UpdatableEntity10deactivateER6Entity"
+change = [
+  { old = "x10 = MEM(U64, x9, 128);", new = "x10 = OWNER.cursor;" },
+  { old = "MEM(U64, x9, 128) = x10;", new = "OWNER.cursor = x10;" },
+  { old = "x11 = (u32)(MEM(U32, x9, 136));", new = "x11 = OWNER.at.kept.active;" },
+  { old = "MEM(U32, x9, 136) = (u32)x11;", new = "OWNER.at.kept.active = x11;" },
+]
+
+[[copy]]
+function = "_ZN15UpdatableEntity14attachInternalER6Entity"
+change = [
+  { old = "x9 = (u32)(MEM(U32, x20, 136));", new = "x9 = OWNER.at.kept.active;" },
+  { old = "MEM(U32, x20, 136) = (u32)x9;", new = "OWNER.at.kept.active = x9;" },
+]
+
+[[copy]]
+function = "_ZN15UpdatableEntity20updatableUpdateChunkER6Entity"
+change = [
+  { old = "x10 = MEM(U64, x9, 128);", new = "x10 = OWNER.cursor;" },
+  { old = "MEM(U64, x9, 128) = x10;", new = "OWNER.cursor = x10;" },
+  { old = "x10 = (u32)(MEM(U32, x9, 136));", new = "x10 = OWNER.at.kept.active;" },
+  { old = "MEM(U32, x9, 136) = (u32)x10;", new = "OWNER.at.kept.active = x10;" },
+]
+
+# The count of entities that pollute
+[[copy]]
+function = "_ZN6Entity5setupERK9SetupData"
+change = [
+  { old = "x8 = (u32)(MEM(U32, x22, 140));", new = "x8 = OWNER.at.kept.polluting;" },
+  { old = "MEM(U32, x22, 140) = (u32)x8;", new = "OWNER.at.kept.polluting = x8;" },
+]
+
+[[copy]]
+function = "_ZN6Entity9onDestroyEv"
+change = [
+  { old = "x8 = (u32)(MEM(U32, x20, 140));", new = "x8 = OWNER.at.kept.polluting;" },
+  { old = "MEM(U32, x20, 140) = (u32)x8;", new = "OWNER.at.kept.polluting = x8;" },
+]

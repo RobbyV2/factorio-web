@@ -9,14 +9,20 @@
   const int shared_ = MEM(U8, force_, 74) == 1 && MEM(U64, force_, 2216);
   if (surface_ && !shared_) {
     const u64 tick_ = MEM(U64, MEM(U64, surface_, 208), 400);
-    u64 node_ = MEM(U64, x25, 136), end_ = x25 + 120;
+    u64 node_ = MEM(U64, x25, 136), end_ = x25 + 120, last_ = 0;
     // part 0 is the queue, 1 the radars' chunks, 2 these again to be written
     u32 part_ = 0, i_ = 0;
     for (;;) {
       if (node_ == end_) {
-        if (++part_ == 3) goto renewed;
+        if (++part_ == 3) break;
         node_ = x21;
         end_ = x19;
+      }
+      // Leave the last request to the game's loop so its register results reach the caller.
+      if (part_ == 1) last_ = node_;
+      if (part_ == 2 && node_ == last_) {
+        x21 = node_;
+        break;
       }
       u64 at_ = node_ + 32;
       if (!part_) {

@@ -3,17 +3,12 @@
 # that wait already, no limit stops the emptying and nothing depends on its order, so they get their tick without the queue.
 tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "skips-work"]
 [functions]
-_ZN3Map13runUpdateTickEP10LuaContext = "652c36b4c8142ebd68262e6fb5d66bde0df5c53ef26343bdb3b62c0f5f3b4628"
-_ZN5Chart19requestToChartChunkERK13ChunkPositionNS_8PriorityE = "9f0e926f8af47a498faed0dff39f79dccc64f1ef9e2271ba19d9b9b760fd3dc3"
-_ZN5Chart27requestToChartChunkInternalERK13ChunkPositionNS_8PriorityE = "40e2399f033876b2106ee18fc354c30da343d5f3b138e0c82797d716fbabad00"
-_ZN38ChartRequestsByPriorityMappingIterator16eraseAndIncreaseEm = "04076811b66dac2630606d0b8271e8ebad29ec9744622808f98381cb619296b5"
+_ZN3Map13runUpdateTickEP10LuaContext = "b4b8aa7fae9d5468df191e19b370841aa686565556db77bb2af225fba01f9277"
+_ZN5Chart19requestToChartChunkERK13ChunkPositionNS_8PriorityE = "2b42782c663efba3eb3fc88c41b29bc187feecf204a11c8f7a4e03de868a860b"
+_ZN5Chart27requestToChartChunkInternalERK13ChunkPositionNS_8PriorityE = "b77a150569bae22e2bf377f12e07d75bb3f26a72f5577f95c292f6127ad555c9"
+_ZN38ChartRequestsByPriorityMappingIterator16eraseAndIncreaseEm = "302411ec5b1294e3c3af5203a0846701bf5cc4d28b93b18a459d17925ec94faa"
 
 [[edit]]
 function = "_ZN3Map13runUpdateTickEP10LuaContext"
 at = 0x21d4
 insert = "renew.h"
-
-[[edit]]
-function = "_ZN3Map13runUpdateTickEP10LuaContext"
-at = 0x21f4
-insert = "renewed: "

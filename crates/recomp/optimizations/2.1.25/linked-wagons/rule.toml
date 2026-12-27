@@ -1,0 +1,28 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "merges-calls", "reads-ahead"]
+[functions]
+_ZN10TrainMover9tryToMoveEd = "d394dea274b3c087a873bc5da465303e0492f261dd65bb23fe3866161fd507a0"
+_ZN12RollingStock8Carriage9moveJointE13RailDirection9NamedBoolI13ExtenstionTagEP10TrainMoverdRKN11RidingState9DirectionE = "a9671371570a9215c9d620538a565898c381742af6e8766ec3f0eec71070e86e"
+
+[[edit]]
+function = "_ZN10TrainMover9tryToMoveEd"
+at = 0x1e8
+insert = "next.h"
+
+[[edit]]
+function = "_ZN10TrainMover9tryToMoveEd"
+at = 0x26c
+before = true
+insert = "gap.h"
+
+[[edit]]
+function = "_ZN10TrainMover9tryToMoveEd"
+data_from = "_ZN12RollingStock8Carriage9moveJointE13RailDirection9NamedBoolI13ExtenstionTagEP10TrainMoverdRKN11RidingState9DirectionE"
+at = 0x3a8
+before = true
+insert = "joints.h"
+
+[[edit]]
+function = "_ZN10TrainMover9tryToMoveEd"
+at = 0x3cc
+before = true
+insert = "joints_moved: "

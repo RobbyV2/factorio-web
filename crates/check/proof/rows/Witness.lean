@@ -13,10 +13,10 @@ def x19 : Nat := 0x80000
 def kept : Nat := bank + x19 * 1024
 def sp : Mask := 0x80000000#128
 def here : Mask := 0x80000003#128
-def slots : Mask := resultRegs
+def slots : Mask := passedRegs
 
 def row (kind next : Nat) (names sets reads writes loc : Mask) (base made low high moves a bank : Nat) : Row :=
-  ⟨kind, next, next, 0, 1, 0, names, sets, reads, writes, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, loc, 0#128, slots, 0#128, 0#128, base, made, low, high, moves, a, 0, 0, 0, bank⟩
+  ⟨kind, next, next, 0, 1, 0, names, sets, reads, writes, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, loc, 0#128, slots, 0#128, base, made, low, high, moves, a, 0, 0, 0, bank⟩
 
 -- str x19, [sp]
 def save : Row := row 0 3 sp 0#128 (sp ||| 0x80000#128) 0#128 here frame 0 home (home + 8) x19 frame bank
@@ -25,10 +25,10 @@ def restore : Row := row 0 5 sp 0#128 sp 0x80000#128 here frame 0 home home x19 
 
 def table : Table where
   contracts := [
-    ⟨0, 2, 0, 0, argumentRegs, passedRegs, 0#128, 0#128, savedRegs, 0#128, 0, 0, 0, 0, 0, fun _ => 0⟩,
-    ⟨1, 1, 0, 0, argumentRegs, resultRegs, 0#128, 0#128, savedRegs, 0#128, 0, x19, 0, 0, 0, fun n => if n = 19 then home else 0⟩]
+    ⟨0, 2, 0, 0, argumentRegs, passedRegs, 0#128, 0#128, savedRegs, 0#128, 0, 0, 0, 0, fun _ => 0⟩,
+    ⟨1, 1, 0, 0, argumentRegs, passedRegs, 0#128, 0#128, savedRegs, 0#128, x19, 0, 0, 0, fun n => if n = 19 then home else 0⟩]
   rows := [
-    ⟨4, 0, 0, 0, 0, 0, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩,
+    ⟨4, 0, 0, 0, 0, 0, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0#128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩,
     -- sub sp, sp, #16
     { row 0 2 sp sp sp sp 0#128 entrySp frame 0 0 0 entrySp bank with load := here, slot := argumentRegs, store := sp },
     save,
@@ -36,7 +36,7 @@ def table : Table where
     row 0 4 1#128 0x80000#128 1#128 0x80000#128 here 0 0 0 0 0 frame kept,
     restore,
     -- ldr x2, [sp]
-    row 0 6 sp 4#128 sp 4#128 here 0 0 0 0 0 frame kept,
+    { row 0 6 sp 4#128 sp 4#128 here 0 0 0 0 0 frame kept with store := 4#128 },
     -- str x2, [x1]
     row 0 7 6#128 0#128 6#128 0#128 (here ||| 4#128) 0 0 0 0 0 frame kept,
     -- add sp, sp, #16
@@ -106,7 +106,7 @@ theorem faithful : Faithful table world := by
   intro k r h _ _ f m i _
   have lt : k < 9 := (List.getElem?_eq_some_iff.mp h).1
   match k, lt with
-  | 0, _ | 1, _ | 3, _ | 5, _ | 6, _ | 7, _ | 8, _ => cases h; exact ⟨rfl, rfl, fun _ _ => rfl, fun _ _ => rfl⟩
+  | 0, _ | 1, _ | 3, _ | 5, _ | 6, _ | 7, _ | 8, _ => cases h; exact ⟨rfl, rfl, fun _ _ => rfl, fun _ _ _ => rfl⟩
   | 2, _ =>
     cases h
     have all : ∀ {p x : Int}, eight p x → Omits save p x := fun {p x} h => ⟨0, 19, moves19 rfl, by decide, by decide, by have := h.1; omega, by have := h.2; omega⟩
@@ -172,14 +172,14 @@ theorem placed : Placed table world := by
 def heap : Int := 5000
 def top' : Int := 1000000
 def input : Nat → Input Int Int Unit Unit
-  | 0 => .call (fun _ => 0) (fun _ => False) () 7 (fun j => if j = 1 then heap else 7) (fun _ => 7)
+  | 0 => .call (fun _ => 0) (fun _ => False) () 7 (fun j => if j = 1 then heap else if j = 19 then 77 else 7)
   | 9 => .stop
   | _ => .go () (fun _ => False)
 def env (seen : List (Event Int Int Unit)) : Input Int Int Unit Unit := input seen.length
 def regs : Nat → Int := fun j => if j = 31 then top' else 77
-def start : Arm Int Int := ⟨.outside 0, regs, false, fun _ => 0, [], fun _ => true, fun _ => false, fun _ => none⟩
-def called : Nat → Int := over savedRegs regs (over argumentRegs (fun j => if j = 1 then heap else 7) (fun _ => 7))
-def caller : Frame Int := ⟨.outside 0, called, false, fun _ => true, fun _ => false⟩
+def start : Arm Int Int := ⟨.outside 0, regs, fun _ => 0, [], fun _ => true, fun _ => none, regs⟩
+def called : Nat → Int := over carriedRegs regs (fun j => if j = 1 then heap else if j = 19 then 77 else 7)
+def caller : Frame Int := ⟨.outside 0, over savedRegs regs (fun j => if j = 1 then heap else if j = 19 then 77 else 7), fun _ => true, regs⟩
 
 -- What each step finds. v is what the bytes of the save hold.
 structure At (v : Int) (k : Nat) (low : Int) (s : Arm Int Int) : Prop where
@@ -193,40 +193,28 @@ structure At (v : Int) (k : Nat) (low : Int) (s : Arm Int Int) : Prop where
   left : 3 ≤ k → k ≤ 5 → s.mem (top' - 16) = v
   stack : s.stack = [caller]
   saves : ∀ a, s.saves a ≠ none → a = top' - 16
-  void : ∀ j, s.void j = false
-
-theorem all_set {s : Arm Int Int} (void : ∀ j, s.void j = false) (v : Option (Nat → Int)) : lax v (blank table 1 s.own s.void) s.regs = s.regs := by
-  have : ∀ j, blank table 1 s.own s.void j = false := fun j => by
-    unfold blank undefined
-    show (has bankRegs j && (0 : Nat).testBit j && s.own j || s.void j) = false
-    rw [Nat.zero_testBit, Bool.and_false, Bool.false_and, void j]; rfl
-  unfold lax
-  split
-  · rfl
-  · funext j; rw [this j]; rfl
 
 -- A row that goes on to the next.
-theorem go {k next : Nat} {r : Row} {s : Arm Int Int} (junk : Option (Junk Int Int)) (hr : table.rows[k]? = some r) (hk : r.kind = 0) (hn : r.next = next)
-    (ow : r.owner = 1) (hm : s.mode = .run k) (void : ∀ j, s.void j = false) (ha : (arm k (world.pick r.reads s.regs) s.mem ()).taken = true)
+theorem go {k next : Nat} {r : Row} {s : Arm Int Int} (junk : Option (Junk Int)) (hr : table.rows[k]? = some r) (hk : r.kind = 0) (hn : r.next = next)
+    (hm : s.mode = .run k) (ha : (arm k (world.pick r.reads s.regs) s.mem ()).taken = true)
     (fits : ∀ zero, Origin world r s.regs zero → Fits r zero)
     (calm : r.base = 0 → ∀ a, s.saves a ≠ none → ¬ hits (stores k (world.pick r.reads s.regs) s.mem ()) a) :
     ∃ (s' : Arm Int Int) (e : Event Int Int Unit), armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ s'.mode = .run next ∧
       s'.regs = over r.writes (fun j => (found r s.saves (world.place k (world.pick r.reads s.regs) s.mem ()) j).getD ((arm k (world.pick r.reads s.regs) s.mem ()).regs j)) s.regs ∧
       s'.stack = s.stack ∧ s'.saves = stored r (stores k (world.pick r.reads s.regs) s.mem ()) s.regs s.saves (world.place k (world.pick r.reads s.regs) s.mem ()) ∧
-      (∀ j, s'.void j = false) ∧ s'.mem = written r junk (world.place k (world.pick r.reads s.regs) s.mem ()) (arm k (world.pick r.reads s.regs) s.mem ()).mem ∧
+      s'.mem = written r junk (world.place k (world.pick r.reads s.regs) s.mem ()) (arm k (world.pick r.reads s.regs) s.mem ()).mem ∧
       e.sight = ⟨.row next, none⟩ ∧ e.mem = s'.mem := by
-  have seen : ∀ v, lax v (blank table r.owner s.own s.void) s.regs = s.regs := fun v => by rw [ow]; exact all_set void v
   unfold armStep
   dsimp only
   rw [hm]
   dsimp only
   rw [hr]
   dsimp only
-  rw [seen, ite_eq_right (fun h => by obtain ⟨_, _, _, h, _⟩ := h; exact h), ite_eq_right (fun h => h trivial), ite_eq_right (fun ⟨z, o, h⟩ => h (fits z o)),
+  rw [ite_eq_right (fun h => by obtain ⟨_, _, _, h, _⟩ := h; exact h), ite_eq_right (fun h => h trivial), ite_eq_right (fun ⟨z, o, h⟩ => h (fits z o)),
     ite_eq_right (fun ⟨b, a, n, h⟩ => calm b a n h), ite_eq_left hk]
   have ha : (world.arm k (world.pick r.reads s.regs) s.mem ()).taken = true := ha
   rw [ite_eq_left ha, hn]
-  exact ⟨_, _, rfl, rfl, rfl, rfl, rfl, fun j => by dsimp only; rw [void j, Bool.and_false], rfl, rfl, rfl⟩
+  exact ⟨_, _, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem stored_none {r : Row} {stores : Int → Prop} {A : Nat → Int} {S : Int → Option Int} {p a : Int} (h : stored r stores A S p a ≠ none) :
     (∃ j, has r.writes j = false ∧ Moves r (a - p) j) ∨ S a ≠ none := by
@@ -240,17 +228,17 @@ theorem stored_none {r : Row} {stores : Int → Prop} {A : Nat → Int} {S : Int
 theorem found_none {r : Row} (z : r.moves = 0) (S : Int → Option Int) (p : Int) (j : Nat) : found r S p j = none := by
   unfold found; rw [ite_eq_right (still z _ _), ite_eq_right (still z _ _)]
 
-theorem written_all {r : Row} (no : ∀ p x, ¬ Omits r p x) (junk : Option (Junk Int Int)) (p : Int) (m : Memory) : written r junk p m = m := by
+theorem written_all {r : Row} (no : ∀ p x, ¬ Omits r p x) (junk : Option (Junk Int)) (p : Int) (m : Memory) : written r junk p m = m := by
   unfold written
   split
   · rfl
   · funext x; rw [ite_eq_right (no p x)]
 
 -- One more step of the run.
-structure Here (junk : Nat → Option (Junk Int Int)) (n : Nat) (l : List (Sight Unit)) (P : Arm Int Int → Prop) (Q : List (Event Int Int Unit) → Prop) : Prop where
+structure Here (junk : Nat → Option (Junk Int)) (n : Nat) (l : List (Sight Unit)) (P : Arm Int Int → Prop) (Q : List (Event Int Int Unit) → Prop) : Prop where
   ran : ∃ h s, original table world env start n junk = (h, .at s) ∧ h.length = n ∧ h.map Event.sight = l ∧ P s ∧ Q h
 
-theorem more {junk : Nat → Option (Junk Int Int)} {n : Nat} {l : List (Sight Unit)} {v : Sight Unit} {P P' : Arm Int Int → Prop} {Q Q' : List (Event Int Int Unit) → Prop}
+theorem more {junk : Nat → Option (Junk Int)} {n : Nat} {l : List (Sight Unit)} {v : Sight Unit} {P P' : Arm Int Int → Prop} {Q Q' : List (Event Int Int Unit) → Prop}
     (at' : Here junk n l P Q) (step : ∀ s h, P s → Q h → h.length = n → ∃ s' e, armStep table world s (input n, junk n) = .next s' e ∧ e.sight = v ∧ P' s' ∧ Q' (h ++ [e])) :
     Here junk (n + 1) (l ++ [v]) P' Q' := by
   obtain ⟨h, s, run', len, sights, p, q⟩ := at'.ran
@@ -274,11 +262,11 @@ theorem at_sp {r : Row} (h : r.base = entrySp ∨ r.base = frame) {f : Nat → I
 theorem calm_of {k : Nat} {f : Nat → Int} {m : Memory} {S : Int → Option Int} (h : ∀ x, ¬ stores k f m () x) (b : Prop) :
     b → ∀ a, S a ≠ none → ¬ hits (stores k f m ()) a := fun _ _ _ ⟨x, s, _⟩ => h x s
 
-variable {v : Int} {s : Arm Int Int} (junk : Option (Junk Int Int))
+variable {v : Int} {s : Arm Int Int} (junk : Option (Junk Int))
 
 theorem step1 (h : At v 1 top' s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 2, none⟩ ∧ At v 2 (top' - 16) s' := by
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, _, sight, _⟩ := go (k := 1) junk rfl rfl rfl rfl h.mode h.void rfl
+  obtain ⟨s', e, step, mode, regs, stack, saves, _, sight, _⟩ := go (k := 1) junk rfl rfl rfl h.mode rfl
     (fun zero o => by
       have o := at_sp (.inl rfl) o
       rw [h.sp] at o
@@ -287,7 +275,7 @@ theorem step1 (h : At v 1 top' s) : ∃ (s' : Arm Int Int) (e : Event Int Int Un
       show 0 ≤ zero + 2147483632 ∧ zero + 2147483632 < 18446744073709551616
       omega) (calm_of (k := 1) (fun _ h => h) _)
   have keep : ∀ j, has sp j = false → s'.regs j = s.regs j := fun j n => by rw [regs]; exact over_out n
-  refine ⟨s', e, step, sight, ⟨mode, ?_, ?_, ?_, (keep _ (by decide)).trans h.lr, fun _ => ?_, fun e => (by cases e), fun e => absurd e (by decide), stack.trans h.stack, fun a n => ?_, void⟩⟩
+  refine ⟨s', e, step, sight, ⟨mode, ?_, ?_, ?_, (keep _ (by decide)).trans h.lr, fun _ => ?_, fun e => (by cases e), fun e => absurd e (by decide), stack.trans h.stack, fun a n => ?_⟩⟩
   · rw [regs, over_in (by decide), found_none rfl]
     show world.pick sp s.regs 31 - 16 = _
     rw [pick31 (by decide), h.sp]
@@ -298,14 +286,14 @@ theorem step1 (h : At v 1 top' s) : ∃ (s' : Arm Int Int) (e : Event Int Int Un
     exact (stored_none n).elim (fun ⟨_, _, m⟩ => absurd m (still rfl _ _)) (h.saves a)
 
 -- What the bytes of the save hold.
-def left (junk : Option (Junk Int Int)) : Int := match junk with
+def left (junk : Option (Junk Int)) : Int := match junk with
   | none => 77
-  | some g => g.bytes (top' - 16)
+  | some g => g (top' - 16)
 
 theorem step2 (h : At v 2 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 3, none⟩ ∧ At (left junk) 3 (top' - 16) s' := by
   have p : world.pick save.reads s.regs 31 = top' - 16 := by rw [pick31 (by decide), h.sp]
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, mem, sight, _⟩ := go (k := 2) junk rfl rfl rfl rfl h.mode h.void rfl
+  obtain ⟨s', e, step, mode, regs, stack, saves, mem, sight, _⟩ := go (k := 2) junk rfl rfl rfl h.mode rfl
     (fun zero o => by
       have o := at_sp (.inr rfl) o
       rw [h.sp] at o
@@ -315,7 +303,7 @@ theorem step2 (h : At v 2 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
       omega) (fun b => absurd b (by decide))
   have keep : ∀ j, s'.regs j = s.regs j := fun j => by rw [regs]; exact over_out (has_zero j)
   have all : ∀ {x : Int}, eight (top' - 16) x → Omits save (top' - 16) x := fun {x} h => ⟨0, 19, moves19 rfl, by decide, by decide, by have := h.1; omega, by have := h.2; omega⟩
-  refine ⟨s', e, step, sight, ⟨mode, (keep _).trans h.sp, (keep _).trans h.heap, (keep _).trans h.fp, (keep _).trans h.lr, fun e => absurd e (by decide), fun e => (by cases e), fun _ _ => ?_, stack.trans h.stack, fun a n => ?_, void⟩⟩
+  refine ⟨s', e, step, sight, ⟨mode, (keep _).trans h.sp, (keep _).trans h.heap, (keep _).trans h.fp, (keep _).trans h.lr, fun e => absurd e (by decide), fun e => (by cases e), fun _ _ => ?_, stack.trans h.stack, fun a n => ?_⟩⟩
   · rw [mem]
     show written save junk (world.pick save.reads s.regs 31) (put s.mem (world.pick save.reads s.regs 31) (world.pick save.reads s.regs 19)) (top' - 16) = _
     rw [p]
@@ -335,10 +323,10 @@ theorem step2 (h : At v 2 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
 
 theorem step3 (h : At v 3 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 4, none⟩ ∧ At v 4 (top' - 16) s' := by
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, mem, sight, _⟩ := go (k := 3) junk rfl rfl rfl rfl h.mode h.void rfl (no_base rfl) (calm_of (k := 3) (fun _ h => h) _)
+  obtain ⟨s', e, step, mode, regs, stack, saves, mem, sight, _⟩ := go (k := 3) junk rfl rfl rfl h.mode rfl (no_base rfl) (calm_of (k := 3) (fun _ h => h) _)
   have keep : ∀ j, has 0x80000#128 j = false → s'.regs j = s.regs j := fun j n => by rw [regs]; exact over_out n
   refine ⟨s', e, step, sight, ⟨mode, (keep _ (by decide)).trans h.sp, (keep _ (by decide)).trans h.heap, (keep _ (by decide)).trans h.fp, (keep _ (by decide)).trans h.lr,
-    fun e => absurd e (by decide), fun e => (by cases e), fun _ _ => ?_, stack.trans h.stack, fun a n => ?_, void⟩⟩
+    fun e => absurd e (by decide), fun e => (by cases e), fun _ _ => ?_, stack.trans h.stack, fun a n => ?_⟩⟩
   · rw [mem, written_all (fun p x ⟨o, j, m, _⟩ => still rfl o j m)]; exact h.left (by decide) (by decide)
   · rw [saves] at n
     exact (stored_none n).elim (fun ⟨_, _, m⟩ => absurd m (still rfl _ _)) (h.saves a)
@@ -346,7 +334,7 @@ theorem step3 (h : At v 3 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
 theorem step4 (h : At v 4 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 5, none⟩ ∧ At v 5 (top' - 16) s' := by
   have p : world.pick restore.reads s.regs 31 = top' - 16 := by rw [pick31 (by decide), h.sp]
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, mem, sight, _⟩ := go (k := 4) junk rfl rfl rfl rfl h.mode h.void rfl
+  obtain ⟨s', e, step, mode, regs, stack, saves, mem, sight, _⟩ := go (k := 4) junk rfl rfl rfl h.mode rfl
     (fun zero o => by
       have o := at_sp (.inr rfl) o
       rw [h.sp] at o
@@ -356,7 +344,7 @@ theorem step4 (h : At v 4 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
       omega) (calm_of (k := 4) (fun _ h => h) _)
   have keep : ∀ j, has 0x80000#128 j = false → s'.regs j = s.regs j := fun j n => by rw [regs]; exact over_out n
   refine ⟨s', e, step, sight, ⟨mode, (keep _ (by decide)).trans h.sp, (keep _ (by decide)).trans h.heap, (keep _ (by decide)).trans h.fp, (keep _ (by decide)).trans h.lr, fun e => absurd e (by decide),
-    fun e => (by cases e), fun _ _ => ?_, stack.trans h.stack, fun a n => ?_, void⟩⟩
+    fun e => (by cases e), fun _ _ => ?_, stack.trans h.stack, fun a n => ?_⟩⟩
   · rw [mem, written_all (fun p x ⟨o, j, m, w, _⟩ => by rw [(only19 rfl m).2] at w; exact absurd w (by decide))]; exact h.left (by decide) (by decide)
   · rw [saves] at n
     rcases stored_none n with ⟨j, w, m⟩ | n
@@ -366,10 +354,10 @@ theorem step4 (h : At v 4 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
 theorem step5 (h : At v 5 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 6, none⟩ ∧ At v 6 (top' - 16) s' := by
   have p : world.pick sp s.regs 31 = top' - 16 := by rw [pick31 (by decide), h.sp]
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, mem, sight, _⟩ := go (k := 5) junk rfl rfl rfl rfl h.mode h.void rfl (no_base rfl) (calm_of (k := 5) (fun _ h => h) _)
+  obtain ⟨s', e, step, mode, regs, stack, saves, mem, sight, _⟩ := go (k := 5) junk rfl rfl rfl h.mode rfl (no_base rfl) (calm_of (k := 5) (fun _ h => h) _)
   have keep : ∀ j, has 4#128 j = false → s'.regs j = s.regs j := fun j n => by rw [regs]; exact over_out n
   refine ⟨s', e, step, sight, ⟨mode, (keep _ (by decide)).trans h.sp, (keep _ (by decide)).trans h.heap, (keep _ (by decide)).trans h.fp, (keep _ (by decide)).trans h.lr,
-    fun e => absurd e (by decide), fun _ => ?_, fun _ e => absurd e (by decide), stack.trans h.stack, fun a n => ?_, void⟩⟩
+    fun e => absurd e (by decide), fun _ => ?_, fun _ e => absurd e (by decide), stack.trans h.stack, fun a n => ?_⟩⟩
   · rw [regs, over_in (by decide), found_none rfl]
     show s.mem (world.pick sp s.regs 31) = v
     rw [p]; exact h.left (by decide) (by decide)
@@ -380,7 +368,7 @@ theorem step6 (h : At v 6 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 7, none⟩ ∧ At v 7 (top' - 16) s' ∧ e.mem heap = v := by
   have p : world.pick 6#128 s.regs 1 = heap := by unfold World.pick; rw [ite_eq_left (by decide), h.heap]
   have q : world.pick 6#128 s.regs 2 = v := by unfold World.pick; rw [ite_eq_left (by decide), h.x2 rfl]
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, mem, sight, same⟩ := go (k := 6) junk rfl rfl rfl rfl h.mode h.void rfl (no_base rfl) (fun _ a n => by
+  obtain ⟨s', e, step, mode, regs, stack, saves, mem, sight, same⟩ := go (k := 6) junk rfl rfl rfl h.mode rfl (no_base rfl) (fun _ a n => by
     rw [h.saves a n]
     rintro ⟨x, t, l, u⟩
     have t : eight (world.pick 6#128 s.regs 1) x := t
@@ -391,7 +379,7 @@ theorem step6 (h : At v 6 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
     omega)
   have keep : ∀ j, s'.regs j = s.regs j := fun j => by rw [regs]; exact over_out (has_zero j)
   refine ⟨s', e, step, sight, ⟨mode, (keep _).trans h.sp, (keep _).trans h.heap, (keep _).trans h.fp, (keep _).trans h.lr,
-    fun e => absurd e (by decide), fun e => (by cases e), fun _ e => absurd e (by decide), stack.trans h.stack, fun a n => ?_, void⟩, ?_⟩
+    fun e => absurd e (by decide), fun e => (by cases e), fun _ e => absurd e (by decide), stack.trans h.stack, fun a n => ?_⟩, ?_⟩
   · rw [saves] at n
     exact (stored_none n).elim (fun ⟨_, _, m⟩ => absurd m (still rfl _ _)) (h.saves a)
   · rw [same, mem, written_all (fun p x ⟨o, j, m, _⟩ => still rfl o j m)]
@@ -400,7 +388,7 @@ theorem step6 (h : At v 6 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
 
 theorem step7 (h : At v 7 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.row 8, none⟩ ∧ At v 8 top' s' := by
-  obtain ⟨s', e, step, mode, regs, stack, saves, void, _, sight, _⟩ := go (k := 7) junk rfl rfl rfl rfl h.mode h.void rfl
+  obtain ⟨s', e, step, mode, regs, stack, saves, _, sight, _⟩ := go (k := 7) junk rfl rfl rfl h.mode rfl
     (fun zero o => by
       have o := at_sp (.inr rfl) o
       rw [h.sp] at o
@@ -410,7 +398,7 @@ theorem step7 (h : At v 7 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
       omega) (calm_of (k := 7) (fun _ h => h) _)
   have keep : ∀ j, has sp j = false → s'.regs j = s.regs j := fun j n => by rw [regs]; exact over_out n
   refine ⟨s', e, step, sight, ⟨mode, ?_, (keep _ (by decide)).trans h.heap, (keep _ (by decide)).trans h.fp, (keep _ (by decide)).trans h.lr, fun e => absurd e (by decide),
-    fun e => (by cases e), fun _ e => absurd e (by decide), stack.trans h.stack, fun a n => ?_, void⟩⟩
+    fun e => (by cases e), fun _ e => absurd e (by decide), stack.trans h.stack, fun a n => ?_⟩⟩
   · rw [regs, over_in (by decide), found_none rfl]
     show world.pick sp s.regs 31 + 16 = _
     rw [pick31 (by decide), h.sp]; omega
@@ -418,26 +406,26 @@ theorem step7 (h : At v 7 (top' - 16) s) : ∃ (s' : Arm Int Int) (e : Event Int
     exact (stored_none n).elim (fun ⟨_, _, m⟩ => absurd m (still rfl _ _)) (h.saves a)
 
 -- The state in which the function is entered, and the one in which outside code goes on.
-def entered : Arm Int Int := ⟨.outside 0, called, false, fun _ => 0, [caller], fun _ => true, fun _ => false, fun _ => none⟩
+def entered : Arm Int Int := ⟨.outside 0, called, fun _ => 0, [caller], fun _ => true, fun _ => none, called⟩
 
 theorem called31 : called 31 = top' := by unfold called; rw [over_in (by decide)]; rfl
 theorem called29 : called 29 = 77 := by unfold called; rw [over_in (by decide)]; rfl
-theorem called30 : called 30 = 7 := by unfold called; rw [over_out (by decide), over_in (by decide)]; rfl
-theorem called19 : called 19 = 77 := by unfold called; rw [over_in (by decide)]; rfl
-theorem called1 : called 1 = heap := by unfold called; rw [over_out (by decide), over_in (by decide)]; rfl
+theorem called30 : called 30 = 7 := by unfold called; rw [over_out (by decide)]; rfl
+theorem called19 : called 19 = 77 := by unfold called; rw [over_out (by decide)]; rfl
+theorem called1 : called 1 = heap := by unfold called; rw [over_out (by decide)]; rfl
 
 theorem step0 (v : Int) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit), armStep table world start (input 0, junk) = .next s' e ∧ e.sight = ⟨.row 1, some ()⟩ ∧ At v 1 top' s' := by
   have none : ∀ {p : Prop}, ¬ (p ∧ ∃ a : Int, a < world.point (called 31) ∧ (Option.none : Option Int) ≠ Option.none) := fun ⟨_, _, _, h⟩ => h rfl
-  have e1 : armStep table world start (input 0, junk) = armEnter table world 1 true true false (junk.map Junk.shown) (some ()) entered := by
-    show armStep table world start (.call (fun _ => 0) (fun _ => False) () 7 (fun j => if j = 1 then heap else 7) (fun _ => 7), junk) = _
+  have e1 : armStep table world start (input 0, junk) = armEnter table world 1 true false (some ()) entered := by
+    show armStep table world start (.call (fun _ => 0) (fun _ => False) () 7 (fun j => if j = 1 then heap else if j = 19 then 77 else 7), junk) = _
     unfold armStep start
     dsimp only
     rw [ite_eq_right (show ¬ Spec.quiet table 0 = true by decide), show world.resolve 7 = some 1 from rfl]
     dsimp only
     rw [ite_eq_right (fun ⟨_, h, _⟩ => h rfl)]
     rfl
-  have e2 : armEnter table world 1 true true false (junk.map Junk.shown) (some ()) entered =
-      .next ⟨.run 1, called, true, fun _ => 0, [caller], fun _ => true, unsets 0#128 fun _ => false, above (world.point (called 31)) fun _ => .none⟩
+  have e2 : armEnter table world 1 true false (some ()) entered =
+      .next ⟨.run 1, called, fun _ => 0, [caller], fun _ => true, above (world.point (called 31)) (fun _ => .none), called⟩
         (world.note (.row 1) (some ()) fun _ => 0) := by
     unfold armEnter entered
     rw [show table.contracts[1]? = some ((Table.contract table) 1) from rfl]
@@ -445,21 +433,18 @@ theorem step0 (v : Int) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit), armSt
     rw [ite_eq_right none, ite_eq_right (by decide), ite_eq_right (by decide),
       ite_eq_right (fun h => h (fun x => absurd x (by decide)))]
     rfl
-  refine ⟨_, _, e1.trans e2, rfl, ⟨rfl, called31, called1, called29, called30, fun _ => called19, fun e => (by cases e), fun e => absurd e (by decide), rfl, fun a n => ?_, fun j => ?_⟩⟩
-  · exact absurd (show above _ (fun _ => .none) a = .none by unfold above; split <;> rfl) n
-  · show (has volatileRegs j && (has 0#128 j || false)) = false
-    rw [has_zero]; exact Bool.and_false _
+  refine ⟨_, _, e1.trans e2, rfl, ⟨rfl, called31, called1, called29, called30, fun _ => called19, fun e => (by cases e), fun e => absurd e (by decide), rfl, fun a n => ?_⟩⟩
+  exact absurd (show above _ (fun _ => .none) a = .none by unfold above; split <;> rfl) n
 
 def return' : Row := row 2 0 0#128 0#128 0#128 0#128 0#128 entrySp 0 0 0 0 entrySp kept
 
 theorem step8 (h : At v 8 top' s) : ∃ (s' : Arm Int Int) (e : Event Int Int Unit),
     armStep table world s (.go () (fun _ => False), junk) = .next s' e ∧ e.sight = ⟨.outside 0, none⟩ ∧ s'.mode = .outside 0 ∧ ∀ a, s'.saves a ≠ none → a = top' - 16 := by
-  have seen : ∀ v, lax v (blank table return'.owner s.own s.void) s.regs = s.regs := fun v => all_set h.void v
   have back : ∀ v, ¬ Strays (over return'.writes v s.regs) s.stack := fun v => by
     rw [h.stack]; exact fun n => n ((over_out (has_zero 30)).trans (h.lr.trans called30.symm))
   -- the step as it is, up to the return
   have e1 : ∃ t : Arm Int Int, t.stack = [caller] ∧ (∀ a, t.saves a ≠ none → a = top' - 16) ∧ armStep table world s (.go () (fun _ => False), junk) =
-      armReturn table world (vow table 1) (junk.map Junk.shown) (none : Option Unit) t (over 0#128 (fun j =>
+      armReturn table world (vow table 1) (none : Option Unit) t (over 0#128 (fun j =>
         (found return' s.saves (world.pick 0#128 s.regs 31) j).getD (world.pick 0#128 s.regs j)) s.regs) := by
     unfold armStep
     dsimp only
@@ -467,7 +452,7 @@ theorem step8 (h : At v 8 top' s) : ∃ (s' : Arm Int Int) (e : Event Int Int Un
     dsimp only
     rw [show table.rows[8]? = some return' from rfl]
     dsimp only
-    rw [seen, ite_eq_right (fun ⟨_, _, _, h, _⟩ => h), ite_eq_right (fun h => h trivial), ite_eq_right (fun ⟨z, o, f⟩ => f ⟨fun w => absurd rfl w, fun w => absurd w (by decide)⟩),
+    rw [ite_eq_right (fun ⟨_, _, _, h, _⟩ => h), ite_eq_right (fun h => h trivial), ite_eq_right (fun ⟨z, o, f⟩ => f ⟨fun w => absurd rfl w, fun w => absurd w (by decide)⟩),
       ite_eq_right (fun ⟨b, _⟩ => absurd b (by decide)), ite_eq_right (by decide), ite_eq_right (by decide), ite_eq_left (by decide), ite_eq_right (back _)]
     refine ⟨_, ?_, ?_, rfl⟩
     · exact h.stack
@@ -499,7 +484,7 @@ theorem course_calm (n : Nat) (b : Breach) : (course n).2 ≠ some (.breach b) :
   unfold course; split <;> intro h <;> cases h
 
 -- The run is the same whatever is in the bytes of the save, but for what it copies from there.
-theorem ends (junk : Nat → Option (Junk Int Int)) : decides (original table world env start 10 junk) = (sights, some (.halt .finished)) ∧
+theorem ends (junk : Nat → Option (Junk Int)) : decides (original table world env start 10 junk) = (sights, some (.halt .finished)) ∧
     (∃ e, (original table world env start 10 junk).1[6]? = some e ∧ e.mem heap = left (junk 2)) ∧
     (∀ n s, (original table world env start n junk).2 = .at s → ∀ a, s.saves a ≠ none → a = top' - 16) ∧
     ∀ n, decides (original table world env start n junk) = course n := by
@@ -584,7 +569,7 @@ theorem met : Met table := by
   · exact ((ends junk).2.2.2 n).trans ((ends untouched).2.2.2 n).symm
   · show (decides (original table world env start 10 untouched)).2 = _
     rw [(ends untouched).1]
-  · obtain ⟨_, ⟨e, a, b⟩, _⟩ := ends (fun _ => some ⟨fun _ => 0, fun _ => 0, fun _ => 13⟩)
+  · obtain ⟨_, ⟨e, a, b⟩, _⟩ := ends (fun _ => some fun _ => 13)
     obtain ⟨_, ⟨e', a', b'⟩, lies, _⟩ := ends untouched
     refine ⟨_, 6, e, e', heap, a, a', ?_, fun n s h y l => .inl ?_⟩
     · rw [b, b']; exact (by decide : (13 : Int) ≠ 77)

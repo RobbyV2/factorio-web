@@ -4,4 +4,4 @@
 tags = ["tested-byte-for-byte", "tested-in-multiplayer", "saving", "several-threads", "64-bit-only", "safe-relaxed", "differs-in-moment-of-saving"]
 replace = "save.cpp"
 [functions]
-_ZN8Scenario10updateStepEv = "53e9c7c7c17cfdd8b50951e325c371d95f6e41353cca32e619db66e9ead482e1"
+_ZN8Scenario10updateStepEv = "9e29771d428bd70e44c854ddaba2185db293403d46b6c39f0c16c6401e324459"

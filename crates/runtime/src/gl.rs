@@ -14,6 +14,7 @@ use crate::geometry::{Pending, Quads};
 use crate::{Lock, addr, cstr, imports, rd, slice, wr};
 
 mod program;
+mod records;
 mod sprites;
 mod textures;
 
@@ -51,10 +52,18 @@ pub(crate) use pick;
 
 // Every call but these four submits the pending draws first.
 macro_rules! before {
-    (DrawElements) => {};
-    (ActiveTexture) => {};
-    (BindTexture) => {};
-    (BindSampler) => {};
+    (DrawElements) => {
+        records::flush()
+    };
+    (ActiveTexture) => {
+        records::flush()
+    };
+    (BindTexture) => {
+        records::flush()
+    };
+    (BindSampler) => {
+        records::flush()
+    };
     ($name:ident) => {
         sprites::flush()
     };
@@ -258,6 +267,7 @@ imports! {
 }
 
 unsafe extern "C" {
+    fn gl_camera(x: f64, y: f64, zoom: f64, w: i32, h: i32, surface: i32, tick: u32);
     fn wink_get_proc_address(name: *const c_char) -> P;
     fn wink_init_attribs_default(a: *mut WinkInit);
     fn wink_surface_attribs_default(a: *mut WinkSurface);
@@ -270,7 +280,7 @@ unsafe extern "C" {
     fn wink_surface_resize(surface: P, w: i32, h: i32) -> i32;
     fn wink_swap_interval(surface: P, interval: i32) -> i32;
     fn gex_wgsl_cache_load(blob: *const u8, len: u32) -> i32;
-    fn gl_frame(vsync: bool);
+    fn gl_frame(vsync: bool) -> i32;
     fn emscripten_get_now() -> f64;
     pub(crate) fn emscripten_current_thread_process_queued_calls();
     fn emscripten_webgl_init_context_attributes(a: *mut WebGlAttributes);
@@ -398,8 +408,25 @@ struct WebGlAttributes {
     desynchronized: bool,
 }
 
+crate::switches! {
+    MERGED = "merged-sprite-draws",
+    QUADS = "known-quad-indices",
+    LATE = "late-uploads",
+    BOUNDED = "bounded-draws",
+    FIRST_VERTEX = "first-vertex-shading",
+    FEWER_FRAMES = "fewer-frames-while-loading",
+    TRANSLATED = "recorded-shaders",
+}
+
 static SURFACE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static VSYNC: AtomicBool = AtomicBool::new(true);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gl_motion(x: f64, y: f64, zoom: f64, w: i32, h: i32, surface: i32, tick: u32) {
+    if mesa().is_some() && VSYNC.load(Ordering::Relaxed) {
+        unsafe { gl_camera(x, y, zoom, w, h, surface, tick) };
+    }
+}
 
 // The game turns vsync off while it loads.
 pub fn gl_swap_interval(interval: i32) {
@@ -422,6 +449,9 @@ pub fn gl_create(
     }
 }
 
+// WINK_NO_FRAME: nobody sees the window.
+pub const NO_FRAME: i32 = 1;
+
 // WebGL2 shows a frame only when its thread's event loop runs.
 #[unsafe(no_mangle)]
 pub extern "C" fn gl_swap() -> i32 {
@@ -433,13 +463,13 @@ pub extern "C" fn gl_swap() -> i32 {
             let (vsync, now) = (VSYNC.load(Ordering::Relaxed), unsafe {
                 emscripten_get_now()
             });
-            if vsync || now - SHOWN.with(|t| *t) >= 12.0 {
+            if vsync || !FEWER_FRAMES.on() || now - SHOWN.with(|t| *t) >= 12.0 {
                 SHOWN.with(|t| *t = now);
-                unsafe { gl_frame(vsync) };
+                unsafe { gl_frame(vsync) }
             } else {
                 unsafe { emscripten_current_thread_process_queued_calls() };
+                0
             }
-            0
         }
         s => unsafe {
             let r = wink_swap_buffers(s);
@@ -473,7 +503,9 @@ fn create_mesa(w: i32, h: i32) -> Result<(), (&'static str, i32)> {
     } else {
         b"/usr/share/factorio/shaders"
     };
-    if let Some(blob) = crate::bitmaps::checked(translated) {
+    if TRANSLATED.on()
+        && let Some(blob) = crate::bitmaps::checked(translated)
+    {
         unsafe { gex_wgsl_cache_load(blob.as_ptr(), blob.len() as u32) };
     }
     unsafe {
@@ -508,18 +540,24 @@ fn create_mesa(w: i32, h: i32) -> Result<(), (&'static str, i32)> {
         Err(name) => panic!("mesa-wink has no gl{name}"),
     };
     MESA.store(raw as *const Table as *mut Table, Ordering::Release);
-    // For GL's last vertex wink would rewrite the indices of every flat-shaded draw.
+    // For GL's last vertex wink rewrites the indices of every flat-shaded draw.
+    let convention = match FIRST_VERTEX.on() {
+        true => FIRST_VERTEX_CONVENTION,
+        false => LAST_VERTEX_CONVENTION,
+    };
     match unsafe { wink_get_proc_address(c"glProvokingVertex".as_ptr()) } {
         p if p.is_null() => panic!("mesa-wink has no glProvokingVertex"),
-        p => unsafe {
-            core::mem::transmute::<P, unsafe extern "C" fn(u32)>(p)(FIRST_VERTEX_CONVENTION)
-        },
+        p => unsafe { core::mem::transmute::<P, unsafe extern "C" fn(u32)>(p)(convention) },
     }
     let range = unsafe { wink_get_proc_address(c"glDrawRangeElements".as_ptr()) };
+    let instanced =
+        unsafe { wink_get_proc_address(c"glDrawElementsInstancedBaseInstance".as_ptr()) };
     STATE.with(|s| {
         s.base_instance = true;
         s.draw_range =
             (!range.is_null()).then(|| unsafe { core::mem::transmute::<P, DrawRange>(range) });
+        s.records.instanced = (!instanced.is_null())
+            .then(|| unsafe { core::mem::transmute::<P, records::Instanced>(instanced) });
     });
     // A call that answers waits for the browser's main thread, so maps and timestamps are emulated.
     GL.store(Box::leak(Box::new(emulated(raw))), Ordering::Release);
@@ -603,6 +641,7 @@ const TIMESTAMP: u32 = 0x8E28;
 const QUERY_COUNTER_BITS: u32 = 0x8864;
 const QUERY_RESULT: u32 = 0x8866;
 const FIRST_VERTEX_CONVENTION: u32 = 0x8E4D;
+const LAST_VERTEX_CONVENTION: u32 = 0x8E4E;
 const MAP_INVALIDATE_RANGE: u32 = 0x4;
 const MAP_INVALIDATE_BUFFER: u32 = 0x8;
 const MAX_UNITS: usize = 256;
@@ -666,6 +705,7 @@ struct Unit {
 struct State {
     programs: program::Programs,
     sprites: sprites::Sprites,
+    records: records::Records,
     draw_range: Option<DrawRange>,
     base_instance: bool,
     indexed: bool,
@@ -696,6 +736,7 @@ struct State {
 static STATE: Lock<State> = Lock::new(State {
     programs: program::Programs::new(),
     sprites: sprites::Sprites::new(),
+    records: records::Records::new(),
     draw_range: None,
     base_instance: false,
     indexed: false,
@@ -1031,7 +1072,7 @@ extern "C" fn buffer_data(target: u32, size: isize, data: P, usage: u32) {
             b.shadow.resize(b.size, 0);
             if !data.is_null() {
                 b.shadow.copy_from_slice(slice(addr(data), b.size));
-                if target == ELEMENT_ARRAY_BUFFER {
+                if target == ELEMENT_ARRAY_BUFFER && QUADS.on() {
                     b.quads = Quads::uploaded(&b.shadow);
                 }
             }
@@ -1094,7 +1135,7 @@ extern "C" fn unmap_buffer(target: u32) -> u8 {
         };
         let (offset, len, access) = core::mem::take(&mut b.map);
         // a stale shadow holds only what was mapped, so it cannot join ranges
-        match (access & MAP_WRITE != 0, b.eager || b.stale) {
+        match (access & MAP_WRITE != 0, b.eager || b.stale || !LATE.on()) {
             (false, _) => {}
             (true, false) => {
                 b.pending.mark(offset..offset + len);
@@ -1297,14 +1338,17 @@ extern "C" fn draw_arrays(mode: u32, first: i32, count: i32) {
 extern "C" fn draw_elements(mode: u32, count: i32, kind: u32, indices: P) {
     STATE.with(|s| {
         s.unshift();
-        if s.draw_range.is_some() && s.queue_sprites(mode, count, kind, indices as usize) {
+        if MERGED.on()
+            && s.draw_range.is_some()
+            && s.queue_sprites(mode, count, kind, indices as usize)
+        {
             return;
         }
         if !s.pending.is_empty() {
             let vertices = s.index_range(count.max(0) as usize, kind, indices as usize);
             s.upload_for_draw(vertices.clone(), 0..1);
             // Smaller uploads do not wait for draws from the rest of the buffer.
-            if let (Some(draw), Some(v)) = (s.draw_range, vertices)
+            if let (Some(draw), Some(v)) = (s.draw_range.filter(|_| BOUNDED.on()), vertices)
                 && kind == UNSIGNED_INT
                 && !v.is_empty()
                 && v.end <= i32::MAX as usize

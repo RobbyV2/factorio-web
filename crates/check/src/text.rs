@@ -24,6 +24,10 @@ const NONE: u64 = u64::MAX;
 // the registers themselves, without other forms of them
 pub const REGISTERS: u128 = NZCV - 1;
 
+pub fn halved(m: u128) -> u128 {
+    m | (m & 0xff) << rows::HALVES.trailing_zeros()
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Token<'a> {
     Id(&'a str),
@@ -273,6 +277,7 @@ pub(crate) struct Reader<'a, B> {
     saved: BTreeMap<u64, u128>,
     // the registers of BANK that `RA` reloads
     again: u128,
+    copies: u128,
     early: bool,
     tables: usize,
     // the switches over an index, and the ways they take
@@ -318,7 +323,10 @@ const COMPARES: [&str; 8] = [
     "csub32", "csub64", "cadd32", "cadd64", "cand32", "cand64", "cfcmp32", "cfcmp64",
 ];
 // the other names of rt.h an expression may use
-const HELPERS: [&str; 117] = [
+const HELPERS: [&str; 121] = [
+    "border_list",
+    "border_next",
+    "border_done",
     "vfloor",
     "vceil",
     "vtrunc",
@@ -352,6 +360,7 @@ const HELPERS: [&str; 117] = [
     "F64",
     "V128",
     "MEM",
+    "BORDER_MEM",
     "AT",
     "M",
     "TRUNC",
@@ -591,7 +600,10 @@ impl<'a, B: Binary> Reader<'a, B> {
         let quotient = tag.starts_with("num_");
         let spare = if quotient { self.spare.pop() } else { None };
         let m = spare.unwrap_or(1 << (FORMS + used.count_ones()));
-        ensure!(m & FRAME == 0, "too many flag and quotient forms");
+        ensure!(
+            m & (FRAME | rows::HALVES) == 0,
+            "too many flag and quotient forms"
+        );
         let from = if quotient { self.rows.len() - 1 } else { 0 };
         self.forms.insert(tag, m);
         self.base.push((m, of, from..usize::MAX));
@@ -892,7 +904,9 @@ impl<'a, B: Binary> Reader<'a, B> {
                 | (Punct(b'+'), Some(Punct(b'+')), _)
                 | (Punct(b'-'), Some(Punct(b'-')), _) => bail!("an effect in an expression"),
                 (Punct(b'&'), Some(Id(n)), _)
-                    if *n != "MEM" && !self.temps.contains(n) && address(&t, k) =>
+                    if !matches!(*n, "MEM" | "BORDER_MEM")
+                        && !self.temps.contains(n)
+                        && address(&t, k) =>
                 {
                     bail!("the address of {n}")
                 }
@@ -1020,8 +1034,8 @@ impl<'a, B: Binary> Reader<'a, B> {
         let (to, from) = (&t[..equal], &t[equal + 1..]);
         if let Some(m) = slot_of(to) {
             if m == NZCV && from.first() == Some(&Id("packed_flags")) {
-                if self.t.get(r.end + 1) == Some(&Id("JUMP")) {
-                    // the flags mean nothing where a pointer leads, and are often stale here
+                if self.t.get(r.end + 1) == Some(&Id("JUMP")) && !self.forms.contains_key("packed")
+                {
                     self.stage = 2;
                     self.row().spoil |= NZCV;
                     return Ok(());
@@ -1078,8 +1092,31 @@ impl<'a, B: Binary> Reader<'a, B> {
             self.expression(r.start..r.start + equal)?;
             return self.expression(r.start + equal + 1..r.end);
         };
+        if self.copies != 0
+            && from
+                .iter()
+                .any(|t| matches!(t, Id(n) if n.starts_with("entry_")))
+        {
+            let reg = register(to).context("restore destination")?;
+            let m = reg & BANK;
+            let value = if to.starts_with('x') {
+                format!("entry_{to}")
+            } else {
+                format!("(v128){{entry_{to}}}")
+            };
+            ensure!(
+                self.copies & m != 0 && from == tokens(&value) && self.is(arm::loads),
+                "entry restore {to}"
+            );
+            self.write(reg)?;
+            self.row().direct |= m;
+            return Ok(());
+        }
         if let Some(m) = slot_of(low(from)) {
-            ensure!(register(to) == Some(m), "{to} loaded from another slot");
+            ensure!(
+                register(to) == Some(m) || (to == "nzcv" && m == NZCV),
+                "{to} loaded from another slot"
+            );
             self.load(self.halves(m));
             return Ok(());
         }
@@ -1342,6 +1379,9 @@ impl<'a, B: Binary> Reader<'a, B> {
                     self.statement()?;
                 }
             }
+            Id("if") if self.t.get(self.i + 3) == Some(&Id("BORDER_STORE")) => {
+                self.checked_store()?
+            }
             Id("if") => {
                 self.i += 1;
                 self.need(b'(')?;
@@ -1372,6 +1412,7 @@ impl<'a, B: Binary> Reader<'a, B> {
                             r.rows[k - 1].store,
                             r.rows[k - 1].load,
                             r.rows[k - 1].spoil,
+                            r.rows[k - 1].direct,
                         )
                     };
                     let before = slots(self);
@@ -1674,7 +1715,7 @@ impl<'a, B: Binary> Reader<'a, B> {
                 self.exits.push(Exit::Trap);
                 self.live = false;
             }
-            Id("BARRIER") => self.i += 1,
+            Id("BARRIER" | "BORDER") => self.i += 1,
             Id("guest_svc") => bail!("system call"),
             Id(ty) if ty == "const" || TYPES.contains(&ty) => {
                 let all = self.until(b';')?;
@@ -1686,6 +1727,32 @@ impl<'a, B: Binary> Reader<'a, B> {
             }
         }
         Ok(())
+    }
+
+    // if (!BORDER_STORE(T, a, k, v)) MEM(T, a, k) = v; is that store, which beside a helper is made another way.
+    fn checked_store(&mut self) -> Result<()> {
+        self.i += 1;
+        self.need(b'(')?;
+        let given = self.group()?;
+        let given = &self.t[given];
+        let store = &self.t[self.i..];
+        let split = store
+            .windows(2)
+            .position(|w| w == [Punct(b')'), Punct(b'=')]);
+        let (place, value) = store.split_at(split.context("no store")?);
+        let end = value.iter().position(|t| *t == Punct(b';'));
+        let value = &value[2..end.context("no store")?];
+        let same = [
+            &[Punct(b'!'), Id("BORDER_STORE"), Punct(b'(')],
+            place
+                .strip_prefix(&[Id("MEM"), Punct(b'(')])
+                .context("no store")?,
+            &[Punct(b',')],
+            value,
+            &[Punct(b')')],
+        ];
+        ensure!(given == same.concat(), "another store than the one checked");
+        self.statement()
     }
 
     // [const] type name = value, ...
@@ -1889,7 +1956,6 @@ pub fn blank(kind: u64) -> Row {
         slot: 0,
         kept: 0,
         old: 0,
-        unset: 0,
         base: 0,
         made: 0,
         low: 0,
@@ -2090,7 +2156,13 @@ impl Step {
             Flow::Jump(t) => (vec![t], None),
             _ => (Vec::new(), None),
         };
-        let writes = f.writes;
+        // The translator checked the exact BL and runtime object. Its only register output is x0.
+        let clock = call.flatten().is_some_and(|t| {
+            bin.inserts().iter().any(|e| e.clock_call(a, t))
+                && bin.names(&Target::Outside("imp_clock_gettime".to_owned()), t)
+        });
+        let writes = f.writes | u128::from(clock);
+        let call = call.filter(|_| !clock);
         Some(Self { next, writes, call })
     }
 
@@ -2128,7 +2200,7 @@ impl Step {
 type Macros<'a> = BTreeMap<&'a str, (Option<Vec<&'a str>>, String)>;
 
 // The names rt.h and the translator give a meaning of their own, which a macro would change for the functions after it.
-const OWN: [&str; 15] = [
+const OWN: [&str; 17] = [
     "BRANCH",
     "PX",
     "PV",
@@ -2142,6 +2214,8 @@ const OWN: [&str; 15] = [
     "JUMP",
     "TAIL",
     "BARRIER",
+    "BORDER",
+    "BORDER_STORE",
     "UNWIND_END",
     "SO",
 ];
@@ -2288,6 +2362,7 @@ pub fn function(bin: &impl Binary, saved: &str, pads: &str, text: &str) -> Resul
         guarded: Vec::new(),
         saved: BTreeMap::new(),
         again: 0,
+        copies: 0,
         early: false,
         tables: 0,
         switches: Vec::new(),
@@ -2363,6 +2438,20 @@ pub fn function(bin: &impl Binary, saved: &str, pads: &str, text: &str) -> Resul
             r.facts.flow = Flow::Jump(address);
             r.tail(&format!("plain_{address:x}"))?;
             r.rows[0].other = r.push() as u64;
+        } else if let Some(rest) = line.strip_prefix("const u64 entry_") {
+            let (name, _) = rest.split_once(" = ").context("entry copy")?;
+            let m = register(name).context("entry register")? & BANK;
+            let n = m.trailing_zeros();
+            let slot = if n < 32 {
+                format!("x[{n}]")
+            } else {
+                format!("v[{}][0]", n - 32)
+            };
+            ensure!(
+                m != 0 && r.copies & m == 0 && rest == format!("{name} = c->{slot};"),
+                "entry copy {rest}"
+            );
+            r.copies |= m;
         } else if let Some(rest) = line.strip_prefix("v128 pair_") {
             let n: u32 = rest.split(' ').next().context("pair")?.parse()?;
             ensure!(
@@ -2671,6 +2760,13 @@ pub fn function(bin: &impl Binary, saved: &str, pads: &str, text: &str) -> Resul
         while r.i < r.t.len() {
             r.statement().with_context(|| format!("at {at:x}"))?;
         }
+        if matches!(
+            &r.t[..],
+            [Id("GX"), Punct(b'('), Num(_), Punct(b')'), Punct(b';')]
+        ) {
+            r.take(r.edit(&r.t).with_context(|| format!("reload at {at:x}"))?);
+            r.block = r.t.len();
+        }
         if r.block != 0 && r.block == r.t.len() {
             // the line's instruction follows
             r.rows[first].writes = 0;
@@ -2872,6 +2968,19 @@ pub fn function(bin: &impl Binary, saved: &str, pads: &str, text: &str) -> Resul
     }
     // row 0 stands for no row, and row 1 for what is there when the function is entered
     for row in &mut r.rows {
+        for m in [
+            &mut row.reads,
+            &mut row.writes,
+            &mut row.sets,
+            &mut row.load,
+            &mut row.store,
+            &mut row.spoil,
+            &mut row.direct,
+            &mut row.to_local,
+            &mut row.to_slot,
+        ] {
+            *m = halved(*m);
+        }
         for t in [&mut row.next, &mut row.other] {
             *t = if *t == NONE { 0 } else { *t + 2 };
         }
@@ -3223,7 +3332,7 @@ mod tests {
     use super::*;
 
     // code at 0x1000
-    struct Code([u32; 2]);
+    struct Code([u32; 2], Vec<Insert>);
 
     impl Binary for Code {
         fn word(&self, a: u64) -> Option<u32> {
@@ -3252,7 +3361,7 @@ mod tests {
         }
 
         fn inserts(&self) -> &[Insert] {
-            &[]
+            &self.1
         }
 
         fn constant(&self, _: u64, _: u64) -> Option<&[u8]> {
@@ -3261,9 +3370,25 @@ mod tests {
     }
 
     #[test]
+    fn resume_at_a_lists_next_entity() {
+        let block = "{\n  u64 list_ = x0;\n  if (border_list == list_) { x8 = border_next; x19 = border_done; goto begun; }\n}\n";
+        let insert =
+            |before, text: &str| Insert::ordinary("resume".into(), 0x1000, before, text.into());
+        let code = Code(
+            [0xaa00_03f3, 0xd65f_03c0],
+            vec![insert(true, block), insert(false, "begun: ")],
+        );
+        let text = format!(
+            "void f_1000(Ctx *c) {{\nu64 x0 = c->x[0], x8 = 0, x19 = 0;\n{block}x19 = x0;\nbegun: return;\n}}"
+        );
+        function(&code, "(void)0", "", &text).unwrap();
+        assert!(function(&code, "(void)0", "", &text.replace("x8 =", "x0 =")).is_err());
+    }
+
+    #[test]
     fn reads_only_known_shapes() {
         // an instruction, its C, and C that does something else
-        let cases: [(u32, &str, &[&str]); 9] = [
+        let cases: [(u32, &str, &[&str]); 10] = [
             // mov x19, x0
             (
                 0xaa00_03f3,
@@ -3344,6 +3469,15 @@ mod tests {
                 "MEM(U64, x1, 0) = x20;",
                 &["(void)(x1 + x20);", "x19 = MEM(U64, x1, 0) == x20;"],
             ),
+            (
+                0xf900_0034,
+                "if (!BORDER_STORE(U64, x1, 0, x20)) MEM(U64, x1, 0) = x20;",
+                &[
+                    "if (!BORDER_STORE(U32, x1, 0, x20)) MEM(U64, x1, 0) = x20;",
+                    "if (!BORDER_STORE(U64, x1, 8, x20)) MEM(U64, x1, 0) = x20;",
+                    "if (!BORDER_STORE(U64, x1, 0, x1)) MEM(U64, x1, 0) = x20;",
+                ],
+            ),
             // br x6
             (
                 0xd61f_00c0,
@@ -3364,7 +3498,7 @@ mod tests {
         for (word, right, wrong) in cases {
             let read = |c| {
                 let text = format!("void f_1000(Ctx *c) {{\nu64 x0 = c->x[0];\n{c}\nreturn;\n}}");
-                function(&Code([word, 0xd65f_03c0]), "(void)0", "", &text)
+                function(&Code([word, 0xd65f_03c0], vec![]), "(void)0", "", &text)
             };
             read(right).unwrap_or_else(|e| panic!("{right}: {e:#}"));
             for c in wrong {

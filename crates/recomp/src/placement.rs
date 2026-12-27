@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
     fs,
+    hash::Hash,
     path::Path,
 };
 
@@ -42,27 +43,106 @@ fn read(bytes: &[u8]) -> Result<Trace> {
     Ok(trace)
 }
 
-// Unknown and mixed contexts stay on the ordinary heap.
-fn temporary<'a>(samples: impl Iterator<Item = &'a [Event]>) -> BTreeSet<u64> {
+#[derive(Default)]
+struct Plan {
+    keys: BTreeSet<u64>,
+    size: usize,
+    distance: usize,
+    pairs: BTreeSet<(u64, u64)>,
+}
+
+fn counts<K: Eq + Hash>(events: impl Iterator<Item = (K, bool)>) -> HashMap<K, (usize, bool)> {
     let mut counts = HashMap::new();
-    for event in samples.flatten() {
-        let n = counts.entry(event.key).or_insert(0i32);
-        if event.live {
-            *n = -1;
-        } else if *n >= 0 {
-            *n = (*n + 1).min(2);
-        }
+    for (key, live) in events {
+        let (dead, survives) = counts.entry(key).or_insert((0, false));
+        *dead += usize::from(!live);
+        *survives |= live;
     }
     counts
-        .into_iter()
-        .filter_map(|(k, n)| (k != 0 && n == 2).then_some(k))
+}
+
+fn temporary<K: Ord + Copy + Default>(counts: &HashMap<K, (usize, bool)>) -> BTreeSet<K> {
+    counts
+        .iter()
+        .filter_map(|(&k, &(dead, live))| (k != K::default() && dead >= 2 && !live).then_some(k))
         .collect()
+}
+
+// The same constructor can build both permanent and provisional objects.
+// Pair its context with an earlier request of this size, ignoring other traffic.
+fn pair(run: &[Event], i: usize, distance: usize) -> (u64, u64) {
+    if i < distance || run[i - distance].key == 0 || run[i].key == 0 {
+        return (0, 0);
+    }
+    (run[i - distance].key, run[i].key)
+}
+
+fn fit(runs: &[&[Event]], size: usize, slots: usize) -> Plan {
+    let mut by_key = counts(runs.iter().flat_map(|r| r.iter().map(|e| (e.key, e.live))));
+    let mut plan = Plan {
+        keys: temporary(&by_key),
+        size,
+        ..Plan::default()
+    };
+    by_key.retain(|&k, &mut (dead, live)| k != 0 && live && dead > slots);
+    if by_key.is_empty() {
+        return plan;
+    }
+    let mixed: Vec<Vec<_>> = runs
+        .iter()
+        .map(|r| {
+            r.iter()
+                .enumerate()
+                .filter_map(|(i, e)| by_key.contains_key(&e.key).then_some(i))
+                .collect()
+        })
+        .collect();
+    drop(by_key);
+    let mut best = 0;
+    for distance in 1..=64 {
+        let pairs = counts(runs.iter().zip(&mixed).flat_map(|(&run, indices)| {
+            indices
+                .iter()
+                .map(move |&i| (pair(run, i, distance), run[i].live))
+        }));
+        let keys = temporary(&pairs);
+        let covered = keys.iter().map(|k| pairs[k].0).sum::<usize>();
+        let gain = (covered as u64 * size as u64).saturating_sub(keys.len() as u64 * 64);
+        if gain > best {
+            best = gain;
+            plan.distance = distance;
+            plan.pairs = keys;
+        }
+    }
+    plan
+}
+
+fn pinned(run: &[Event], slots: usize, plan: &Plan) -> [usize; 3] {
+    let mut used = [[0; 2]; 3];
+    let mut pages = [[None; 2]; 3];
+    let mut pinned = [0; 3];
+    for (i, e) in run.iter().enumerate() {
+        let known = plan.keys.contains(&e.key);
+        let paired = plan.distance != 0 && plan.pairs.contains(&pair(run, i, plan.distance));
+        for (mode, split) in [false, known, known || paired].into_iter().enumerate() {
+            let bin = usize::from(split);
+            let page = used[mode][bin] / slots;
+            if e.live && pages[mode][bin] != Some(page) {
+                pages[mode][bin] = Some(page);
+                pinned[mode] += 1;
+            }
+            used[mode][bin] += 1;
+        }
+    }
+    pinned
 }
 
 // Replay each size in allocation order. A single survivor pins its page.
 // Score each trace using only the other saves for prediction.
-fn train(samples: &[Trace]) -> BTreeSet<u64> {
-    let mut plan = BTreeSet::new();
+fn train(samples: &[Trace]) -> Plan {
+    let mut plan = Plan::default();
+    let mut keys = BTreeSet::new();
+    let mut best = 0;
     let sizes: BTreeSet<_> = samples.iter().flat_map(|t| t.keys().copied()).collect();
     for size in sizes {
         let slots = PAGE / size.next_multiple_of(16);
@@ -73,46 +153,46 @@ fn train(samples: &[Trace]) -> BTreeSet<u64> {
         if runs.len() < 2 || runs.iter().any(|r| r.len() <= slots) {
             continue;
         }
-        let keys = temporary(runs.iter().copied());
-        if keys.is_empty() {
+        let candidate = fit(&runs, size, slots);
+        if candidate.keys.is_empty() && candidate.pairs.is_empty() {
             continue;
         }
-        let profitable = runs.iter().enumerate().all(|(i, run)| {
-            let held = temporary(
-                runs.iter()
-                    .enumerate()
-                    .filter_map(|(j, r)| (i != j).then_some(*r)),
-            );
-            let count = |split| {
-                let mut used = [0; 2];
-                let mut pages = [None; 2];
-                let mut pinned = 0;
-                for e in *run {
-                    let bin = usize::from(split && held.contains(&e.key));
-                    let page = used[bin] / slots;
-                    if e.live && pages[bin] != Some(page) {
-                        pages[bin] = Some(page);
-                        pinned += 1;
-                    }
-                    used[bin] += 1;
-                }
-                pinned
-            };
-            count(false) > count(true) + 1 + (keys.len() * 32 / PAGE)
-        });
+        let cost = candidate.keys.len() * 32 / PAGE;
+        let mut profitable = true;
+        let mut extra = usize::MAX;
+        for (i, run) in runs.iter().enumerate() {
+            let mut others = runs.clone();
+            others.remove(i);
+            let held = fit(&others, size, slots);
+            let [plain, split, paired] = pinned(run, slots, &held);
+            profitable &= plain > split + 1 + cost;
+            extra = extra.min(plain.min(split).saturating_sub(paired));
+            if extra > 0 && !candidate.pairs.is_empty() {
+                let [plain, split, paired] = pinned(run, slots, &candidate);
+                extra = extra.min(plain.min(split).saturating_sub(paired));
+            }
+        }
         if profitable {
-            plan.extend(keys);
+            keys.extend(candidate.keys.iter().copied());
+        }
+        // Bound the loader's extra history to one ring. Charge for two
+        // partially filled pages and both tables on every save.
+        let gain = extra.saturating_sub(2 + cost + candidate.pairs.len() * 64 / PAGE);
+        if gain > best && !candidate.pairs.is_empty() {
+            best = gain;
+            plan = candidate;
         }
     }
+    plan.keys.extend(keys);
     plan
 }
 
-fn table(entries: impl ExactSizeIterator<Item = (u64, u64)>) -> Vec<u64> {
-    let mut slots = vec![0; (2 * entries.len()).next_power_of_two()];
+fn table<T: Default + Copy + Eq>(entries: impl ExactSizeIterator<Item = (u64, T)>) -> Vec<T> {
+    let mut slots = vec![T::default(); (2 * entries.len()).next_power_of_two()];
     let mask = slots.len() - 1;
     for (hash, key) in entries {
         let mut i = hash as usize & mask;
-        while slots[i] != 0 {
+        while slots[i] != T::default() {
             i = (i + 1) & mask;
         }
         slots[i] = key;
@@ -331,21 +411,35 @@ fn definitions(
 fn configure(
     header: &mut String,
     flags: &mut String,
-    plan: &BTreeSet<u64>,
+    plan: &Plan,
     layout: Option<(String, String)>,
 ) {
     header.push_str("#ifndef RECORD\n");
-    if !plan.is_empty() {
+    let trained = !plan.keys.is_empty() || !plan.pairs.is_empty();
+    if trained {
         header.push_str("#define TEMPORARY_HEAP 1\nstatic constexpr uint64_t keys[] = {");
-        for key in table(plan.iter().map(|&k| (k, k))) {
+        for key in table(plan.keys.iter().map(|&k| (k, k))) {
             write!(header, "{key}ull,").unwrap();
+        }
+        header.push_str("};\n");
+    }
+    if !plan.pairs.is_empty() {
+        writeln!(
+            header,
+            "#define PAIRED_CONTEXT 1\nconstexpr unsigned paired_size = {}, pair_distance = {};",
+            plan.size, plan.distance
+        )
+        .unwrap();
+        header.push_str("static constexpr uint64_t pairs[][2] = {");
+        for (a, b) in table(plan.pairs.iter().map(|&(a, b)| (roll(a, 0, b), (a, b)))) {
+            write!(header, "{{{a}ull,{b}ull}},").unwrap();
         }
         header.push_str("};\n");
     }
     if let Some((definitions, hooks)) = layout {
         header.push_str(&definitions);
         flags.push_str(&hooks);
-    } else if plan.is_empty() {
+    } else if !trained {
         flags.clear();
     }
     header.push_str("#endif\n");
@@ -355,7 +449,6 @@ fn configure(
 // oldest of them has turned by 160 bits, or 32 modulo 64.
 macro_rules! history {
     ($old:ident, $outgoing:ident, $incoming:ident, $next:expr) => {
-        #[cfg(test)]
         #[expect(clippy::manual_rotate, reason = "shared with emitted C++")]
         fn roll($old: u64, $outgoing: u64, $incoming: u64) -> u64 {
             $next
@@ -404,7 +497,7 @@ pub(crate) fn emit(env: &Env, out: &mut Out, dir: Option<&Path>) -> Result<()> {
         }
     }
     let mut samples = Vec::new();
-    if let Some(dir) = dir.filter(|_| !flags.is_empty()) {
+    if let Some(dir) = dir.filter(|_| env.on.short_lived_blocks_apart && !flags.is_empty()) {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             if path.extension().is_some_and(|s| s == "heap64") {
@@ -412,7 +505,7 @@ pub(crate) fn emit(env: &Env, out: &mut Out, dir: Option<&Path>) -> Result<()> {
             }
         }
     }
-    let layout = if flags.is_empty() {
+    let layout = if flags.is_empty() || !env.on.entities_in_update_order {
         None
     } else {
         entry(env, NEW).and_then(|new| entity_layout(env, new))
@@ -488,11 +581,10 @@ mod tests {
     fn independent_options_stay_out_of_recordings() {
         for trained in [false, true] {
             for supported in [false, true] {
-                let plan = if trained {
-                    BTreeSet::from([1])
-                } else {
-                    BTreeSet::new()
-                };
+                let mut plan = Plan::default();
+                if trained {
+                    plan.keys.insert(1);
+                }
                 let mut flags = String::from("base");
                 let mut header = String::new();
                 let layout =
@@ -526,26 +618,60 @@ mod tests {
         let a = sample(128, 7, 2048);
         let b = sample(128, 7, 4096);
         let c = sample(128, 9, 4096);
-        assert!(train(std::slice::from_ref(&a)).is_empty());
-        assert_eq!(train(&[a.clone(), b]), BTreeSet::from([7]));
-        assert!(train(&[a, c]).is_empty());
-        assert!(train(&[sample(256, 3, 2048), sample(256, 3, 4096)]).is_empty());
+        assert!(train(std::slice::from_ref(&a)).keys.is_empty());
+        assert_eq!(train(&[a.clone(), b]).keys, BTreeSet::from([7]));
+        assert!(train(&[a, c]).keys.is_empty());
+        assert!(
+            train(&[sample(256, 3, 2048), sample(256, 3, 4096)])
+                .keys
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mixed_context_needs_the_earlier_request_to_transfer() {
+        fn trace(marker: u64, reverse: bool, repeats: usize) -> Trace {
+            let events = [(marker, true), (3, reverse), (2, false), (3, !reverse)]
+                .map(|(key, live)| Event { key, live });
+            BTreeMap::from([(1024, events.repeat(repeats))])
+        }
+        let a = trace(1, false, 256);
+        let plan = train(&[a.clone(), trace(1, false, 512)]);
+        assert_eq!(plan.keys, BTreeSet::from([2]));
+        assert_eq!((plan.size, plan.distance), (1024, 1));
+        assert_eq!(plan.pairs, BTreeSet::from([(1, 3)]));
+        assert_eq!(pinned(&a[&1024], 32, &plan), [32, 24, 16]);
+        assert_eq!(pair(&a[&1024], 0, 1), (0, 0));
+        for other in [trace(1, true, 512), trace(4, false, 512)] {
+            let rejected = train(&[a.clone(), other]);
+            assert_eq!(rejected.keys, plan.keys);
+            assert!(rejected.pairs.is_empty());
+        }
+    }
+
+    #[test]
+    fn mixed_keys_can_split_without_any_single_key() {
+        let events =
+            [(1, true), (2, false), (2, true), (1, false)].map(|(key, live)| Event { key, live });
+        let a = BTreeMap::from([(512, events.repeat(256))]);
+        let b = BTreeMap::from([(512, events.repeat(512))]);
+        let plan = train(&[a, b]);
+        assert!(plan.keys.is_empty());
+        assert_eq!(plan.pairs, BTreeSet::from([(1, 2), (2, 1)]));
+        let mut header = String::new();
+        let mut flags = String::from("base");
+        configure(&mut header, &mut flags, &plan, None);
+        assert_eq!(flags, "base");
+        assert!(header.contains("keys[] = {0ull,}"));
+        assert!(header.contains("paired_size = 512, pair_distance = 1;"));
+        assert!(header.contains("{1ull,2ull}"));
     }
 
     #[test]
     fn bounded_table_excludes_unknown_and_sentinel_keys() {
         let t = table([1, 9, 17].into_iter().map(|key| (key, key)));
         assert_eq!(&t[1..5], &[1, 9, 17, 0]);
-        assert!(
-            temporary(
-                [&[Event {
-                    key: 0,
-                    live: false
-                }; 2][..]]
-                .into_iter()
-            )
-            .is_empty()
-        );
+        assert!(temporary(&counts([(0u64, false); 2].into_iter())).is_empty());
         assert!(read(&[1; 15]).is_err());
         assert!(read(&[0; 16]).is_err());
         assert!(read(&[1; 16]).is_err());

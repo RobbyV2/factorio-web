@@ -77,7 +77,7 @@ pub(super) fn exits(
     code: &[Site],
 ) -> BTreeMap<(usize, usize), u64> {
     let mut exits = BTreeMap::new();
-    if !f.hot {
+    if !f.hot || !f.on.returns_without_epilogue {
         return exits;
     }
     let mut frame = Frame::default();

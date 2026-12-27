@@ -1,6 +1,6 @@
 tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-in-multiplayer", "game-update", "skips-work"]
 [functions]
-_ZN7Surface6updateEv = "327cf641e5188faee2372083877b6b8daf57da7ad5f320f0a77beef43bf45341"
+_ZN7Surface6updateEv = "331f4b0cb0187f2e366525fb5862498dce377b9af9d28eb296447a50badf30e8"
 
 [[edit]]
 at = 0x2e80

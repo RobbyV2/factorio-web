@@ -88,13 +88,13 @@ theorem verify : Expected.claim := by
       exact wf
     | 1 =>
       cases here
-      exact ⟨rfl, rfl, fun q h _ => clone_runs (ty := Captured.ty_0) (size := 368) (al := 4) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      exact ⟨rfl, rfl, fun q h _ => clone_runs (ty := Captured.ty_0) (size := 352) (al := 4) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
         (fun _ _ => rfl) row_ref (fun _ _ => ref_ok) (fun bs v dec => by
           obtain ⟨r, s, rfl⟩ := row_value dec
           exact ⟨row_typed s, fun _ => rfl, fun _ => rfl⟩) h⟩
     | 2 =>
       cases here
-      exact ⟨rfl, rfl, fun q h _ => clone_runs (ty := Captured.ty_1) (size := 320) (al := 4) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
+      exact ⟨rfl, rfl, fun q h _ => clone_runs (ty := Captured.ty_1) (size := 304) (al := 4) rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl
         (fun _ _ => rfl) contract_ref (fun _ _ => ref_ok) (fun bs v dec => by
           obtain ⟨r, s, rfl⟩ := contract_value dec
           exact ⟨contract_typed s, fun _ => rfl, fun _ => rfl⟩) h⟩

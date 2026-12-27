@@ -1,0 +1,19 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "merges-calls"]
+[functions]
+_Z9luaD_callP9lua_StateP10lua_TValueii = "029f237be36af938351c5286a0287e62041d31249543e850f847f68a0f612890"
+_Z13luaV_gettableP9lua_StatePK10lua_TValuePS1_S4_ = "da09a144f6135793d73ee92c19b7276debb42ddcd452e5cca2a48d4f99776f76"
+_Z13luaV_settableP9lua_StatePK10lua_TValuePS1_S4_ = "e897b084b4c8a039a90988ada02e00a2059395618fe986c766712ddad18f832f"
+_Z8luaH_getP9lua_StateP5TablePK10lua_TValue = "e64482bcaeea25b7bbd9b80568b5fc06c9a358d26500743700a5bf94cabd42c4"
+_Z15luaH_getinthashP5Tablei = "319531a368182d8c94b4849ab2db8d1a7bd803b82d611bbba912be975fec4fc0"
+
+[[edit]]
+function = "_Z9luaD_callP9lua_StateP10lua_TValueii"
+at = 0xa00
+before = true
+insert = "slot.h"
+
+[[edit]]
+function = "_Z9luaD_callP9lua_StateP10lua_TValueii"
+at = 0xabc
+before = true
+insert = "slot.h"

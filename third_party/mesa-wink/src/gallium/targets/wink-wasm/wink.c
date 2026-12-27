@@ -69,6 +69,7 @@ struct wink_swap {
    struct util_queue_fence fence;
    wink_surface *surface;
    int frames;
+   int64_t asked; /* when it asked for its frame, 0 before */
 };
 
 struct wink_surface {
@@ -1461,9 +1462,10 @@ swap_glthread(struct gl_context *ctx, void *p)
    (void)ctx;
    struct wink_swap *swap = p;
    swap_here(swap->surface);
-   if (swap->surface->pipeline_present)
+   if (swap->surface->pipeline_present) {
+      p_atomic_set(&swap->asked, os_time_get_nano());
       wink_js_pace_swap(&swap->fence, swap->frames);
-   else
+   } else
       wink_js_yield_frame(swap->frames);
 }
 #endif
@@ -1487,12 +1489,19 @@ wink_swap_buffers(wink_surface *s)
       if (s->pipeline_present)
          _mesa_glthread_flush_batch(ctx);
       const int64_t t1 = os_time_get_nano();
-      util_queue_fence_wait(&swap->fence);
+      int64_t asked, until;
+      do {
+         asked = p_atomic_read(&swap->asked);
+         until = (asked ? asked : os_time_get_nano()) + 100000000;
+      } while (!util_queue_fence_wait_timeout(&swap->fence, until) && !asked);
+      if (!util_queue_fence_is_signalled(&swap->fence))
+         return WINK_NO_FRAME;
       swap_wait_ns += (uint64_t)(os_time_get_nano() - t1);
       swap->frames = MAX2(s->swap_interval, 0);
       if (s->pipeline_present) {
          /* The display callback signals this fence after the job returns. */
          util_queue_fence_reset(&swap->fence);
+         p_atomic_set(&swap->asked, 0);
          _mesa_glthread_call_async(ctx, swap_glthread, swap, NULL);
       } else {
          _mesa_glthread_call_async(ctx, swap_glthread, swap, &swap->fence);

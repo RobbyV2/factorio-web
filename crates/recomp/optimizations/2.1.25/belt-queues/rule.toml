@@ -1,0 +1,9 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "tested-with-random-waits", "game-update", "several-threads", "needs-8-workers"]
+replace = "belts.cpp"
+
+[functions]
+_ZN20TransportLineManager7prepareE7MapTickj = "3492f6ec6d70330463ca0a2305ecc214efd094959ff5ead24686b8b6a41acacd"
+_ZN20TransportLineManager6updateEj = "2bdd2f8ab0b3852bf1f4cdb685c966e4658162b002a4ae78eaed3047734f9b94"
+_ZN20TransportLineManager6finishEv = "cc8dc12e8287a665fecee5234774059d8ce948a7d315842441de496ebf1d01f1"
+_ZN20MultithreadingOutput6finishEm = "706364fa1cd29d169290601972cc171697f2dd5fabfcf6a9f82ea10baa506e4d"
+_ZN20MultithreadingOutput15dispatchActionsESt4spanIS_Lm18446744073709551615EE = "229141a6f7ab7a5af57968f57102e9624ea16eead698eec444087930e5597559"

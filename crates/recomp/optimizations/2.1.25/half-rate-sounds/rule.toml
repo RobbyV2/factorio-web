@@ -1,0 +1,6 @@
+tags = ["compiled-only", "drawing", "sound", "skips-work", "unsafe-relaxed", "differs-in-smoothness-of-sounds"]
+replace = "sounds.cpp"
+
+[functions]
+_ZN22EnvironmentSoundPlayer8finalizeEv = "9c0ea216317ebdd3c42cab95bd10d2b19ef2795cb63d8f5084b33b9db8b12306"
+_ZN8GameView13prepareSoundsEv = "52e580772bce36299baac31f36735d93497bb0b9af110a35959ac46887ddeac7"

@@ -113,7 +113,7 @@ addToLibrary({
     });
     const timer = setTimeout(() => {
       cancelAnimationFrame(frame);
-      resolve();
+      resolve(1); // NO_FRAME
     }, 100);
   }),
   // 790 MB, which wasm memory would keep for good
@@ -148,3 +148,5 @@ addToLibrary({
   gl_color_mask_i: (i, r, g, b, a) =>
     GL.currentContext.GLctx.getExtension('OES_draw_buffers_indexed').colorMaskiOES(i, !!r, !!g, !!b, !!a),
 });
+
+#include "gl/motion.js"

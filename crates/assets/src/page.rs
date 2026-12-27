@@ -189,13 +189,15 @@ mod host {
 
     // comes from the visitor's archive
     const ICON: &str = "icon.png";
-    const BUILD: [&str; 7] = [
-        "OFL.txt",
+    const BUILD: [&str; 9] = [
         "build.js",
+        "factorio.css",
+        "fonts/OFL.txt",
+        "fonts/titillium-web-latin-400-normal.woff2",
+        "fonts/titillium-web-latin-600-normal.woff2",
+        "fonts/titillium-web-latin-700-normal.woff2",
         "index.html",
         "style.css",
-        "titillium-web-regular.woff2",
-        "titillium-web-semibold.woff2",
         "worker.js",
     ];
 
@@ -369,7 +371,7 @@ mod host {
             }
         }
         let build = out.join("build");
-        fs::create_dir_all(&build)?;
+        fs::create_dir_all(build.join("fonts"))?;
         for name in BUILD {
             fs::copy(web.join("build").join(name), build.join(name))
                 .with_context(|| format!("copying build/{name}"))?;

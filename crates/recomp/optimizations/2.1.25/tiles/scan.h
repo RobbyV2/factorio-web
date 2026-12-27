@@ -19,33 +19,28 @@ if (!x9) do {
   u64 tag_ = (u32)((i32)x_ >> 5) | ((u64)(u32)((i32)y_ >> 5) << 32);
   if (MEM(U64, sp, 40) != tag_ || x0 != page_ + 32 + (x_ & 31) * 96 + (y_ & 31) * 3) break;
 
-  v128 last2_, last3_;
-  do {
+  for (;;) {
     BARRIER;
     ++axis_;
-    x0 += 96;
-    last2_ = v2;
-    last3_ = v3;
-    x28 = MEM(U16, x0, 0);
-    u64 record_ = x22 + (x28 << 5);
+    if (!(axis_ < bound_ && (axis_ & 31) < 31)) break;
+    u64 next_ = x0 + 96, tile_ = MEM(U16, next_, 0);
+    u64 record_ = x22 + (tile_ << 5);
     v128 low_ = MEM(V128, x20, 0), high_ = MEM(V128, x20, 16);
-    v2 = MEM(V128, record_, 0);
-    v3 = MEM(V128, record_, 16);
-    v128 overlap_ = (low_ & v2) | (high_ & v3);
-    x9 = overlap_[0] | overlap_[1];
-    v0 = (v128){x9};
-    v1 = (v128){overlap_[1], overlap_[0]};
-  } while (!x9 && axis_ < bound_ && (axis_ & 31) < 31);
+    v128 next2_ = MEM(V128, record_, 0), next3_ = MEM(V128, record_, 16);
+    v128 overlap_ = (low_ & next2_) | (high_ & next3_);
+    if (overlap_[0] | overlap_[1]) break;
+    x0 = next_;
+    x28 = tile_;
+    v2 = next2_;
+    v3 = next3_;
+  }
 
-  // Recreate the last getter's frame and the preceding clear iteration's
-  // live registers, including on a nonlocal return to the original call.
+  // The last lookup saves the preceding tile and restores the getter's registers and frame.
   x26 = axis_ ^ 0x80000000u;
-  x1 = x19 = (x19 & 0xffffffff00000000ull) | x26;
-  MEM(V128, sp - 64, 16) = (v128){c->x[29], x30};
-  x10 = x19;
+  x8 = x19 >> 32;
+  x10 = x19 = (x19 & 0xffffffff00000000ull) | x26;
   x11 = x24 | 0x100000000ull;
-  PX(0); PX(1); PX(11); PX(30);
-  c->v[0] = c->v[1] = (v128){};
-  c->v[2] = last2_;
-  c->v[3] = last3_;
+  v0 = v1 = (v128){};
+  PX(10); PX(11); PV(0); PV(1); PV(2); PV(3);
+  goto L+20c;
 } while (0);

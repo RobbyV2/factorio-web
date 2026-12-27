@@ -16,18 +16,17 @@ async function scenePacks(scope, build) {
   return scenes;
 }
 
-onmessage = async ({ data: { scope, build, stream } }) => {
+onmessage = async ({ data: { scope, build, stream, overlap } }) => {
   onmessage = null;
   try {
-    const task = await installGame(scope, build, (progress) => postMessage({ progress }), stream);
-    if (!task.retry) {
-      postMessage({ ready: true, reload: task.reload, done: true });
-      return;
-    }
-
-    const channel = new BroadcastChannel('packs:' + scope);
-    let scenes, complete = false;
-    channel.onmessage = async ({ data: { need, scene } }) => {
+    let channel, scenes, task, complete = false, busy = true;
+    const play = (jobs) => {
+      task = jobs;
+      channel = new BroadcastChannel('packs:' + scope);
+      channel.onmessage = request;
+      postMessage({ ready: true });
+    };
+    const request = async ({ data: { need, scene } }) => {
       if (need) {
         try {
           await task.pack(need);
@@ -55,8 +54,6 @@ onmessage = async ({ data: { scope, build, stream } }) => {
       }
     };
 
-    postMessage({ ready: true });
-    let busy = false;
     const finish = async (attempt) => {
       busy = true;
       try {
@@ -70,6 +67,12 @@ onmessage = async ({ data: { scope, build, stream } }) => {
         postMessage({ paused: e.message });
       }
     };
+    task = await installGame(scope, build, (progress) => !channel && postMessage({ progress }), stream, overlap && play);
+    if (!task.retry) {
+      postMessage({ ready: true, reload: task.reload, done: true });
+      return;
+    }
+    if (!channel) play(task);
     onmessage = () => { if (!busy) finish(task.retry()); };
     finish(task.complete);
   } catch (error) {

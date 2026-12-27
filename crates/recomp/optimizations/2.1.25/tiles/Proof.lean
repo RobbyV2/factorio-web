@@ -172,7 +172,7 @@ theorem zero_pair {a b : U64} (h : (a ||| b) = 0) : of64 b a = 0#128 := by
   have := BitVec.or_eq_zero_iff.mp h
   rw [this.1, this.2]; rfl
 
-/-! The getter with its page already in the proxy: a call that only leaves its frame and x0 -/
+/-! The getter with its page already in the proxy: its frame, tile address and scratch registers -/
 def frame (m : Mem) (sp : U64) (a : V128) : Mem := put m (sp - 0x40#64 + 0x10) 16 a
 theorem frame_again (m : Mem) (sp : U64) (a b : V128) : frame (frame m sp a) sp b = frame m sp b := by
   unfold frame
@@ -201,8 +201,17 @@ section
 variable (c : Ctx) (m : Mem)
 -- the getter's frame, and where it goes when the proxy has the page
 def saved : Mem := frame m c.sp (of64 c.x29 c.x30)
-def kept : St GetTile.R := ⟨c, saved c m, { sp := c.sp - 0x40#64, x0 := c.sp + 0x18#64, x19 := c.x1, x20 := c.sp + 0x18#64, x22 := ld64 m (c.sp + 0x20), x29 := c.sp - 0x40#64 + 0x10#64, x8 := c.x1.sshiftRight 37, x9 := ((c.x1.setWidth 32).sshiftRight 5).setWidth 64 }⟩
-def gone : Ctx := { c with x0 := ld64 m (c.sp + 0x20) + (c.x1 &&& 0x1f#64) * 0x60#64 + (((c.x1 >>> 32) &&& 0x1f#64) + (((c.x1 >>> 32) &&& 0x1f#64) <<< 1)) + 0x20#64 }
+def kept : St GetTile.R :=
+  ⟨c, saved c m, {
+    sp := c.sp - 0x40#64, x0 := c.sp + 0x18#64, x19 := c.x1, x20 := c.sp + 0x18#64, x22 := ld64 m (c.sp + 0x20)
+    x23 := c.x23, x24 := c.x24, x25 := c.x25, x26 := c.x26, x27 := c.x27, x28 := c.x28, x29 := c.sp - 0x40#64 + 0x10#64
+    x8 := c.x1.sshiftRight 37, x9 := ((c.x1.setWidth 32).sshiftRight 5).setWidth 64, x10 := ((c.x1.sshiftRight 37).setWidth 32).setWidth 64
+    v8 := c.v8, v9 := c.v9, v10 := c.v10, v11 := c.v11, v12 := c.v12, v13 := c.v13, v14 := c.v14, v15 := c.v15 }⟩
+def gone : Ctx :=
+  let x10 := (c.x1 >>> 32) &&& 0x1f#64
+  let x9 := x10 + (x10 <<< 1)
+  let x8 := ld64 m (c.sp + 0x20) + (c.x1 &&& 0x1f#64) * 0x60#64 + x9
+  { c with x0 := x8 + 0x20#64, x8 := x8, x9 := x9, x10 := x10 }
 structure Safe : Prop where
   a : inside m (c.sp - 0x40#64) 16 16 = true ∧ at' (c.sp - 0x40#64) = c.sp - 0x40#64
   e : inside m (c.sp + 0x18#64) 16 4 = true ∧ at' (c.sp + 0x18#64) = c.sp + 0x18#64
@@ -445,7 +454,15 @@ def range (s : St R) : U64 :=
   let v := (p.setWidth 32 ||| q.setWidth 32).setWidth 64
   let u := ((v.setWidth 32) >>> 29).setWidth 64 &&& 7#64
   (u.setWidth 32).setWidth 64
-def called (s : St R) : Ctx := { s.c with x0 := s.r.sp + 0x18#64, x1 := 0#64 ||| s.r.x19, x30 := 0x297d30c#64 }
+def passed (c : Ctx) (r : R) : Ctx :=
+  { c with
+    x22 := r.x22
+    x23 := lane 64 (of64 r.x23 r.x24) 0, x24 := lane 64 (of64 r.x23 r.x24) 1
+    x25 := lane 64 (of64 r.x25 r.x26) 0, x26 := lane 64 (of64 r.x25 r.x26) 1
+    x27 := lane 64 (of64 r.x27 r.x28) 0, x28 := lane 64 (of64 r.x27 r.x28) 1
+    v8 := r.v8, v9 := r.v9, v10 := r.v10, v11 := r.v11, v12 := r.v12, v13 := r.v13, v14 := r.v14, v15 := r.v15 }
+def called (s : St R) : Ctx :=
+  { (passed s.c s.r) with x0 := s.r.sp + 0x18#64, x1 := 0#64 ||| s.r.x19, x30 := mark }
 def loads (s : St R) (c : Ctx) (m : Mem) (k : Step L R) : Step L R :=
   if !inside m c.x0 0 2 then .trap else if !inside m s.r.x20 0 16 then .trap else if !inside m s.r.x20 16 16 then .trap else
   if !inside m (s.r.x22 + ((ld16 m (at' c.x0)).setWidth 32).setWidth 64 <<< 5) 0 16 then .trap else
@@ -456,11 +473,13 @@ def land (s : St R) (c : Ctx) (m : Mem) : St R :=
   let x9 := s.r.x22 + x28 <<< 5
   let V := (ld128 m (at' x9) &&& ld128 m (at' s.r.x20)) ||| (ld128 m (at' x9 + 0x10) &&& ld128 m (at' s.r.x20 + 0x10))
   let v0 := setLane (V ||| of64 (lane 64 V 1) (lane 64 V 0)) 1 0#64
-  ⟨c, m, { s.r with v0 := v0, v1 := of64 (lane 64 V 1) (lane 64 V 0), v2 := ld128 m (at' x9), v3 := ld128 m (at' x9 + 0x10), x0 := c.x0, x1 := 0#64 ||| s.r.x19, x28 := x28, x30 := 0x297d30c#64, x8 := range s, x9 := lane 64 v0 0 }⟩
+  ⟨c, m, { s.r with v0 := v0, v1 := of64 (lane 64 V 1) (lane 64 V 0), v2 := ld128 m (at' x9), v3 := ld128 m (at' x9 + 0x10), x0 := c.x0, x1 := 0#64 ||| s.r.x19, x28 := x28, x8 := range s, x9 := lane 64 v0 0 }⟩
 def off (s : St R) : Step L R :=
   .goto .L290 ⟨s.c, s.m, { s.r with x8 := range s, x9 := ((s.r.x21.setWidth 32) + ((s.r.x26.setWidth 32) <<< 8)).setWidth 64 }⟩
-theorem old_shape (s : St R) : Old.L20c s = if (range s).setWidth 32 != 0#32 then off s else
-    .call (.guest 0x28fadb4) (called s) s.m (fun c m => .throw c m) fun c m _ => loads s c m (New.L20c_1 (land s c m)) := by
+def lookup (s : St R) (k : St R → Step L R) : Step L R :=
+  if (range s).setWidth 32 != 0#32 then off s else
+  .call (.guest 0x28fadb4) (called s) s.m (fun c m => .throw c m) fun c m _ => loads s c m (k (land s c m))
+theorem old_shape (s : St R) : Old.L20c s = lookup s New.L20c_1 := by
   delta Old.L20c New.L20c_1
   rfl
 
@@ -493,11 +512,10 @@ def check (z : St R) : Step L R :=
   if !inside m sp 40 8 then .trap else
   if ((ld64 m ((at' sp) + 0x28)) != tag_) || (r.x0 != (((page_ + 0x20#64) + (((x_ &&& 0x1f#32) * 0x60#32).setWidth 64)) + (((y_ &&& 0x1f#32) * 3#32).setWidth 64))) then
     .goto .L20c_1 ⟨c, m, { r with axis_ := 0, bound_ := 0 }⟩
-  else .goto .L20c_3 ⟨c, m, { r with axis_ := axis_, bound_ := bound_ }⟩
-theorem new_shape (s : St R) : New.L20c s = if (range s).setWidth 32 != 0#32 then off s else
-    .call (.guest 0x28fadb4) (called s) s.m (fun c m => .throw c m) fun c m _ => loads s c m
-      (if !((land s c m).r.x9 != 0#64) then check (land s c m) else .goto .L20c_1 (land s c m)) := by
-  delta New.L20c check
+  else .goto .L20c_4 ⟨c, m, { r with axis_ := axis_, bound_ := bound_ }⟩
+def after (s : St R) : Step L R := if !(s.r.x9 != 0#64) then check s else .goto .L20c_1 s
+theorem new_shape (s : St R) : New.L20c s = lookup s after := by
+  delta New.L20c after check
   rfl
 end
 
@@ -506,18 +524,38 @@ section
 /-! One tile further -/
 section
 variable (z : St R)
--- any registers of the kind the original leaves behind
+-- Slots overwritten by the next clear step and lookup may still come from an earlier tile.
+def prior (c : Ctx) : Ctx :=
+  { z.c with
+    x0 := c.x0, x1 := c.x1, x8 := c.x8, x9 := c.x9, x10 := c.x10, x11 := c.x11, x30 := c.x30
+    x22 := c.x22, x23 := c.x23, x24 := c.x24, x25 := c.x25, x26 := c.x26, x27 := c.x27, x28 := c.x28
+    v0 := c.v0, v1 := c.v1, v2 := c.v2, v3 := c.v3
+    v8 := c.v8, v9 := c.v9, v10 := c.v10, v11 := c.v11, v12 := c.v12, v13 := c.v13, v14 := c.v14, v15 := c.v15 }
 structure At (n : Nat) (t : St R) : Prop where
   m : Framed z t.m
-  c : ∃ a0 a1 a11 a30 b0 b1 b2 b3, t.c = { z.c with x0 := a0, x1 := a1, x11 := a11, x30 := a30, v0 := b0, v1 := b1, v2 := b2, v3 := b3 }
-  r : ∃ x0 x1, t.r = { z.r with x0 := x0, x1 := x1, x19 := xy z n, x26 := (col z n).setWidth 64, x28 := tile z n, x30 := mark, x8 := 0, x9 := hit z n, v0 := of64 (hit z n) 0, v1 := of64 (lane 64 (over z n) 1) (lane 64 (over z n) 0), v2 := lo z n, v3 := hi z n }
--- the state in which both stop at tile n + 1
-def stop (n : Nat) : St R := ⟨{ z.c with x0 := cell z (n + 1), x1 := xy z (n + 1), x11 := z.r.x24 ||| 0x100000000#64, x30 := mark, v0 := 0, v1 := 0, v2 := lo z n, v3 := hi z n },
-  frame z.m z.r.sp (of64 z.c.x29 mark),
-  { z.r with x0 := cell z (n + 1), x1 := xy z (n + 1), x19 := xy z (n + 1), x26 := (col z (n + 1)).setWidth 64, x28 := tile z (n + 1), x30 := mark, x8 := 0, x9 := hit z (n + 1), v0 := of64 (hit z (n + 1)) 0, v1 := of64 (lane 64 (over z (n + 1)) 1) (lane 64 (over z (n + 1)) 0), v2 := lo z (n + 1), v3 := hi z (n + 1) }⟩
-theorem stop_at (n : Nat) : At z (n + 1) (stop z n) := ⟨.inr ⟨_, rfl⟩, ⟨_, _, _, _, _, _, _, _, rfl⟩, ⟨_, _, rfl⟩⟩
--- New at tile n, with whatever is loaded anew
-def scan (n : Nat) (v0 v1 : V128) (x9 : U64) : St R := ⟨z.c, z.m, { z.r with axis_ := axis z n, bound_ := bound z, x0 := cell z n, x28 := tile z n, v2 := lo z n, v3 := hi z n, v0 := v0, v1 := v1, x9 := x9 }⟩
+  c : t.c = prior z t.c
+  r : ∃ x0 x1 x10, t.r = { z.r with x0 := x0, x1 := x1, x10 := x10, x19 := xy z n, x26 := (col z n).setWidth 64, x28 := tile z n, x8 := 0, x9 := hit z n, v0 := of64 (hit z n) 0, v1 := of64 (lane 64 (over z n) 1) (lane 64 (over z n) 0), v2 := lo z n, v3 := hi z n }
+def advance (n : Nat) (c : Ctx) (m : Mem) (x0 x1 x9 : U64) : St R :=
+  ⟨{ (prior z c) with x10 := xy z (n + 1), x11 := z.r.x24 ||| 0x100000000#64, v0 := 0, v1 := 0, v2 := lo z n, v3 := hi z n },
+    m, { z.r with
+      x0 := x0, x1 := x1, x8 := z.r.x19 >>> 32, x9 := x9, x10 := xy z (n + 1), x19 := xy z (n + 1)
+      x26 := (col z (n + 1)).setWidth 64, x28 := tile z n, v0 := 0, v1 := 0, v2 := lo z n, v3 := hi z n }⟩
+-- The caller keeps the packed position locally. The getter returns the row within the chunk in its x10 slot.
+def stop (n : Nat) : St R :=
+  let x10 := (xy z (n + 1) >>> 32) &&& 0x1f#64
+  let x9 := x10 + (x10 <<< 1)
+  let x8 := page z + (xy z (n + 1) &&& 0x1f#64) * 0x60#64 + x9
+  let c := passed z.c { z.r with x26 := (col z (n + 1)).setWidth 64, x28 := tile z n }
+  ⟨{ c with x0 := cell z (n + 1), x1 := xy z (n + 1), x8 := x8, x9 := x9, x10 := x10, x11 := z.r.x24 ||| 0x100000000#64, x30 := mark, v0 := 0, v1 := 0, v2 := lo z n, v3 := hi z n },
+    frame z.m z.r.sp (of64 z.c.x29 mark),
+    { z.r with
+      x0 := cell z (n + 1), x1 := xy z (n + 1), x10 := xy z (n + 1), x19 := xy z (n + 1), x26 := (col z (n + 1)).setWidth 64
+      x28 := tile z (n + 1), x8 := 0, x9 := hit z (n + 1), v0 := of64 (hit z (n + 1)) 0
+      v1 := of64 (lane 64 (over z (n + 1)) 1) (lane 64 (over z (n + 1)) 0), v2 := lo z (n + 1), v3 := hi z (n + 1) }⟩
+theorem stop_at (n : Nat) : At z (n + 1) (stop z n) := ⟨.inr ⟨_, rfl⟩, rfl, ⟨_, _, _, rfl⟩⟩
+def scan (n : Nat) : St R :=
+  ⟨z.c, z.m, { z.r with axis_ := axis z n, bound_ := bound z, x0 := cell z n, x28 := tile z n, v2 := lo z n, v3 := hi z n }⟩
+def finish (n : Nat) : St R := ⟨z.c, z.m, { (scan z n).r with axis_ := axis z (n + 1) }⟩
 end
 
 theorem slt_flip (x y : U32) : BitVec.slt x y = BitVec.ult (x ^^^ 0x80000000#32) (y ^^^ 0x80000000#32) := by
@@ -538,11 +576,11 @@ theorem axis_col (n : Nat) : axis z n ^^^ 0x80000000#32 = col z n := by rw [← 
 
 -- the original goes on to the tile right of a clear one
 theorem moves_on {n : Nat} {t : St R} (a : At z n t) (clear : hit z n = 0#64) (g : ∀ j, j ≤ n → more z j = true) :
-    ∃ y9, New.L20c_1 t = .goto .L20c ⟨{ t.c with x11 := z.r.x24 ||| 0x100000000#64, v0 := 0, v1 := 0, v2 := lo z n, v3 := hi z n },
-      t.m, { t.r with x19 := xy z (n + 1), x26 := (col z (n + 1)).setWidth 64, x8 := z.r.x19 >>> 32, x9 := y9 }⟩ := by
+    ∃ y9, New.L20c_1 t = .goto .L20c (advance z n t.c t.m t.r.x0 t.r.x1 y9) := by
+  have ec := a.c
   obtain ⟨c, m, r⟩ := t
-  obtain ⟨x0, x1, e⟩ := a.r
-  dsimp only at e; subst e
+  obtain ⟨x0, x1, x10, e⟩ := a.r
+  dsimp only at ec e; subst e
   refine ⟨(xy z n &&& 0xffffffff00000000#64) + (z.r.x24 ||| 0x100000000#64), ?_⟩
   have fr := (fits_right h (n := n + 1) fun j hj => g j (by omega)).resolve_right (by omega)
   have st := (start z).isLt; have bd := (bound z).isLt
@@ -566,6 +604,7 @@ theorem moves_on {n : Nat} {t : St R} (a : At z n t) (clear : hit z n = 0#64) (g
   have hg : (xy z (n + 1) >>> 32) &&& 0xffffffff#64 = z.r.x19 >>> 32 := by unfold xy; rw [half_mask, pair_high]
   have nr (x : U32) : (x.setWidth 64).setWidth 32 = x := by simp
   delta New.L20c_1; dsimp only
+  conv => lhs; rw [ec]
   simp only [clear, bne_self_eq_false, Bool.false_eq_true, ite_false, nr, col_next h, c1, c2, ma, lw, hg, BitVec.zero_or, ite_true, hz, hv]
   rfl
 
@@ -577,24 +616,19 @@ theorem tags {n : Nat} (s : (z.r.x19.setWidth 32).toNat % 32 + n ≤ 31) {μ : M
 
 variable {σ : Type} {call : World σ} (is : Is call 0x28fadb4 GetTile.Old.step GetTile.Old.entry) (w : σ)
 include is
--- the original's whole step to the next tile ends where New's scan does
-theorem one_tile {n : Nat} {t : St R} (a : At z n t) (clear : hit z n = 0#64) (g : ∀ j, j ≤ n → more z j = true) :
-    ∃ p, New.L20c_1 t = .goto .L20c p ∧ (Old.L20c p).eval call w = (New.L20c_1 (stop z n)).eval call w := by
-  obtain ⟨y9, e⟩ := moves_on h a clear g
-  refine ⟨_, e, ?_⟩
-  obtain ⟨tc, tm, tr⟩ := t
-  obtain ⟨fm, ⟨a0, a1, a11, a30, b0, b1, b2, b3, ec⟩, ⟨x0, x1, er⟩⟩ := a
-  dsimp only at fm ec er; subst ec; subst er
+theorem next_tile {n : Nat} {tm : Mem} (fm : Framed z tm) (c : Ctx) (x0 x1 y9 : U64)
+    (g : ∀ j, j ≤ n → more z j = true) (k : St R → Step L R) :
+    (lookup (advance z n c tm x0 x1 y9) k).eval call w = (k (stop z n)).eval call w := by
   have s := (span h (n := n + 1) fun j hj => g j (by omega)).resolve_right (by omega)
   have rd := reads h s fm
   have hs := size_lt z.m
   have col0 : col z (n + 1) = col z 0 + BitVec.ofNat 32 (n + 1) := by unfold col; bv_omega
   have c0 : (col z 0).toNat = (z.r.x19.setWidth 32).toNat := by unfold col; simp
   have rg : outside (row z) (col z (n + 1)) = 0 := by rw [col0]; exact stays _ _ _ (by rw [c0]; exact s) h.near
-  rw [old_shape]
-  generalize hp : (⟨_, _, _⟩ : St R) = p
+  unfold lookup
+  generalize hp : advance z n c tm x0 x1 y9 = p
   have rp : (range p).setWidth 32 = 0#32 := by
-    rw [← hp]; unfold range; dsimp only
+    rw [← hp]; unfold range; dsimp only [advance]
     rw [h.x21, show (0x10000000#64).setWidth 32 = 0x10000000#32 from rfl]
     simpa [outside, row] using rg
   have rz : range p = 0 := by
@@ -610,13 +644,13 @@ theorem one_tile {n : Nat} {t : St R} (a : At z n t) (clear : hit z n = 0#64) (g
   have tg := tags h s rd
   have cs : (called p).sp = z.r.sp := by rw [← hp]; exact h.csp
   have cx : (called p).x1 = xy z (n + 1) := by rw [← hp]; exact BitVec.zero_or
-  have pm : p.m = tm := by rw [← hp]
+  have pm : p.m = tm := by rw [← hp]; rfl
   rw [getter is w (called p) p.m sf (by rw [cs, ← hp]; rfl) (by rw [cs, cx, pm]; exact tg.1) (by rw [cs, cx, pm]; exact tg.2)]
   have pl : ld64 p.m ((called p).sp + 0x20) = page z := by rw [cs, pm]; exact rd.p
   dsimp only [gone]
   rw [pl, cx, place h s]
   have sv : saved (called p) p.m = (stop z n).m := by
-    unfold saved; rw [cs, pm, ← hp]; unfold called stop mark; dsimp only; exact fm.again _
+    unfold saved; rw [cs, pm, ← hp]; exact fm.again _
   rw [sv]
   have rs := reads h s (stop_at z n).m
   have nr (x : BitVec 16) : (x.setWidth 32).setWidth 64 = x.setWidth 64 := by simp
@@ -631,9 +665,15 @@ theorem one_tile {n : Nat} {t : St R} (a : At z n t) (clear : hit z n = 0#64) (g
   simp only [ov, merge, lane_of64_0, rz]
   rw [← hp]
   congr 1
-  unfold stop called mark
-  simp only [BitVec.zero_or]
+  simp only [advance, called, stop, BitVec.zero_or]
   rfl
+
+theorem one_tile {n : Nat} {t : St R} (a : At z n t) (clear : hit z n = 0#64) (g : ∀ j, j ≤ n → more z j = true) :
+    ∃ p, New.L20c_1 t = .goto .L20c p ∧ (Old.L20c p).eval call w = (New.L20c_1 (stop z n)).eval call w := by
+  obtain ⟨y9, e⟩ := moves_on h a clear g
+  refine ⟨_, e, ?_⟩
+  rw [old_shape]
+  exact next_tile h is w a.m _ _ _ y9 g _
 end
 
 section
@@ -643,7 +683,6 @@ structure Landed (z : St R) : Prop where
   axis_ : z.r.axis_ = 0
   bound_ : z.r.bound_ = 0
   x8 : z.r.x8 = 0
-  x30 : z.r.x30 = mark
   x28 : z.r.x28 = tile z 0
   v2 : z.r.v2 = lo z 0
   v3 : z.r.v3 = hi z 0
@@ -659,35 +698,56 @@ theorem axis_0 (z : St R) : axis z 0 = start z := by unfold axis; simp
 theorem axis_next (z : St R) (n : Nat) : axis z n + 1#32 = axis z (n + 1) := by unfold axis; bv_omega
 
 theorem Landed.at {z : St R} (l : Landed z) (h : Ready z) : At z 0 z := by
-  refine ⟨.inl rfl, ⟨_, _, _, _, _, _, _, _, rfl⟩, z.r.x0, z.r.x1, ?_⟩
+  refine ⟨.inl rfl, rfl, z.r.x0, z.r.x1, z.r.x10, ?_⟩
   have e : (col z 0).setWidth 64 = z.r.x26 := by rw [col_0]; exact h.x26
-  rw [xy_0, e, ← l.x28, ← l.x30, ← l.v2, ← l.v3, ← l.x9, ← l.v1, ← l.x8]
+  rw [xy_0, e, ← l.x28, ← l.v2, ← l.v3, ← l.x9, ← l.v1, ← l.x8]
   have : of64 z.r.x9 0 = z.r.v0 := by rw [l.v0, l.x9]
   rw [l.x8, this]
   conv => rhs; rw [← l.x8]
 
 theorem cleaned (r : R) (a : r.axis_ = 0) (b : r.bound_ = 0) : ({ r with axis_ := 0, bound_ := 0 } : R) = r := by
   cases r; dsimp only at a b; subst a; subst b; rfl
--- the scan reads the next tile and goes on or stops there
-theorem scans {z : St R} (h : Ready z) (l : Landed z) (n : Nat) (v0 v1 : V128) (x9 : U64) (g : ∀ j, j ≤ n → more z j = true) :
-    New.L20c_3 (scan z n v0 v1 x9) = if (!(hit z (n + 1) != 0#64) && more z (n + 1)) = true
-      then .goto .L20c_3 (scan z (n + 1) (of64 (hit z (n + 1)) 0) (of64 (lane 64 (over z (n + 1)) 1) (lane 64 (over z (n + 1)) 0)) (hit z (n + 1)))
-      else .goto .L20c_1 (stop z n) := by
+-- Only clear tiles strictly inside both limits are skipped.
+theorem scans {z : St R} (h : Ready z) (n : Nat) (g : ∀ j, j ≤ n → more z j = true) :
+    New.L20c_4 (scan z n) = if (!(hit z (n + 1) != 0#64) && more z (n + 1)) = true
+      then .goto .L20c_4 (scan z (n + 1)) else .goto .L20c_3 (finish z n) := by
   have s := (span h (n := n + 1) fun j hj => g j (by omega)).resolve_right (by omega)
   have rd := reads h s (.inl rfl)
-  have x := below64 h.sp0; have hs := h.sp1; have E := size_lt z.m
-  have a := near (m := z.m) (a := z.r.sp - 0x40#64) (k := 16) (n := 16) (by omega) (by decide)
   have q : (ld128 z.m z.r.x20 &&& lo z (n + 1)) ||| (ld128 z.m (z.r.x20 + 0x10) &&& hi z (n + 1)) = over z (n + 1) := rfl
   have q2 : lane 64 (over z (n + 1)) 0 ||| lane 64 (over z (n + 1)) 1 = hit z (n + 1) := rfl
   have q3 : z.r.x22 + tile z (n + 1) <<< 5 = entry_ z (n + 1) := rfl
-  have q4 : (z.r.x19 &&& 0xffffffff00000000#64) ||| (col z (n + 1)).setWidth 64 = xy z (n + 1) := rfl
-  delta New.L20c_3; dsimp only [scan]
-  simp only [cell_next, axis_next, rd.c.1, rd.c.2, rd.lc, q3, rd.q0.1, rd.q0.2, rd.q1, rd.e0.1, rd.e0.2, rd.e1, rd.l0, rd.l1, q, q2, axis_col h, q4,
-    st128, inside_put, a.1, a.2, l.x30, Bool.not_true, Bool.false_eq_true, ite_false, Bool.and_assoc]
-  refine ite_congr rfl (fun _ => rfl) fun _ => ?_
-  have k : ({ (stop z n).r with axis_ := 0, bound_ := 0, x8 := z.r.x8 } : R) = (stop z n).r := by
-    rw [l.x8]; exact cleaned (stop z n).r l.axis_ l.bound_
-  exact congrArg (fun r => Step.goto L.L20c_1 ⟨(stop z n).c, (stop z n).m, r⟩) k
+  have q4 : (BitVec.ult (axis z (n + 1)) (bound z) && BitVec.ult (axis z (n + 1) &&& 0x1f#32) 0x1f#32) = more z (n + 1) := rfl
+  delta New.L20c_4; dsimp only [scan]
+  simp only [cell_next, axis_next, rd.c.1, rd.c.2, rd.lc, q3, rd.q0.1, rd.q0.2, rd.q1, rd.e0.1, rd.e0.2, rd.e1, rd.l0, rd.l1, q, q2, q4,
+    Bool.not_true, Bool.false_eq_true, ite_false]
+  cases more z (n + 1) <;> cases (hit z (n + 1) != 0#64) <;> rfl
+
+theorem resumes {z : St R} (h : Ready z) (l : Landed z) (n : Nat) :
+    New.L20c_3 (finish z n) = .goto .L20c (advance z n z.c z.m (cell z n) z.r.x1 z.r.x9) := by
+  delta New.L20c_3; dsimp only [finish, scan]
+  rw [axis_col h]
+  exact congrArg (fun r => Step.goto L.L20c ⟨(advance z n z.c z.m (cell z n) z.r.x1 z.r.x9).c, z.m, r⟩)
+    (cleaned (advance z n z.c z.m (cell z n) z.r.x1 z.r.x9).r l.axis_ l.bound_)
+
+theorem last_tile {z : St R} (h : Ready z) (l : Landed z) {n : Nat} (last : ¬(!(hit z (n + 1) != 0#64) && more z (n + 1)) = true) :
+    after (stop z n) = .goto .L20c_1 (stop z n) := by
+  unfold after
+  split
+  · rename_i clear
+    have no : more z (n + 1) = false := by
+      change (!(hit z (n + 1) != 0#64)) = true at clear
+      simpa only [clear, Bool.true_and, Bool.not_eq_true] using last
+    have ax : (stop z n).r.x26.setWidth 32 ^^^ 0x80000000#32 = axis z (n + 1) := by
+      change ((col z (n + 1)).setWidth 64).setWidth 32 ^^^ 0x80000000#32 = _
+      rw [show ((col z (n + 1)).setWidth 64).setWidth 32 = col z (n + 1) by simp, col_axis h]
+    have bd : (stop z n).r.x25.setWidth 32 ^^^ 0x80000000#32 = bound z := rfl
+    have cl := cleaned (stop z n).r l.axis_ l.bound_
+    unfold check; dsimp only
+    rw [ax, bd]
+    unfold more at no
+    rw [no, cl]
+    rfl
+  · rfl
 
 theorem three {a b c : Bool} (h : ¬((!a || !b) || !c) = true) : a = true ∧ b = true ∧ c = true := by cases a <;> cases b <;> cases c <;> simp_all
 theorem two {a b : Bool} (h : ¬(a || b) = true) : a = false ∧ b = false := by cases a <;> cases b <;> simp_all
@@ -705,7 +765,7 @@ theorem readable {p e sp ctx n : U64} (h : (((p != 0#64 && BitVec.ule p (e - n))
   exact ⟨by omega, b⟩
 -- New's guard: either it goes on as the original does, or everything the scan relies on holds
 theorem checks {z : St R} (l : z.r.axis_ = 0 ∧ z.r.bound_ = 0) (x21 : z.r.x21 = 0x10000000#64) (nr : outside (row z) (z.r.x26.setWidth 32) = 0) :
-    check z = .goto .L20c_1 z ∨ (check z = .goto .L20c_3 ⟨z.c, z.m, { z.r with axis_ := start z, bound_ := bound z }⟩ ∧ Ready z ∧ more z 0 = true) := by
+    check z = .goto .L20c_1 z ∨ (check z = .goto .L20c_4 ⟨z.c, z.m, { z.r with axis_ := start z, bound_ := bound z }⟩ ∧ Ready z ∧ more z 0 = true) := by
   have e1 : ({ z.r with axis_ := 0, bound_ := 0 } : R) = z.r := by
     show ({ z.r with axis_ := 0, bound_ := 0 } : R) = { z.r with axis_ := z.r.axis_, bound_ := z.r.bound_ }; rw [l.1, l.2]
   have E := size_lt z.m
@@ -760,7 +820,7 @@ theorem landed {s : St R} {c : Ctx} {m : Mem} (h : Ready (land s c m)) (l : s.r.
   have q0 : at' s.r.x20 = s.r.x20 := rd.q0.2
   have V : (ld128 m (entry_ (land s c m) 0) &&& ld128 m s.r.x20) ||| (ld128 m (entry_ (land s c m) 0 + 0x10) &&& ld128 m (s.r.x20 + 0x10)) = over (land s c m) 0 := by
     rw [BitVec.and_comm, BitVec.and_comm (ld128 m (entry_ (land s c m) 0 + 0x10))]; rfl
-  refine ⟨l.1, l.2, rz, rfl, t0, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨l.1, l.2, rz, t0, ?_, ?_, ?_, ?_, ?_⟩
   · show ld128 m (at' _) = _; rw [e0, e1]; rfl
   · show ld128 m (at' _ + 0x10) = _; rw [e0, e1]; rfl
   · show lane 64 (setLane _ 1 0#64) 0 = _; rw [e0, e1, q0, V, merge, lane_of64_0]; rfl
@@ -768,7 +828,7 @@ theorem landed {s : St R} {c : Ctx} {m : Mem} (h : Ready (land s c m)) (l : s.r.
   · show of64 _ _ = _; rw [e0, e1, q0, V]
 
 /-! What holds at every label of the original -/
-def inner : L → Bool | .L20c_1 | .L20c_3 => true | _ => false
+def inner : L → Bool | .L20c_1 | .L20c_3 | .L20c_4 => true | _ => false
 def top : L → Bool | .L1f4 => true | _ => false
 def loop : L → Bool | .L20c => true | _ => false
 abbrev Clean (r : R) : Prop := r.axis_ = 0 ∧ r.bound_ = 0
@@ -824,19 +884,25 @@ theorem old_chain (is : Is call 0x28fadb4 GetTile.Old.step GetTile.Old.entry) (h
     obtain ⟨p, e1, e2⟩ := one_tile h is w a (hc n (by omega)) fun j hj => hm j (by omega)
     obtain ⟨b, g⟩ := ih (n + 1) _ (stop_at z n) (by omega)
     exact ⟨b + 1, w, .L20c, p, by rw [e1]; rfl, Comes.of_eval (X := Old.step) (t := Old.L20c p) e2 g⟩
-theorem new_chain (l : Landed z) (hm : ∀ j, j ≤ K → more z j = true) (hs : ∀ j, j < K → (!(hit z (j + 1) != 0#64) && more z (j + 1)) = true)
+theorem new_chain (is : Is call 0x28fadb4 GetTile.Old.step GetTile.Old.entry) (l : Landed z)
+    (hm : ∀ j, j ≤ K → more z j = true) (hs : ∀ j, j < K → (!(hit z (j + 1) != 0#64) && more z (j + 1)) = true)
     (last : ¬(!(hit z (K + 1) != 0#64) && more z (K + 1)) = true) (k : Nat) :
-    ∀ n v0 v1 x9, n + k = K → ∃ a, Comes call New.step a (New.L20c_3 (scan z n v0 v1 x9)) w w l' z' := by
+    ∀ n, n + k = K → ∃ a, Comes call New.step a (New.L20c_4 (scan z n)) w w l' z' := by
   induction k with
   | zero =>
-    intro n v0 v1 x9 eq; obtain rfl : n = K := by omega
-    refine ⟨1, w, .L20c_1, stop z n, by rw [scans h l n v0 v1 x9 hm, if_neg last]; rfl, ?_⟩
-    show (New.L20c_1 (stop z n)).eval call w = _
-    rw [e]; rfl
+    intro n eq; obtain rfl : n = K := by omega
+    refine ⟨3, w, .L20c_3, finish z n, by rw [scans h n hm, if_neg last]; rfl,
+      w, .L20c, advance z n z.c z.m (cell z n) z.r.x1 z.r.x9, ?_, w, .L20c_1, stop z n, ?_, ?_⟩
+    · show (New.L20c_3 _).eval call w = _
+      rw [resumes h l]; rfl
+    · show (New.L20c _).eval call w = _
+      rw [new_shape, next_tile h is w (.inl rfl) _ _ _ _ hm, last_tile h l last]; rfl
+    · show (New.L20c_1 (stop z n)).eval call w = _
+      rw [e]; rfl
   | succ k ih =>
-    intro n v0 v1 x9 eq
-    obtain ⟨b, g⟩ := ih (n + 1) (of64 (hit z (n + 1)) 0) (of64 (lane 64 (over z (n + 1)) 1) (lane 64 (over z (n + 1)) 0)) (hit z (n + 1)) (by omega)
-    exact ⟨b + 1, w, .L20c_3, _, by rw [scans h l n v0 v1 x9 fun j hj => hm j (by omega), if_pos (hs n (by omega))]; rfl, g⟩
+    intro n eq
+    obtain ⟨b, g⟩ := ih (n + 1) (by omega)
+    exact ⟨b + 1, w, .L20c_4, _, by rw [scans h n fun j hj => hm j (by omega), if_pos (hs n (by omega))]; rfl, g⟩
 end
 
 theorem loads_or (s : St R) (c : Ctx) (m : Mem) : (∀ k, loads s c m k = .trap) ∨ ∀ k, loads s c m k = k := by
@@ -853,9 +919,12 @@ theorem meets (is : Is call 0x28fadb4 GetTile.Old.step GetTile.Old.entry) (w : �
   case neg => exact same (shared l s h.out el)
   subst el
   by_cases r : ((range s).setWidth 32 != 0#32) = true
-  · exact same (by show Old.L20c s = New.L20c s; rw [old_shape, new_shape, if_pos r, if_pos r])
-  have o : Old.step .L20c s = _ := (old_shape s).trans (if_neg r)
-  have n : New.step .L20c s = _ := (new_shape s).trans (if_neg r)
+  · exact same (by show Old.L20c s = New.L20c s; rw [old_shape, new_shape]; simp only [lookup, if_pos r])
+  have o := old_shape s
+  have n := new_shape s
+  simp only [lookup, if_neg r, after] at o n
+  change Old.step .L20c s = _ at o
+  change New.step .L20c s = _ at n
   cases a : call w (.guest 0x28fadb4) (called s) s.m with
   | trap => exact .done (f := .trap) (Runs.now (by rw [o]; simp only [Step.eval, a])) (Runs.now (by rw [n]; simp only [Step.eval, a]))
   | throw w' c m => exact .done (f := .throw w' c m) (Runs.now (by rw [o]; simp only [Step.eval, a])) (Runs.now (by rw [n]; simp only [Step.eval, a]))
@@ -902,11 +971,11 @@ theorem meets (is : Is call 0x28fadb4 GetTile.Old.step GetTile.Old.entry) (w : �
           | j + 1 => have := hs j (by omega); rw [Bool.and_eq_true] at this; simpa using this.1
         obtain ⟨l2, z2, e2, i2⟩ := lands (stop z K) (by exact ⟨ld.axis_, ld.bound_⟩) rd.x21
         obtain ⟨a1, c1⟩ := old_chain rd w' e2 is hm hc K 0 z (ld.at rd) (by omega)
-        obtain ⟨a2, c2⟩ := new_chain (call := call) rd w' e2 ld hm hs last K 0 z.r.v0 z.r.v1 z.r.x9 (by omega)
-        have st : (⟨z.c, z.m, { z.r with axis_ := start z, bound_ := bound z }⟩ : St R) = scan z 0 z.r.v0 z.r.v1 z.r.x9 := by
+        obtain ⟨a2, c2⟩ := new_chain rd w' e2 is ld hm hs last K 0 (by omega)
+        have st : (⟨z.c, z.m, { z.r with axis_ := start z, bound_ := bound z }⟩ : St R) = scan z 0 := by
           unfold scan; rw [axis_0, cell_0, ← ld.x28, ← ld.v2, ← ld.v3]
         rw [g, st] at en
-        exact .again (Comes.of_eval eo c1) (k := a2 + 1) ⟨w', .L20c_3, _, en, c2⟩ i2
+        exact .again (Comes.of_eval eo c1) (k := a2 + 1) ⟨w', .L20c_4, _, en, c2⟩ i2
     · rw [if_neg hit0] at en; exact plain (by rw [en]; rfl)
 
 /- Surface::collideWithTileCommon with the scan does what it does without: for all registers, all memory and all that its callees do,

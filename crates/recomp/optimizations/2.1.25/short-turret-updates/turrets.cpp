@@ -11,7 +11,8 @@ extern "C" {
 // Of turrets, units and others: no sound, no delayed shot and no shot under way, so only the two timers run.
 void wrap__ZN7Shooter6updateEPK16AttackParameters13IDWithQualityI2IDI13ItemPrototypetEER7Surface7ForceIDRK6VectorbRK11MapPosition(Ctx *c, Fn *game) {
   const u64 shooter = c->x[0];
-  if (MEM(U64, shooter, 48) || MEM(U64, shooter, 40) || MEM(U64, shooter, 56) != MEM(U64, shooter, 64)) return game(c);
+  // Beside a helper only the game's own code knows where it has to stop it.
+  if (border_on || MEM(U64, shooter, 48) || MEM(U64, shooter, 40) || MEM(U64, shooter, 56) != MEM(U64, shooter, 64)) return game(c);
   const f32 cooldown = less(MEM(U32, shooter, 24));
   MEM(U32, shooter, 24) = bits(cooldown);
   MEM(U32, shooter, 36) = bits(fmaxnm32(less(MEM(U32, shooter, 36)), 0.0f));
@@ -21,7 +22,7 @@ void wrap__ZN7Shooter6updateEPK16AttackParameters13IDWithQualityI2IDI13ItemProto
 // A folded turret without a target whose cooldown is over, with the same shooter: it only queues for a search.
 void wrap__ZN6Turret6updateEv(Ctx *c, Fn *game) {
   const u64 turret = c->x[0], table = MEM(U64, turret, 0);
-  if (MEM(U8, turret, 336) || MEM(U64, turret, 392) || MEM(U64, turret, 264) || MEM(U64, turret, 256) ||
+  if (border_on || MEM(U8, turret, 336) || MEM(U64, turret, 392) || MEM(U64, turret, 264) || MEM(U64, turret, 256) ||
       MEM(U64, turret, 272) != MEM(U64, turret, 280) || MEM(U64, table, 4840) != @_ZN6Turret12tryFindEnemyEb ||
       MEM(U64, table, 536) != @_ZNK15EntityWithOwner10getForceIDEv) return game(c);
   const f32 cooldown = less(MEM(U32, turret, 240));

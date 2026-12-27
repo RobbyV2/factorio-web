@@ -53,7 +53,7 @@ use core::arch::wasm32 as wasm;
 use core::arch::wasm64 as wasm;
 use core::cell::UnsafeCell;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(target_family = "wasm")]
 pub(crate) fn memory_pages() -> usize {
@@ -560,7 +560,7 @@ pub fn clock(id: i32) -> Result<i64, i32> {
     };
     // without clock_gettime's BigInt: the game reads this clock around each entity type
     #[cfg(target_family = "wasm")]
-    if id == 0 {
+    if id == 0 && CLOCK.on() {
         return Ok((unsafe { libc::emscripten_date_now() } * 1e6) as i64);
     }
     let mut ts = libc::Timespec { sec: 0, nsec: 0 };
@@ -616,6 +616,30 @@ impl Sym {
     pub fn name(&self) -> &'static str {
         self.1
     }
+}
+
+// Whether the translation leaves out an optimization of this name: dispatch.c sets it before any other constructor.
+#[repr(transparent)]
+pub struct Switch(pub AtomicU32);
+
+impl Switch {
+    pub fn on(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+}
+
+macro_rules! switches {
+    ($($vis:vis $name:ident = $optimization:literal),* $(,)?) => {$(
+        #[unsafe(export_name = concat!("off_", $optimization))]
+        $vis static $name: $crate::Switch = $crate::Switch($crate::AtomicU32::new(0));
+    )*};
+}
+pub(crate) use switches;
+
+#[cfg(target_family = "wasm")]
+switches! {
+    CLOCK = "clock-read-directly",
+    IN_PLACE = "blocks-grown-in-place",
 }
 
 #[cfg(target_family = "wasm")]
@@ -689,7 +713,10 @@ pub fn realloc(p: u64, n: usize) -> u64 {
     let old = p as usize as *mut _;
     // realloc could free the block and return a misaligned one.
     #[cfg(target_family = "wasm")]
-    if p.is_multiple_of(ALIGN as u64) && !unsafe { libc::realloc_in_place(old, n) }.is_null() {
+    if IN_PLACE.on()
+        && p.is_multiple_of(ALIGN as u64)
+        && !unsafe { libc::realloc_in_place(old, n) }.is_null()
+    {
         return p;
     }
     let usable = unsafe { libc::malloc_usable_size(old) };
@@ -782,6 +809,12 @@ fn env_set(name: &[u8], entry: Option<u64>) -> Result<(), i32> {
     })
 }
 
+#[cfg(target_family = "wasm")]
+unsafe extern "C" {
+    static border_on: u32;
+    fn border_freed(p: u64) -> i32;
+}
+
 imports! {
     fn imp_malloc[c](n: usize) -> u64 {
         allocated(c, malloc(n))
@@ -804,6 +837,11 @@ imports! {
     }
 
     fn imp_free(p: u64) {
+        #[cfg(target_family = "wasm")]
+        // what a helper beside the tick thread may still read is freed later (crates/recomp/src/beside.h)
+        if unsafe { (&raw const border_on).read_volatile() != 0 && border_freed(p) != 0 } {
+            return;
+        }
         #[cfg(any(test, target_family = "wasm"))]
         if samples::release(p) {
             return;

@@ -1,0 +1,11 @@
+tags = ["compiled-only", "drawing", "skips-work", "unsafe-relaxed", "differs-in-distant-shadows-and-smoke"]
+replace = "plain.cpp"
+
+[functions]
+_ZN10DrawEngine28renderShadowsToWorkingSpriteEv = "2caa887c1cfc1ea1ce22b7463963bb11d7e1cfe0bb34f45f1f1810f563653b3a"
+_ZN14EntityRenderer10prepareRowEim = "d1b30797aa27baa7e0a94d71b01a02e170df3cf596144c59f78c78c74a14b969"
+_ZNK10Decorative12drawInternalER9DrawQueue12TilePositionN11RenderLayer4EnumEh = "a6f766acc8d866fa17af62b9cb913409a710e609d6993bc3a9fc31a3dc7763af"
+_ZNK16SmokeWithTrigger4drawER9DrawQueue = "358e07cdfa373eb979b2ee57cf8bea26e4a3bae4ba5a00c18a83ef2bc9ab3c8c"
+_ZNK8Particle10drawAsTreeER9DrawQueue = "e70980f1b19ea96da32f634402fdb7272b2dade7e95e06bb5efe703a2905dbdf"
+_ZNK8Particle12drawAsNormalER9DrawQueue = "d9889023cc44109bfcccb07ecebffae3693578a169d8bcc2922faf44d3d6dc9d"
+"_ZZN12TrivialSmoke16drawSmokeOnChunkER9DrawQueueRK5ChunkENK3$_0clEN12CompactDequeIS_E12IteratorBaseIKS_KS7_EESB_" = "159c3a00e028f1f9574cbb3ca08f503478387d339bd1ceff51340652cfe165ae"

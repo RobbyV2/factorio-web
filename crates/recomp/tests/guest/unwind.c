@@ -57,6 +57,22 @@ __attribute__((noinline)) u64 thrower(u64 depth, u64 pad, u64 sp) {
   __builtin_unreachable();
 }
 
+// x21 is read only on the way back through the exception handler.
+u64 through_handler(u64);
+__asm__(".globl through_handler\n.type through_handler, %function\nthrough_handler:\n"
+        " .cfi_startproc\n stp x21, x30, [sp, #-16]!\n mov x21, x0\n bl handler\n ldp x21, x30, [sp], #16\n ret\n"
+        " .cfi_endproc\n.size through_handler, .-through_handler\n"
+        ".globl handler\n.type handler, %function\nhandler:\n"
+        " .cfi_startproc\n .cfi_lsda 0x1b, .Lhlsda\n"
+        " stp x29, x30, [sp, #-32]!\n mov x29, sp\n str x19, [sp, #16]\n"
+        " mov x19, #77\n adr x1, .Lhpad\n mov x2, sp\n mov x0, #5\n"
+        ".Lhcall:\n bl transfer\n mov x0, #0\n b .Lhout\n"
+        ".Lhpad:\n add x0, x0, x21\n"
+        ".Lhout:\n ldr x19, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n"
+        " .cfi_endproc\n.size handler, .-handler\n"
+        ".pushsection .gcc_except_table, \"a\"\n.Lhlsda:\n .byte 0xff, 0xff, 0x01\n .uleb128 .Lhcs_end - .Lhcs\n"
+        ".Lhcs:\n .uleb128 .Lhcall - handler\n .uleb128 4\n .uleb128 .Lhpad - handler\n .uleb128 0\n.Lhcs_end:\n.popsection\n");
+
 static jmpbuf buf;
 static volatile u64 trail;
 
@@ -81,6 +97,7 @@ int main(void) {
   hex("trail", trail);
   for (u64 d = 0; d < 5; d++) h = h * 131 + catcher(OPAQUE(d));
   hex("landing", h);
+  hex("handler", through_handler(37));
   register u64 keep __asm__("x19") = OPAQUE(1234);
   u64 r = nested(OPAQUE(1));
   __asm__ volatile("" : "+r"(keep));

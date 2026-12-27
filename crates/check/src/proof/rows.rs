@@ -10,7 +10,7 @@ pub struct Row {
     pub owner: u64,
     // of a handler, its landing pad; of a row of a rule's block, where that is
     pub address: u64,
-    // what the C statement names and assigns, but for what it saves wrong, and what the Arm instruction reads and writes
+    // The C operands and destinations, followed by the Arm operands and destinations.
     pub names: u128,
     pub sets: u128,
     pub reads: u128,
@@ -21,17 +21,16 @@ pub struct Row {
     pub spoil: u128,
     // a call's arguments passed from locals, and where its direct result goes; to_local of a landing pad: the registers the
     // unwinder gives back as they were at the call, which the locals still hold
+    // BANK bits of direct copy an immutable entry slot into a restored local.
     pub direct: u128,
     pub to_local: u128,
     pub to_slot: u128,
-    // certificate: locals and Ctx slots that hold the Arm value or that of an unset register, slots that do if they did at
-    // entry, and slots nothing has stored to since then
+    // certificate: locals and Ctx slots that hold the Arm value, slots that do if they did at entry, and slots nothing has
+    // stored to since then
     pub local: u128,
     pub slot: u128,
     pub kept: u128,
     pub old: u128,
-    // registers a call leaves unset that are read all the same
-    pub unset: u128,
     // the pointer into the frame it goes by, and the one it makes: a register's bit and, from PLACE on, a place, which is the
     // bytes from sp at the entry plus TOP
     pub base: u64,
@@ -66,10 +65,8 @@ pub struct Contract {
     pub ret: u128,
     // registers it leaves as it found them
     pub keeps: u128,
-    // registers that nothing has set where it is entered and that it reads all the same, but for BANK
-    pub unset: u128,
-    // registers of BANK that it reads though its caller gives them no meaning
-    pub undef: u64,
+    // slots that are right when it returns, whatever they held when it was entered
+    pub fresh: u128,
     // registers of BANK it saves
     pub saves: u64,
     // 1 if it is entered with the frame of who jumps to it
@@ -110,12 +107,14 @@ pub const HANDLER: u64 = 5;
 pub const SAVED: u128 = 0xff00_bff8_0000;
 // x19-x28 and the low halves of v8-v15, which stay in the locals of the function that set them
 pub const BANK: u128 = 0xff00_1ff8_0000;
-// x0-x8, v0-v7, x29, x30 and sp: what AAPCS64 defines for a function called through a pointer, but for BANK
-pub const ARGUMENTS: u128 = 0xff_0000_00ff_e000_01ff;
-// x0, x1, v0-v3, x29 and sp: what its caller may read from Ctx afterwards
-pub const RESULTS: u128 = 0xf_0000_000f_a000_0003;
-// RESULTS, and the other argument registers: AAPCS64 leaves them unset after a call, and a caller may pass on what is in them
-pub const PASSED: u128 = 0xff_0000_00ff_a000_01ff;
+// the low halves of x0-x7
+pub const HALVES: u128 = 0xff << 118;
+// The inputs and outputs shared by all indirect targets.
+pub const ARGUMENTS: u128 = HALVES | 0xffff_00ff_ffff_00ff_e007_ffff;
+pub const PASSED: u128 = 3 << 118 | 0xf_0000_000f_a000_0003;
+pub const RESUMED: u128 = HALVES | 0xffff_00ff_ffff_00ff_a007_ffff;
+// what a call may change and Ctx carries: x0-x18, x30, HALVES and v0-v31 but for BANK
+pub const SCRATCH: u128 = HALVES | 0xffff_ffff_ffff_00ff_4007_ffff;
 // what an activation's setjmp calls saved, which stays with it
 pub const FRAME: u128 = 0b11 << 126;
 
@@ -138,14 +137,13 @@ macro_rules! within {
 }
 
 macro_rules! follows {
-    ($r:ident, $own:ident, $next:ident, $local:expr, $slot:expr, $kept:expr, $old:expr) => {{
-        let idle = idle!($next, $own);
+    ($r:ident, $next:ident, $local:expr, $slot:expr, $kept:expr, $old:expr) => {
         ($next.owner == $r.owner)
-            & within!($next.local, $local | idle)
-            & within!($next.slot, $slot | idle)
+            & within!($next.local, $local)
+            & within!($next.slot, $slot)
             & within!($next.kept, $kept)
             & within!($next.old, $old)
-    }};
+    };
 }
 
 macro_rules! first {
@@ -229,18 +227,9 @@ macro_rules! leads {
 
 // whether r's landing pads read only what the locals hold
 macro_rules! handled {
-    ($r:ident, $own:ident, $other:ident, $local:expr) => {
+    ($r:ident, $other:ident, $local:expr) => {
         ($r.other == 0)
-            | ($other.kind == HANDLER)
-                & ($other.owner == $r.owner)
-                & within!($other.local, $local | idle!($other, $own))
-    };
-}
-
-// The registers that are the caller's still and mean nothing to the function: neither local nor slot has to be right.
-macro_rules! idle {
-    ($r:ident, $c:ident) => {
-        first!($c.undef & $r.bank) as u128
+            | ($other.kind == HANDLER) & ($other.owner == $r.owner) & within!($other.local, $local)
     };
 }
 
@@ -252,13 +241,13 @@ macro_rules! moves {
 
 // What the locals hold during the step, and what the locals and slots hold after it.
 macro_rules! after {
-    ($r:ident, $own:ident, $loaded:ident, $local:ident, $slot:ident, $kept:ident, $old:ident) => {
+    ($r:ident, $loaded:ident, $local:ident, $slot:ident, $kept:ident, $old:ident) => {
         let $loaded = $r.local & !$r.load | $r.load & $r.slot;
-        let $local = $loaded & !$r.writes | $r.sets & !(moves!($r) as u128);
+        let $local = $loaded & !$r.writes | $r.sets & (!(moves!($r) as u128) | $r.direct);
         let stored = $r.store & $local;
         let lost = $r.writes | $r.store | $r.spoil;
         let $slot = $r.slot & !lost | stored;
-        let $kept = $r.kept & !lost | stored & !($own.undef as u128);
+        let $kept = $r.kept & !lost | stored;
         let $old = $r.old & !($r.store | $r.spoil);
     };
 }
@@ -375,76 +364,69 @@ macro_rules! frame {
 
 // Rejects unless every step of r finds and leaves what the certificate says, given the rows and contracts it refers to.
 macro_rules! row {
-    ($r:ident, $next:ident, $other:ident, $own:ident, $callee:ident) => {
-        {
-            frame!($r, $next, $other, $own, $callee);
-        }
-        after!($r, $own, loaded, local, slot, kept, old);
-        // what means nothing here may mean something to the callee
-        let passed = slot & !(($own.undef & !(first!($callee.undef))) as u128);
-        // what a function does not keep it leaves right in every slot of its `out`, whatever was there
-        let given = BANK & !$own.keeps;
-        let gives = BANK & !$callee.keeps;
-        need!(
-            ($own.kind <= 1)
-                & within!($r.names, loaded & $r.reads)
-                & within!($r.sets, $r.writes)
-                & ($r.kind <= HANDLER),
-            ($r.kind != FLOW)
-                | follows!($r, $own, $next, local, slot, kept, old)
-                    & follows!($r, $own, $other, local, slot, kept, old),
-            ($r.kind != CALL)
-                | handled!($r, $own, $other, local & ($callee.keeps | !BANK))
-                    & within!($callee.inn | $callee.args & !$r.direct, passed)
-                    & within!($callee.args & $r.direct, local)
-                    & within!($r.to_local | $r.to_slot, $callee.ret)
-                    & ($r.unset & (SAVED | FRAME | RESULTS) == 0)
-                    & (($callee.never == 1)
-                        | follows!(
-                            $r,
-                            $own,
-                            $next,
-                            local & ($callee.keeps | FRAME) | $r.to_local | $r.unset,
-                            (slot | gives) & $callee.out | $r.to_slot | $r.unset,
-                            (kept | gives) & $callee.out | $r.to_slot,
-                            0
-                        )),
-            ($r.kind != RET)
-                | ($own.never == 0)
-                    & within!(
-                        $own.out,
-                        (kept | old & $own.keeps & SAVED & !BANK) & !given | slot & given
-                    )
-                    & within!($own.ret, local & RESULTS),
-            ($r.kind != TAIL)
-                | within!($callee.inn, passed)
-                    & ($callee.args == 0)
-                    & ($own.ret == 0)
-                    & within!(
-                        $own.out,
-                        (kept & !given | (slot | gives) & given) & $callee.out
-                    )
-                    & (($own.never == 0) | ($callee.never == 1) | ($r.callee == 0)),
-            // what the unwinder or longjmp restored is in Ctx, and the other argument registers are unset
-            ($r.kind != HANDLER)
-                | within!($r.names, $r.local & (FRAME | SAVED & !BANK))
-                    & within!($r.to_local, BANK)
-                    & handled!($r, $own, $other, $r.local)
-                    & follows!(
+    ($r:ident, $next:ident, $other:ident, $own:ident, $callee:ident) => {{
+        frame!($r, $next, $other, $own, $callee);
+    }
+    after!($r, loaded, local, slot, kept, old);
+    need!(
+        ($own.kind <= 1)
+            & within!($r.names, loaded & $r.reads)
+            & within!($r.sets, $r.writes)
+            & ($r.kind <= HANDLER)
+            & (($r.direct & BANK == 0)
+                | ($own.part == 0)
+                    & within!($r.direct & BANK, moves!($r) as u128 & $own.inn & $r.sets)),
+        ($r.kind != FLOW)
+            | follows!($r, $next, local, slot, kept, old)
+                & follows!($r, $other, local, slot, kept, old),
+        ($r.kind != CALL)
+            | handled!($r, $other, local & ($callee.keeps | !BANK))
+                & within!($callee.inn | $callee.args & !$r.direct, slot)
+                & within!($callee.args & $r.direct, local)
+                & within!($r.to_local | $r.to_slot, $callee.ret)
+                & (($callee.never == 1)
+                    | follows!(
                         $r,
-                        $own,
                         $next,
-                        $r.local & (FRAME | $r.to_local),
-                        (PASSED | BANK) & !$r.to_local,
-                        (PASSED | BANK) & !$r.to_local,
+                        local & ($callee.keeps | FRAME) | $r.to_local,
+                        (slot | $callee.fresh) & $callee.out | $r.to_slot,
+                        (kept | $callee.fresh) & $callee.out | $r.to_slot,
                         0
-                    ),
-        );
-    };
+                    )),
+        ($r.kind != RET)
+            | ($own.never == 0)
+                & within!(
+                    $own.out,
+                    (kept | old & $own.keeps & SAVED & !BANK) & !$own.fresh | slot & $own.fresh
+                )
+                & within!($own.ret, local),
+        ($r.kind != TAIL)
+            | within!($callee.inn, slot)
+                & ($callee.args == 0)
+                & ($own.ret == 0)
+                & within!(
+                    $own.out,
+                    (kept & !$own.fresh | (slot | $callee.fresh) & $own.fresh) & $callee.out
+                )
+                & (($own.never == 0) | ($callee.never == 1) | ($r.callee == 0)),
+        // what the unwinder or longjmp restored is in Ctx
+        ($r.kind != HANDLER)
+            | within!($r.names, $r.local & (FRAME | SAVED & !BANK))
+                & within!($r.to_local, BANK)
+                & handled!($r, $other, $r.local)
+                & follows!(
+                    $r,
+                    $next,
+                    $r.local & (FRAME | $r.to_local),
+                    (RESUMED | BANK) & !$r.to_local,
+                    (RESUMED | BANK) & !$r.to_local,
+                    0
+                ),
+    );};
 }
 
 macro_rules! contract {
-    ($c:ident, $k:expr, $entry:ident) => {{
+    ($c:ident, $k:expr, $entry:ident, $pointer:ident) => {{
         let fresh = ($c.part == 0)
             & (second!($entry.bank) == 0)
             & (($entry.a == 0) | ($entry.a == ENTRY))
@@ -452,20 +434,17 @@ macro_rules! contract {
             & (($entry.c == 0) | ($entry.c == ENTRY))
             & (($entry.d == 0) | ($entry.d == ENTRY));
         let body = ($entry.owner == $k)
-            & within!($entry.local, $c.args | idle!($entry, $c) | $c.unset)
-            & within!($entry.slot, $c.inn | idle!($entry, $c) | $c.unset)
-            & ($c.unset & (SAVED | FRAME | ARGUMENTS | $c.inn | $c.args) == 0)
-            & (($entry.a | $entry.b | $entry.c | $entry.d) & GPR & $c.unset as u64 == 0)
+            & within!($entry.local, $c.args)
+            & within!($entry.slot, $c.inn)
             & (($c.early == 1) & ($c.part == 0) | ($entry.old == 0))
-            & within!($c.undef, first!($c.keeps as u64))
             & (fresh | ($c.part == 1) & ($c.kind == 0));
         // whoever calls through the pointer goes by AAPCS64, and so does outside code
-        let plain = within!($c.inn, ARGUMENTS) & ($c.args == 0) & ($c.ret == 0);
+        let plain = within!($c.inn, $pointer.inn) & ($c.args == 0) & ($c.ret == 0);
         let pointed =
-            plain & within!(RESULTS, $c.out) & (($c.never == 1) | within!(SAVED, $c.keeps));
+            plain & within!($pointer.out, $c.out) & (($c.never == 1) | within!(SAVED, $c.keeps));
         let outside = plain
             & within!(SAVED & !BANK, $c.inn)
-            & within!($c.out, PASSED)
+            & within!($c.out, SCRATCH | SAVED & !BANK)
             & within!($c.keeps, SAVED)
             & ($c.part == 0);
         within!($c.out | $c.ret, !FRAME)
@@ -483,18 +462,19 @@ pub fn check(rows: &[Row], contracts: &[Contract]) -> bool {
         return false;
     }
     let r = rows[0];
-    let c = contracts[0];
+    let pointer = contracts[0];
     if !((r.owner == 0)
-        & (c.kind == 2)
-        & (c.never == 0)
-        & (c.early == 0)
-        & (c.inn == ARGUMENTS)
-        & (c.out == PASSED)
-        & (c.args == 0)
-        & (c.ret == 0)
-        & (c.keeps == SAVED)
-        & (c.part == 0)
-        & (c.quiet == 0))
+        & (pointer.kind == 2)
+        & (pointer.never == 0)
+        & (pointer.early == 0)
+        & within!(ARGUMENTS, pointer.inn)
+        & (within!(PASSED, pointer.out) & within!(pointer.out, SCRATCH | SAVED & !BANK))
+        & (pointer.args == 0)
+        & (pointer.ret == 0)
+        & (pointer.keeps == SAVED)
+        & (pointer.fresh == 0)
+        & (pointer.part == 0)
+        & (pointer.quiet == 0))
     {
         return false;
     }
@@ -505,7 +485,7 @@ pub fn check(rows: &[Row], contracts: &[Contract]) -> bool {
             return false;
         }
         let entry = rows[c.entry as usize];
-        if !contract!(c, k as u64, entry) {
+        if !contract!(c, k as u64, entry, pointer) {
             return false;
         }
         k += 1;

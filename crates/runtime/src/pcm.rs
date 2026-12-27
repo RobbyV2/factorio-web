@@ -214,10 +214,12 @@ impl Input {
     }
 }
 
+crate::switches! { DECODED = "decoded-sounds" }
+
 #[unsafe(export_name = "wrap_DecodeWholeFile")]
 extern "C" fn decode_whole_file(c: &mut Ctx, real: Real) {
-    let (Some(input), Some(alloc), Some(free)) = (Input::find(c), ALLOC.find(), SDL_FREE.find())
-    else {
+    let input = Input::find(c).filter(|_| DECODED.on());
+    let (Some(input), Some(alloc), Some(free)) = (input, ALLOC.find(), SDL_FREE.find()) else {
         return real(c);
     };
     let n = unsafe { web_sample(input.source, input.length, core::ptr::null_mut(), 0) } as u64;

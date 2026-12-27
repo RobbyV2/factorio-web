@@ -1,11 +1,12 @@
 // The table of a function that saves x19, calls itself and restores it, and tables that are wrong in one thing.
 use check::proof::rows::{
-    CALL, Contract, ENTRY, FLOW, HANDLER, LOCALS, PAIR, PLACE, RET, Row, SAVED, TAIL, TOP, TRAP,
-    check,
+    ARGUMENTS, CALL, Contract, ENTRY, FLOW, HANDLER, LOCALS, PAIR, PASSED, PLACE, RET, Row, SAVED,
+    TAIL, TOP, TRAP, check,
 };
 
 const X19: u64 = 1 << 19;
 const X20: u64 = 1 << 20;
+const X1: u128 = 1 << 1;
 const X10: u128 = 1 << 10;
 const HOME: u64 = TOP - 16;
 
@@ -34,7 +35,6 @@ const BLANK: Row = Row {
     slot: 0,
     kept: 0,
     old: 0,
-    unset: 0,
     base: 0,
     made: 0,
     low: 0,
@@ -53,13 +53,12 @@ fn function() -> (Vec<Row>, Vec<Contract>) {
         kind: 2,
         never: 0,
         early: 0,
-        inn: check::proof::rows::ARGUMENTS,
-        out: check::proof::rows::PASSED,
+        inn: ARGUMENTS,
+        out: PASSED,
         args: 0,
         ret: 0,
         keeps: SAVED,
-        unset: 0,
-        undef: 0,
+        fresh: 0,
         saves: 0,
         part: 0,
         lands: 0,
@@ -86,8 +85,8 @@ fn function() -> (Vec<Row>, Vec<Contract>) {
     let own = Contract {
         entry: 1,
         kind: 0,
-        inn: 0,
         out: 0,
+        inn: 0,
         saves: X19,
         x19: HOME,
         ..outside
@@ -194,7 +193,7 @@ fn follows_saves() {
     let (rows, contracts) = function();
     assert!(check(&rows, &contracts));
     type Edit = fn(&mut [Row], &mut [Contract]);
-    let wrong: [(&str, Edit); 32] = [
+    let wrong: [(&str, Edit); 28] = [
         ("a store over the save", |r, _| r[5].low -= 1),
         ("a restore from beside the save", |r, _| {
             (r[8].low, r[8].high) = (HOME + 8, HOME + 8);
@@ -245,12 +244,6 @@ fn follows_saves() {
         }),
         ("a store above the entry's sp", |r, _| r[5].high = TOP + 8),
         (
-            "registers of the caller's without meaning that it changes",
-            |_, c| {
-                (c[1].undef, c[1].keeps) = (X20, SAVED & !u128::from(X20));
-            },
-        ),
-        (
             "a landing pad with a register the function has changed",
             |r, _| {
                 r[11].bank |= X19;
@@ -270,15 +263,8 @@ fn follows_saves() {
         ("a register that is not set and not named", |r, _| {
             (r[2].names, r[2].reads) = (X10, X10);
         }),
-        ("an argument named as unset", |_, c| c[1].unset = 1),
-        ("a register of the caller's named as unset", |_, c| {
-            c[1].unset = X19.into();
-        }),
-        ("a result named as unset after a call", |r, _| {
-            (r[7].unset, r[8].local) = (1, 1);
-        }),
-        ("a saved register named as unset after a call", |r, _| {
-            r[7].unset = 1 << 29;
+        ("a slot right on return that nothing stores to", |_, c| {
+            (c[1].out, c[1].fresh) = (X1, X1);
         }),
     ];
     for (what, edit) in wrong {
@@ -288,19 +274,77 @@ fn follows_saves() {
     }
 }
 
-// Registers that nothing has set are read as such only where the table names them.
 #[test]
-fn follows_unset_registers() {
+fn checks_entry_copies() {
     let (mut rows, mut contracts) = function();
-    contracts[1].unset = X10;
-    for r in &mut rows[1..3] {
-        r.local = X10;
-    }
-    (rows[2].names, rows[2].reads) = (X10, X10);
+    let x = u128::from(X19);
+    contracts[1].inn = x;
+    rows[6].sets = x;
+    rows[7].local = x;
+    rows[7].store = x;
+    rows[8].sets = x;
+    rows[8].direct = x;
+    rows[9].local = x;
     assert!(check(&rows, &contracts));
-    (rows[7].unset, rows[8].local) = (X10, X10);
-    (rows[8].names, rows[8].reads) = (X10, X10);
-    assert!(check(&rows, &contracts));
-    rows[7].unset = 0;
+    rows[8].direct = 0;
     assert!(!check(&rows, &contracts));
+    rows[8].direct = x;
+    contracts[1].inn = 0;
+    assert!(!check(&rows, &contracts));
+    contracts[1].inn = x;
+    rows[7].kind = FLOW;
+    rows[7].other = rows[7].next;
+    assert!(check(&rows, &contracts));
+    contracts[1].part = 1;
+    assert!(!check(&rows, &contracts));
+    contracts[1].part = 0;
+    rows[6].direct = x;
+    assert!(!check(&rows, &contracts));
+}
+
+// A register read after a pointer call must be available along both sides of the call.
+#[test]
+fn pointer_result() {
+    let (mut rows, mut contracts) = function();
+    let mask = X1 | 7 << 32;
+    let input = ARGUMENTS & !mask;
+    rows.truncate(1);
+    let at = Row {
+        base: ENTRY,
+        a: ENTRY,
+        bank: LOCALS,
+        ..BLANK
+    };
+    rows.extend([
+        Row {
+            kind: CALL,
+            next: 2,
+            high: TOP,
+            sets: mask,
+            writes: mask,
+            store: mask,
+            slot: input,
+            ..at
+        },
+        Row {
+            kind: RET,
+            reads: mask,
+            names: mask,
+            load: mask,
+            slot: mask,
+            ..at
+        },
+    ]);
+    contracts[1] = Contract {
+        entry: 1,
+        kind: 0,
+        inn: input,
+        out: 0,
+        ..contracts[0]
+    };
+    assert!(check(&rows, &contracts));
+    for bit in [X1, 1 << 32, 1 << 33, 1 << 34] {
+        rows[1].store = mask ^ bit;
+        assert!(!check(&rows, &contracts));
+    }
 }

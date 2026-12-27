@@ -85,6 +85,13 @@ pub(crate) fn is(at: u64, class: &Sym) -> bool {
     at.is_multiple_of(8) && mapped(at, 8) && class.find().is_some_and(|v| rd::<u64>(at) == v + 16)
 }
 
+switches! {
+    SAMPLES = "packed-sound-samples",
+    ATLASES = "atlases-saved-on-webgl2",
+    ONE_CHECK = "one-error-check-for-all-sprites",
+    SCENES = "menu-scenes-first",
+}
+
 fn code(f: &Sym) -> impl Iterator<Item = (u64, u32)> {
     let start = f.find();
     (0..4096)
@@ -321,7 +328,7 @@ extern "C" fn create_sample(c: &mut Ctx, real: Real) {
     if try_call(c, guest_fn(real), &[]).is_none() || out == 0 {
         return;
     }
-    if !known_sound_layout() {
+    if !SAMPLES.on() || !known_sound_layout() {
         return;
     }
     let sample = rd::<u64>(out);
@@ -357,7 +364,7 @@ extern "C" fn create_sample(c: &mut Ctx, real: Real) {
 // WebGL2 cannot read compressed atlases back, so gl.rs keeps the uploads until they are saved.
 #[unsafe(export_name = "wrap__ZN12AtlasBuilder39tryLoadSpritesWithFallbackToMinimalModeEb")]
 extern "C" fn load_sprites(c: &mut Ctx, real: Real) {
-    if !crate::start::webgpu() && c.x[1] & 1 == 0 {
+    if ATLASES.on() && !crate::start::webgpu() && c.x[1] & 1 == 0 {
         crate::gl::save_atlases(true);
     }
     real(c)
@@ -375,7 +382,7 @@ extern "C" fn check_errors(c: &mut Ctx, real: Real) {
 
 #[unsafe(export_name = "wrap__ZN12AtlasBuilder11loadSpritesEv")]
 extern "C" fn load_unchecked(c: &mut Ctx, real: Real) {
-    CHECKS.store(false, Ordering::Relaxed);
+    CHECKS.store(!ONE_CHECK.on(), Ordering::Relaxed);
     let done = catch_call(c, guest_fn(real), &[]);
     CHECKS.store(true, Ordering::Relaxed);
     match done {
@@ -447,7 +454,8 @@ fn menu_scenes(selector: u64, advanced: bool) {
     let mut steps = code(&NEXT_SCENE)
         .filter(|&(_, i)| i & 0xffc0_0000 == 0xa9c0_0000)
         .map(|(_, i)| ((i << 10) as i32 >> 25) * 8);
-    if selector == 0
+    if !SCENES.on()
+        || selector == 0
         || !mapped(selector, 48)
         || steps.next() != Some(24)
         || steps.next() != Some(-32)

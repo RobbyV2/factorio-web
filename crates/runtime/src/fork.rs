@@ -21,7 +21,7 @@ unsafe extern "C" {
     fn fork_ask(state: usize, last: i32);
     fn dup(fd: i32) -> i32;
     #[cfg(target_arch = "wasm64")]
-    fn fork_spans(spans: *mut [u64; 2], room: usize, end: u64) -> usize;
+    fn fork_spans(free: *mut u64, words: usize);
     #[cfg(target_arch = "wasm64")]
     fn fork_disown();
     fn getpid() -> i32;
@@ -64,12 +64,13 @@ static JOB: Job = Job {
     data: UnsafeCell::new([0; CHUNK]),
 };
 
-const PIECES: usize = 1 << 15;
+// Two 32 KiB mimalloc slices per Wasm page, up to 16 GiB.
+const SLICES: usize = 1 << 19;
 #[repr(C, align(8))]
 struct Spans {
     taken: AtomicU32,
     count: AtomicU32,
-    list: UnsafeCell<[[u64; 2]; PIECES]>,
+    free: UnsafeCell<[u64; SLICES / 64]>,
 }
 unsafe impl Sync for Spans {}
 
@@ -78,15 +79,20 @@ impl Spans {
         Self {
             taken: AtomicU32::new(0),
             count: AtomicU32::new(0),
-            list: UnsafeCell::new([[0, 0]; PIECES]),
+            free: UnsafeCell::new([0; SLICES / 64]),
         }
     }
 
     fn choose(&self) {
         #[cfg(target_arch = "wasm64")]
         {
-            let end = (memory_pages() as u64) << 16;
-            let count = unsafe { fork_spans(self.list.get().cast(), PIECES, end) as u32 };
+            let pages = memory_pages();
+            let count = if room_for_copy(pages) {
+                unsafe { fork_spans(self.free.get().cast(), SLICES / 64) };
+                (pages * 2) as u32
+            } else {
+                u32::MAX
+            };
             self.count.store(count, Release);
             futex::wake(&self.count, u32::MAX);
         }
@@ -106,9 +112,9 @@ fn now() -> u64 {
     clock(1).unwrap_or(0) as u64
 }
 
-// wasm32's allocator has one lock, which the copy may find taken.
-#[unsafe(no_mangle)]
-extern "C" fn fork_fits() -> i32 {
+crate::switches! { BACKGROUND = "background-save" }
+
+fn room_for_copy(pages: usize) -> bool {
     static ROOM: AtomicU32 = AtomicU32::new(0);
     if ROOM.load(Relaxed) == 0 {
         ROOM.store(unsafe { fork_room() } as u32, Relaxed);
@@ -117,9 +123,27 @@ extern "C" fn fork_fits() -> i32 {
         0 => ROOM.load(Relaxed),
         limit => limit,
     };
-    let able =
-        cfg!(target_arch = "wasm64") && !REFUSED.load(Relaxed) && now() >= GONE.load(Relaxed);
-    (able && memory_pages() / 8 <= room as usize).into()
+    pages <= SLICES / 2 && pages.div_ceil(8) <= room as usize
+}
+
+fn discard_copy() {
+    unsafe { fork_end() };
+    GONE.store(now() + 5_000_000_000, Relaxed);
+    AHEAD.store(0, Relaxed);
+}
+
+// wasm32's allocator has one lock, which the copy may find taken.
+#[unsafe(no_mangle)]
+extern "C" fn fork_fits() -> i32 {
+    let fits = cfg!(target_arch = "wasm64")
+        && BACKGROUND.on()
+        && !REFUSED.load(Relaxed)
+        && now() >= GONE.load(Relaxed)
+        && room_for_copy(memory_pages());
+    if !fits && STATUS.load(Acquire) == NONE && AHEAD.load(Relaxed) != 0 {
+        discard_copy();
+    }
+    fits.into()
 }
 
 #[unsafe(no_mangle)]
@@ -230,7 +254,7 @@ pub(crate) fn fork(c: &mut Ctx) -> Result<i32, i32> {
     // before the child can end
     STATUS.store(RUNNING, Relaxed);
     if copy().is_err() {
-        AHEAD.store(0, Relaxed);
+        discard_copy();
         unsafe { real::close(BEGUN.with(|b| b.pipe[1])) };
         in_place(c, run);
     }
@@ -260,7 +284,7 @@ fn copy() -> Result<(), i32> {
     JOB.state.store(IDLE, Relaxed);
     LAST.taken.store(0, Relaxed);
     LAST.count.store(0, Relaxed);
-    EARLY.taken.store(PIECES as u32, Relaxed);
+    EARLY.taken.store(SLICES as u32, Relaxed);
     // No other thread may be inside these while the memory is copied.
     OPEN.with(|_| {
         NET.with(|_| {
@@ -356,13 +380,11 @@ fn serve() {
     if status != 0 {
         REFUSED.store(true, Relaxed);
     }
-    unsafe { fork_end() };
-    GONE.store(now() + 5_000_000_000, Relaxed);
+    discard_copy();
     open.push(BEGUN.with(|b| b.pipe[1]));
     for fd in open {
         unsafe { real::close(fd) };
     }
-    AHEAD.store(0, Relaxed);
     STATUS.store(status, Release);
     futex::wake(&STATUS, 1);
     let _ = start::raise(start::context(), start::SIGCHLD);

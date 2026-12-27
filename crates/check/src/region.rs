@@ -417,7 +417,7 @@ impl<'a> Block<'_, 'a> {
                     Some(m) => self.names |= m & !p.must,
                     None => ensure!(
                         self.temps.contains(&n)
-                            || matches!(n, "c" | "Ctx" | "BARRIER")
+                            || matches!(n, "c" | "Ctx" | "BARRIER" | "BORDER")
                             || (self.known)(n),
                         "unknown name {n}"
                     ),

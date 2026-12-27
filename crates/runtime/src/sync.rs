@@ -230,10 +230,12 @@ fn cond_wait(cv: u64, m: u64, d: Option<Deadline>) -> Result<(), i32> {
     m.lock(me, true).and(r)
 }
 
+crate::switches! { WAITERS = "no-wake-without-waiters" }
+
 fn cond_wake(cv: u64, n: u32) -> i32 {
     let cv = obj::<Condition>(cv);
     cv.seq.fetch_add(1, SeqCst);
-    if cv.waiters.load(SeqCst) != 0 {
+    if cv.waiters.load(SeqCst) != 0 || !WAITERS.on() {
         futex::wake(&cv.seq, n);
     }
     0

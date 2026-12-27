@@ -8,15 +8,23 @@ thread_local u64 finishing; // the manager; menu scenes update other maps beside
 
 void clear() {
   if (__builtin_expect(!finishing, 1)) return;
-  for (u64 at = MEM(U64, finishing, 40), end = MEM(U64, finishing, 48); at != end; at += 8)
-    if (MEM(U64, at, 0) == 1) MEM(U64, at, 0) = 0;
+  const u64 end = MEM(U64, finishing, 48);
+  u64 at = MEM(U64, finishing, 40);
+  finishing = 0; // No worker adds marks during finish.
+  while (at != end) {
+    const u64 length = MEM(U64, at, 0);
+    if (length - 1 < 8) {
+      MEM(U64, at, 0) = 0;
+      at += length * 8;
+    } else at += 8;
+  }
 }
 }
 
 extern "C" {
 void wrap__ZN19TurretTargetManager6finishEv(Ctx *c, Fn *game) {
   struct Finishing {
-    explicit Finishing(u64 manager) { finishing = manager; }
+    explicit Finishing(u64 manager) { clear(); finishing = manager; }
     ~Finishing() { finishing = 0; }
   } now(c->x[0]);
   game(c);

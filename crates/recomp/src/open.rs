@@ -285,10 +285,31 @@ impl Code {
     }
 }
 
+// A trap cannot transfer control to a Wasm exception handler.
+fn nonthrowing_leaf(body: &FunctionBody) -> Result<bool> {
+    use Operator::*;
+    for op in body.get_operators_reader()? {
+        match op? {
+            Throw { .. }
+            | ThrowRef
+            | Rethrow { .. }
+            | Call { .. }
+            | CallIndirect { .. }
+            | CallRef { .. }
+            | ReturnCall { .. }
+            | ReturnCallIndirect { .. }
+            | ReturnCallRef { .. } => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+
 fn lower(
     v: &mut FuncValidator<ValidatorResources>,
     body: &FunctionBody,
     bytes: &[u8],
+    leaves: &BTreeSet<u32>,
 ) -> Result<Code> {
     use Operator::*;
     let mut reader = body.get_binary_reader();
@@ -386,6 +407,9 @@ fn lower(
                 c.row(Row::new(EXACT, base)).next = 0;
             }
             Throw { .. } | ThrowRef => c.row(Row::new(EXACT, base)).next = c.handler,
+            Call { function_index } if c.handler != 0 && leaves.contains(function_index) => {
+                c.row(Row::new(EXACT, base));
+            }
             Call { .. } | CallIndirect { .. } => c.row(Row::new(EXACT, base)).other = c.handler,
             LocalGet { local_index } => c.copy((*local_index).into(), h, h + 1),
             LocalSet { local_index } => c.copy(base, (*local_index).into(), base),
@@ -563,8 +587,12 @@ pub struct Open {
 pub fn check(bytes: &[u8], map: &str) -> Result<Vec<Open>> {
     let mut validator = Validator::new_with_features(FEATURES);
     let mut bodies = Vec::new();
+    let mut leaves = BTreeSet::new();
     for payload in Parser::new(0).parse_all(bytes) {
         if let ValidPayload::Func(function, body) = validator.payload(&payload?)? {
+            if nonthrowing_leaf(&body)? {
+                leaves.insert(function.index);
+            }
             bodies.push((function, body));
         }
     }
@@ -575,7 +603,7 @@ pub fn check(bytes: &[u8], map: &str) -> Result<Vec<Open>> {
         .zip(names)
         .map(|((function, body), (file, name))| {
             let mut v = function.into_validator(Default::default());
-            let code = lower(&mut v, &body, bytes).with_context(|| name.to_owned())?;
+            let code = lower(&mut v, &body, bytes, &leaves).with_context(|| name.to_owned())?;
             let made = code.rows.iter().zip(&code.offsets);
             let made = made.filter(|(row, _)| row.kind == ARITH);
             let open = made.map(|(row, &at)| Open {
@@ -799,6 +827,36 @@ mod tests {
         ] {
             assert_seen(true, body);
         }
+    }
+
+    #[test]
+    fn only_direct_nonthrowing_leaves_skip_the_handler() -> Result<()> {
+        let pad = " ".repeat(27);
+        let map = format!("{pad}CODE\n{pad}        a.c.o:(helper)\n{pad}        a.c.o:(f)\n");
+        for (helper, call, observed) in [
+            ("nop", "call $helper", false),
+            ("throw $tag", "call $helper", true),
+            ("call $import", "call $helper", true),
+            ("return_call $import", "call $helper", true),
+            ("nop", "call $import", true),
+            ("nop", "i32.const 0 call_indirect (type $void)", true),
+            ("(param v128)", "local.get $v call $helper", true),
+        ] {
+            let bytes = wat::parse_str(format!(
+                "(module (type $void (func)) (import \"env\" \"f\" (func $import))
+                   (memory 1) (table 1 funcref) (tag $tag) (func $helper {helper})
+                   (func (param $v v128)
+                     (block (try_table (catch_all 0)
+                       local.get $v local.get $v f64x2.add local.set $v
+                       local.get $v local.get $v f64x2.ne v128.any_true
+                       if {call} v128.const i64x2 0 0 local.set $v end))
+                     i32.const 0 local.get $v v128.store))"
+            ))?;
+            let open = check(&bytes, &map)?;
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].seen.is_some(), observed, "{helper}: {call}");
+        }
+        Ok(())
     }
 
     #[test]

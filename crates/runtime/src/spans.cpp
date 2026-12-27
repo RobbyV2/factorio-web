@@ -15,41 +15,30 @@ extern "C" {
 mi_page_t* mi_arena_page_at_slice(mi_arena_t* arena, size_t slice);
 }
 
-extern "C" size_t fork_spans(uint64_t (*out)[2], size_t room, uint64_t end) {
-  constexpr uint64_t step = 4 << 20;
-  size_t n = 0;
-  auto copy = [&](uint64_t from, uint64_t to) {
-    for (; from < to; from = out[n++][1]) {
-      if (n && out[n - 1][1] == from && out[n - 1][1] - out[n - 1][0] < step) from = out[--n][0];
-      out[n][0] = from;
-      out[n][1] = std::min(to, from + step);
-    }
-  };
-  uint64_t done = 0;
-  // Arenas lie in no particular order.
+extern "C" void fork_spans(uint64_t* free, size_t words) {
+  static_assert(MI_ARENA_SLICE_SIZE == 32768 && MI_BFIELD_BITS == 64);
+  memset(free, 0, words * sizeof(*free));
   mi_subproc_t* process = _mi_subproc_main();
-  mi_arena_t* arenas[MI_MAX_ARENAS];
-  size_t count = 0;
   for (size_t i = 0; i < std::min<size_t>(process->arena_count, MI_MAX_ARENAS); i++) {
     mi_arena_t* a = process->arenas[i];
+    if (!a) continue;
     size_t size = 0;
-    if (!a || !mi_arena_area(a, &size) || size != a->slice_count * MI_ARENA_SLICE_SIZE) continue;
-    if (mi_bbitmap_chunk_count(a->slices_free) != (a->slice_count + MI_BCHUNK_BITS - 1) / MI_BCHUNK_BITS) continue;
-    arenas[count++] = a;
-  }
-  auto start = [](mi_arena_t* a) { return uint64_t(uintptr_t(mi_arena_area(a, nullptr))); };
-  std::sort(arenas, arenas + count, [&](auto a, auto b) { return start(a) < start(b); });
-  for (size_t i = 0; i < count; i++) {
-    for (size_t slice = 0; slice < arenas[i]->slice_count; slice++) {
-      if (!mi_bbitmap_is_setN(arenas[i]->slices_free, slice, 1)) continue;
-      uint64_t at = start(arenas[i]) + slice * MI_ARENA_SLICE_SIZE;
-      if (n + 2 + (end - done) / step >= room) break;
-      copy(done, at);
-      done = at + MI_ARENA_SLICE_SIZE;
+    uintptr_t start = uintptr_t(mi_arena_area(a, &size));
+    if (!start || start % MI_ARENA_SLICE_SIZE || size != a->slice_count * MI_ARENA_SLICE_SIZE) continue;
+    size_t first = start / MI_ARENA_SLICE_SIZE;
+    if (first >= words * 64 || a->slice_count > words * 64 - first) continue;
+    size_t chunks = a->slice_count / MI_BCHUNK_BITS;
+    if (a->slice_count % MI_BCHUNK_BITS || mi_bbitmap_chunk_count(a->slices_free) != chunks) continue;
+    size_t word = first / 64, shift = first % 64;
+    for (size_t j = 0; j < chunks; j++) {
+      for (auto& field : a->slices_free->chunks[j].bfields) {
+        uint64_t bits = field.load(std::memory_order_acquire);
+        free[word] |= bits << shift;
+        if (shift) free[word + 1] |= bits >> (64 - shift);
+        word++;
+      }
     }
   }
-  copy(done, end);
-  return n;
 }
 
 // A free list copied while in use hands out live memory: the child leaves the old pages alone.

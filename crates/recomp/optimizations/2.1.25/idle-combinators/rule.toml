@@ -1,0 +1,15 @@
+replace = "idle.cpp"
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "fewer-instructions"]
+
+[functions]
+_ZN22ControlBehaviorManager6updateEj = "ec34553d6a95db2498c47b53c12171d73a2a7f36940d422c12e5d6c1f953c77b"
+_ZN32DeciderCombinatorControlBehavior6updateE7MapTickR20MultithreadingOutput = "c295f025473ae169d25c75dacbc60f9baa2a2fe856d8b78f773fa0b57acb635f"
+_ZThn24_N32DeciderCombinatorControlBehavior6updateE7MapTickR20MultithreadingOutput = "128ecab5e903ba5f4d14fe798cc39f84c95796d837c5b12a95beef6ad4b23261"
+_ZThn24_N35ArithmeticCombinatorControlBehavior6updateE7MapTickR20MultithreadingOutput = "9c863497ce9bc0ba4f3c883da26f1e1cb205071b69746d3d957d7829112ed8da"
+_ZN20ElectricEnergySource24extractEnergyIfAvailableEd = "cdcc5d6cc7130d8dc7f4e0ed2fd893897164104ecdf62a7a340cbb39279948fb"
+_ZN20MultithreadingOutput6finishEm = "706364fa1cd29d169290601972cc171697f2dd5fabfcf6a9f82ea10baa506e4d"
+__aarch64_ldadd8_acq_rel = "7c7131ce6d62d6e0400028ae683bd9dc5c5ea3421af9d46daaf7cc4f62e98bd6"
+
+[[copy]]
+function = "_ZN22ControlBehaviorManager6updateEj"
+change = [{ old = "{u64 t_ = x8;", new = "if (!reuse(x8, x0, x1)) {u64 t_ = x8;", times = 2 }]

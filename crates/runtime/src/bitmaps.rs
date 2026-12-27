@@ -137,7 +137,12 @@ pub(crate) fn checked(name: &[u8]) -> Option<Vec<u8>> {
     (digest(&data) == sum).then_some(data)
 }
 
+crate::switches! { RECORDED = "recorded-sprites" }
+
 fn open() -> Option<BTreeMap<Vec<u8>, Source>> {
+    if !RECORDED.on() {
+        return None;
+    }
     let index = checked(variable(c"SPRITES").unwrap_or(FILE))?;
     let mut rest = &index[..];
     let mut sources = BTreeMap::new();

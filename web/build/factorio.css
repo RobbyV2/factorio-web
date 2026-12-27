@@ -1,0 +1,706 @@
+/*! Copyright (c) 2026 Factorio UI contributors. MIT license. */
+@font-face {
+  font-family: 'Titillium Web';
+  font-weight: 400;
+  font-display: swap;
+  src: url('./fonts/titillium-web-latin-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Titillium Web';
+  font-weight: 600;
+  font-display: swap;
+  src: url('./fonts/titillium-web-latin-600-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Titillium Web';
+  font-weight: 700;
+  font-display: swap;
+  src: url('./fonts/titillium-web-latin-700-normal.woff2') format('woff2');
+}
+
+:root {
+  --fui-font: 'Titillium Web', sans-serif;
+  --fui-frame: #2d2c2d;
+  --fui-panel: #3e3d3e;
+  --fui-deep: #1f1e1f;
+  --fui-text: #fff;
+  --fui-heading: #ffe6c0;
+  --fui-muted: #c3bdb5;
+  --fui-ink: #1c1c1c;
+  --fui-gray: #8f8f8f;
+  --fui-orange: #ff9f1c;
+  --fui-green: #5eb763;
+  --fui-red: #fe5a5a;
+  --fui-inset:
+    inset 0 1px #131110, inset 0 2px #000, inset 0 3px 4px #000a, inset 0 -1px #605e5c,
+    inset 0 0 3px 1px #0009;
+  --fui-raised:
+    inset 0 1px #c3c3c3, inset 0 2px #a1a1a1, inset 0 -1px #0a0a0a, inset 0 -2px #4f4f4f,
+    inset 0 0 2px 1px #0006;
+  --fui-pressed: inset 0 1px 1px #000d, inset 0 2px 4px #0008, inset 0 -1px #ffffff36;
+}
+
+.fui,
+.fui-window {
+  color: var(--fui-text);
+  font: 400 14px/1.43 var(--fui-font);
+}
+
+.fui :where(a:not([class]), summary) {
+  color: var(--fui-orange);
+  cursor: pointer;
+}
+
+:where(.fui, .fui-window) [hidden],
+:where([class^='fui-'], [class*=' fui-'])[hidden] {
+  display: none !important;
+}
+
+:where(.fui :focus-visible, [class^='fui-']:focus-visible, [class*=' fui-']:focus-visible) {
+  outline: 2px solid var(--fui-orange);
+  outline-offset: 2px;
+}
+
+.fui-window,
+.fui-bar,
+.fui-panel,
+.fui-body,
+.fui-deep,
+.fui-subheader,
+.fui-button,
+.fui-select,
+.fui-check,
+.fui-input,
+.fui-range,
+.fui-slot,
+.fui-progress {
+  box-sizing: border-box;
+}
+
+.fui-window {
+  min-width: 0;
+  padding: 4px 8px 8px;
+  border: 0;
+  background: var(--fui-frame);
+  box-shadow:
+    inset 0 1px #605e5c,
+    inset 0 2px #434140,
+    inset 0 -1px #000,
+    inset 0 -2px #131110,
+    inset 0 0 3px #160803,
+    0 1px 4px #000a;
+}
+
+dialog.fui-window {
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 24px);
+  overscroll-behavior: contain;
+}
+
+dialog.fui-window::backdrop {
+  background: #0008;
+}
+
+.fui-bar,
+.fui-actions,
+.fui-toolbar,
+.fui-subheader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fui-bar {
+  min-height: 28px;
+  gap: 12px;
+  padding-bottom: 4px;
+}
+
+.fui-title {
+  margin: 0;
+  color: var(--fui-heading);
+  font: 700 18px/24px var(--fui-font);
+}
+
+.fui-grip {
+  flex: 1 0 24px;
+  align-self: stretch;
+  background: repeating-linear-gradient(90deg, #272627 0 2px, #363536 2px 4px);
+  box-shadow:
+    inset 0 2px 3px #13080666,
+    inset 0 -1px 2px #1a1111aa;
+}
+
+.fui-panel,
+.fui-deep {
+  min-width: 0;
+  background: var(--fui-panel);
+  box-shadow: var(--fui-inset);
+}
+
+.fui-deep {
+  background: var(--fui-deep);
+}
+
+.fui-subheader {
+  min-height: 36px;
+  margin: 0;
+  padding: 3px 12px 1px;
+  gap: 10px;
+  background: #3a3734;
+  box-shadow:
+    inset 0 2px 3px -1px #0009,
+    inset 0 -1px #57534e,
+    0 1px #2b2927;
+  font: 700 16px/1.3 var(--fui-font);
+}
+
+.fui-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 12px;
+}
+
+.fui-actions {
+  margin-top: 8px;
+}
+
+.fui-toolbar {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.fui-button,
+.fui-check,
+.fui-select,
+.fui-tabs [role='tab'],
+.fui-slot {
+  appearance: none;
+  border: 0;
+  border-radius: 0;
+  cursor: pointer;
+  background-color: var(--fui-gray);
+  color: var(--fui-ink);
+  font: 700 14px/1.43 var(--fui-font);
+  box-shadow: var(--fui-raised);
+}
+
+.fui-button {
+  position: relative;
+  isolation: isolate;
+  display: inline-block;
+  min-width: 112px;
+  padding: 0 8px 2px;
+  vertical-align: middle;
+  font: 700 18px/30px var(--fui-font);
+  text-align: center;
+  text-decoration: none;
+  user-select: none;
+}
+
+.fui-actions > .fui-button:not(.fui-icon) {
+  flex: 0 1 112px;
+  min-width: min-content;
+}
+
+.fui-button.fui-icon {
+  display: inline-grid;
+  place-items: center;
+  min-width: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0 0 2px;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.fui-button.fui-confirm,
+.fui-button.fui-back {
+  background: none;
+  box-shadow: none;
+  padding-right: 20px;
+  text-align: right;
+}
+
+.fui-button.fui-back {
+  padding-inline: 20px 8px;
+  text-align: left;
+}
+
+.fui-button.fui-confirm::before,
+.fui-button.fui-back::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 50%, calc(100% - 8px) 100%, 0 100%);
+  background:
+    linear-gradient(63.435deg, transparent calc(100% - 11px), #0007 calc(100% - 7px)),
+    linear-gradient(116.565deg, transparent calc(100% - 11px), #000a calc(100% - 7px)),
+    var(--_face, var(--fui-gray));
+  box-shadow: var(--_bevel, var(--fui-raised));
+}
+
+.fui-back::before {
+  transform: scaleX(-1);
+}
+
+.fui-confirm {
+  --_face: var(--fui-green);
+  --_bevel:
+    inset 0 1px #86d18a, inset 0 2px #65b16a, inset 0 -1px #021903, inset 0 -2px #285e2c,
+    inset 0 0 2px 1px #002b0580;
+  --_disabled: #002700;
+}
+
+.fui-danger {
+  --_face: var(--fui-red);
+  --_bevel:
+    inset 0 1px #fb7e7e, inset 0 2px #fa5e5e, inset 0 -1px #090909, inset 0 -2px #912828,
+    inset 0 0 2px 1px #75000088;
+  --_disabled: #440000;
+}
+
+:where(.fui-button, .fui-slot).fui-action,
+:is(.fui-button, .fui-check, .fui-select, .fui-slot, .fui-tabs [role='tab']):hover:not(:disabled),
+.fui-button[aria-pressed='true'],
+.fui-slot[aria-pressed='true'] {
+  --_face: var(--fui-orange);
+  --_bevel:
+    inset 0 1px #ffda91, inset 0 2px #ffb63a, inset 0 -1px #2b1300, inset 0 -2px #a65300,
+    inset 0 0 2px 1px #ad550099;
+}
+
+.fui-button.fui-action:hover:not(:disabled) {
+  --_face: #ffc35c;
+}
+
+:is(.fui-button, .fui-check, .fui-select, .fui-slot, .fui-tabs [role='tab']):active:not(:disabled) {
+  --_face: #e9860c;
+  --_bevel: var(--fui-pressed);
+}
+
+.fui-button:active:not(:disabled) {
+  padding-block: 1px;
+}
+
+:is(.fui-button, .fui-check, .fui-select, .fui-slot, .fui-tabs [role='tab']):disabled {
+  --_face: var(--_disabled, #383738);
+  --_bevel: var(--fui-pressed);
+  color: #808080;
+  cursor: default;
+  opacity: 1;
+}
+
+.fui-button:not(.fui-confirm, .fui-back),
+.fui-check,
+.fui-select,
+.fui-slot,
+.fui-tabs [role='tab'] {
+  background-color: var(--_face, var(--fui-gray));
+  box-shadow: var(--_bevel, var(--fui-raised));
+}
+
+.fui-field {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.fui-input,
+.fui-select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 12px 5px;
+  border: 0;
+  border-radius: 0;
+  color-scheme: light;
+}
+
+.fui-input {
+  color: var(--fui-ink);
+  font: 400 14px/20px var(--fui-font);
+  background: #c8c8c8;
+  box-shadow:
+    inset 0 1px 2px 1px #0009,
+    0 1px #666;
+  caret-color: #000;
+}
+
+textarea.fui-input {
+  resize: vertical;
+}
+
+.fui-input::placeholder {
+  color: #525252;
+  opacity: 1;
+}
+.fui-input:hover:enabled:not(:read-only) {
+  background: #ddd;
+}
+.fui-input:focus {
+  background: #f3f3f3;
+}
+.fui-input:read-only {
+  background: #a8a8a8;
+}
+.fui-input:disabled {
+  background: #545354;
+  color: #ccc;
+  opacity: 1;
+}
+:is(.fui-input, .fui-select):is([aria-invalid='true'], :user-invalid) {
+  outline: 2px solid var(--fui-red);
+}
+
+.fui-select {
+  padding-right: 32px;
+  background-image:
+    linear-gradient(45deg, transparent 49%, currentColor 50%),
+    linear-gradient(-45deg, transparent 49%, currentColor 50%);
+  background-position:
+    right 17px center,
+    right 12px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.fui-select option {
+  background: var(--fui-gray);
+  color: var(--fui-ink);
+}
+
+.fui-check {
+  display: inline-grid;
+  place-content: center;
+  vertical-align: middle;
+  width: 20px;
+  height: 20px;
+  margin: 0 4px 0 0;
+}
+
+.fui-check::before {
+  content: '';
+}
+.fui-check[type='radio'],
+.fui-check[type='radio']::before {
+  border-radius: 50%;
+}
+
+.fui-check[type='radio']:checked::before {
+  width: 10px;
+  height: 10px;
+  transform: translateY(-1px);
+  background: currentColor;
+}
+
+.fui-check[type='checkbox']:checked::before {
+  box-sizing: content-box;
+  width: 5px;
+  height: 10px;
+  margin-top: -4px;
+  border: solid;
+  border-width: 0 3px 3px 0;
+  transform: rotate(45deg);
+}
+
+.fui-check[type='checkbox']:indeterminate::before {
+  width: 10px;
+  height: 3px;
+  margin: 0;
+  background: currentColor;
+  border: 0;
+  transform: none;
+}
+
+.fui-range {
+  --_thumb: var(--fui-gray);
+  appearance: none;
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  margin: 0;
+  cursor: pointer;
+  background: linear-gradient(#070707, #262526 40% 86%, #696769 86%) center / 100% 8px no-repeat;
+}
+
+.fui-range:is(:hover, :focus-visible) {
+  --_thumb: var(--fui-orange);
+}
+.fui-range:active {
+  --_thumb: #e9860c;
+}
+.fui-range:disabled {
+  --_thumb: #494849;
+  cursor: default;
+  opacity: 0.65;
+}
+
+.fui-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 24px;
+  background: var(--_thumb);
+  box-shadow: var(--fui-raised);
+}
+
+.fui-range::-moz-range-thumb {
+  width: 16px;
+  height: 24px;
+  border: 0;
+  border-radius: 0;
+  background: var(--_thumb);
+  box-shadow: var(--fui-raised);
+}
+
+.fui-progress {
+  --_fill: var(--fui-orange);
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 12px;
+  border: 0;
+  background: var(--fui-deep);
+  box-shadow: var(--fui-inset);
+}
+
+.fui-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.fui-progress::-webkit-progress-value {
+  background: var(--_fill);
+  box-shadow:
+    inset 0 1px #ffffff70,
+    inset 0 -2px #0004;
+}
+
+.fui-progress::-moz-progress-bar {
+  background: var(--_fill);
+  box-shadow:
+    inset 0 1px #ffffff70,
+    inset 0 -2px #0004;
+}
+
+.fui-progress:indeterminate {
+  background-image: repeating-linear-gradient(120deg, var(--_fill) 0 8px, transparent 8px 16px);
+  background-size: 18.48px 100%;
+}
+
+.fui-progress:indeterminate::-moz-progress-bar {
+  background: transparent;
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fui-progress:indeterminate {
+    animation: fui-progress 750ms linear infinite;
+  }
+}
+
+@keyframes fui-progress {
+  to {
+    background-position: 18.48px 0;
+  }
+}
+
+.fui-lamp {
+  display: inline-block;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  vertical-align: middle;
+  background:
+    radial-gradient(circle at 35% 30%, #fffb 0 1px, transparent 4px), var(--_fill, #57534e);
+  box-shadow:
+    0 0 0 1px #000d,
+    0 0 6px color-mix(in srgb, var(--_fill, transparent) 40%, transparent);
+}
+
+.fui-notice {
+  padding: 10px 14px;
+  background: var(--fui-deep);
+  box-shadow:
+    inset 3px 0 var(--_fill, var(--fui-orange)),
+    var(--fui-inset);
+}
+
+.fui-ok {
+  --_fill: var(--fui-green);
+}
+.fui-warn {
+  --_fill: var(--fui-orange);
+}
+.fui-error {
+  --_fill: var(--fui-red);
+}
+
+.fui-tabs [role='tablist'] {
+  display: flex;
+  overflow-x: auto;
+  background: var(--fui-deep);
+}
+
+.fui-tabs [role='tab'] {
+  flex: 0 0 auto;
+  min-width: 84px;
+  min-height: 36px;
+  padding: 0 8px 2px;
+  border-radius: 4px 4px 0 0;
+  white-space: nowrap;
+}
+
+.fui-tabs [role='tab'][aria-selected='true'] {
+  background: var(--fui-panel);
+  color: var(--fui-heading);
+  box-shadow:
+    inset 0 1px #696666,
+    inset 1px 0 #514e4e,
+    inset -2px 0 #262526;
+}
+
+.fui-tabs [role='tabpanel'] {
+  margin: 0;
+  padding: 12px;
+  background: var(--fui-panel);
+}
+
+.fui-tabs :focus-visible,
+.fui-slot:focus-visible {
+  outline-offset: -3px;
+}
+.fui-tabs [role='tabpanel'][hidden] {
+  display: none;
+}
+
+.fui-inventory {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, var(--fui-slot-size, 40px));
+  gap: 1px;
+  max-width: 100%;
+}
+
+.fui-slot {
+  --_face: #676567;
+  --_bevel: inset 0 1px 2px #000e, inset 0 -1px #9998, inset -1px 0 #fff2;
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: var(--fui-slot-size, 40px);
+  height: var(--fui-slot-size, 40px);
+  padding: 4px;
+}
+
+.fui-slot > :is(img, svg) {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+.fui-count {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  color: white;
+  font: 700 14px/1 var(--fui-font);
+  font-variant-numeric: tabular-nums;
+  text-shadow:
+    0 1px 2px #000,
+    1px 0 1px #000,
+    -1px 0 1px #000;
+}
+
+.fui-slot:disabled > * {
+  opacity: 0.5;
+}
+
+.fui-table {
+  width: 100%;
+  text-align: left;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+  background: var(--fui-deep);
+  box-shadow: var(--fui-inset);
+}
+
+.fui-table :is(td, th) {
+  padding: 6px 10px;
+}
+.fui-table th {
+  color: var(--fui-heading);
+  font-weight: 700;
+}
+.fui-table thead {
+  background: var(--fui-frame);
+  box-shadow: inset 0 1px #605e5c;
+}
+.fui-table tbody tr:nth-child(even) {
+  background: #ffffff0a;
+}
+.fui-table tbody tr:is(:hover, :focus-within) {
+  background: #ffa21f20;
+}
+
+.fui-scroll {
+  min-width: 0;
+  overflow: auto;
+  scrollbar-color: var(--fui-gray) var(--fui-deep);
+  scrollbar-width: thin;
+}
+
+.fui-tip {
+  position: relative;
+  display: inline-block;
+}
+
+.fui-tip [role='tooltip'] {
+  position: absolute;
+  z-index: 1;
+  left: 0;
+  bottom: 100%;
+  width: max-content;
+  max-width: min(18rem, 72vw);
+  visibility: hidden;
+  padding: 6px 10px;
+  color: var(--fui-text);
+  background: var(--fui-deep);
+  box-shadow:
+    0 0 0 1px #888,
+    0 3px 6px #000b;
+}
+
+.fui-tip:is(:hover, :focus-within) [role='tooltip'] {
+  visibility: visible;
+}
+
+@media (forced-colors: active) {
+  .fui-button,
+  .fui-slot,
+  .fui-tabs [role='tab'],
+  .fui-input,
+  .fui-window,
+  .fui-panel {
+    border: 1px solid ButtonText;
+  }
+
+  .fui-check,
+  .fui-select,
+  .fui-progress,
+  .fui-range {
+    appearance: auto;
+  }
+  .fui-button::before,
+  .fui-check::before {
+    display: none;
+  }
+  .fui-tabs [aria-selected='true'],
+  .fui-button[aria-pressed='true'],
+  .fui-slot[aria-pressed='true'] {
+    border-bottom: 3px solid Highlight;
+  }
+}

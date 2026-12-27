@@ -18,12 +18,17 @@ __asm__(".type adjust, %function\nadjust:\n add x0, x0, #5\n b body\n.size adjus
 const Method _ZTV1A[] = {0, 0, left, adjust, direct};
 const Method _ZTV1B[] = {0, 0, right, other, direct};
 
+__attribute__((noinline)) static u64 twice(const Method *a, const Method *b, u64 x) {
+  return a[1](x) * 3 + b[1](x);
+}
+
 int main(void) {
   for (u64 i = 0; i < 4; i++) {
     const Method *vptr = ((OPAQUE(i) & 1) ? _ZTV1A : _ZTV1B) + 2;
     hex("unique", vptr[1](i));
     hex("ambiguous", vptr[0](i));
     hex("direct", direct(i) + vptr[2](i));
+    hex("twice", twice(vptr, ((OPAQUE(i) & 1) ? _ZTV1B : _ZTV1A) + 2, i));
   }
   return 0;
 }

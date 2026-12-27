@@ -1,6 +1,6 @@
 tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "tested-in-multiplayer", "game-update", "fewer-instructions"]
 [functions]
-_ZN13TransportLine11tryToInsertE12ItemToInsert24FixedPointNumberTemplateIiLj8ELb0EES2_b = "d84f9a36f3607da924e914e1786539d9a67a1c2a1291867cf1a139ced6f07db2"
+_ZN13TransportLine11tryToInsertE12ItemToInsert24FixedPointNumberTemplateIiLj8ELb0EES2_b = "88434a1fc07d0d6fc9d730a356f64c123f098aaea7522cfb6b5bf31fbe5c7b5e"
 
 [[edit]]
 at = 0x140

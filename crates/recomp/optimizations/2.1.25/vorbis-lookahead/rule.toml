@@ -1,0 +1,6 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "sound", "loading", "skips-work"]
+replace = "window.cpp"
+
+[functions]
+decode_packed_entry_number = "c8d5264e2d56633c955b8e3e12c9031acdaf5978aac064039927aac856bf301d"
+oggpack_look = "5e513f5a32dee279ab1eae6be6abbd4fe754d0aa10a980fc7b777c925b8591d8"

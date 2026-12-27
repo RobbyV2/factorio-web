@@ -1,0 +1,8 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "fewer-instructions", "skips-work"]
+[functions]
+_ZN13SpacePlatform6updateEv = "246d4c750dde5e92ca9832e9b305b85cab600dfef5861618ea2eb66544b14e52"
+
+[[edit]]
+at = 0x2a9c
+before = true
+insert = "move.h"

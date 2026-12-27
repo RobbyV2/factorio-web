@@ -1,0 +1,10 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "safe-relaxed", "differs-in-unused-memory"]
+[functions]
+_ZN7Surface6updateEv = "331f4b0cb0187f2e366525fb5862498dce377b9af9d28eb296447a50badf30e8"
+_ZN5Chunk25activateChunkForPollutionEv = "c5b8b93a27a44b596cb36f6953c965808ec64febb51318989c0e62b7efcb4f96"
+
+[[edit]]
+function = "_ZN7Surface6updateEv"
+at = 0x2d1c
+before = true
+insert = "diffuse.h"

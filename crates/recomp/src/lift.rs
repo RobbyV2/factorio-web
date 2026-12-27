@@ -71,11 +71,16 @@ pub struct Stats {
     // 8-byte loads of shared_ptr counts and guards, made as wide as the writes they read
     pub narrowed: usize,
     pub specialized: usize,
+    pub inlined_pairs: usize,
+    pub input_pairs: usize,
     // by a constant, written back from a multiplication
     pub divisions: usize,
     pub optimizations: Report,
-    // the digest of all it wrote, which names a translation
+    // Digests of the output and of the common C with the rule sources.
     pub text: String,
+    pub base: Option<String>,
+    pub rule_sources: String,
+    sources: BTreeMap<String, String>,
     pub c_bytes: usize,
     pub files: usize,
     pub hooks: usize,
@@ -106,6 +111,10 @@ impl fmt::Display for Stats {
         writeln!(f, "functions      {}", self.functions)?;
         writeln!(f, "optimizations  {}", self.optimizations)?;
         writeln!(f, "text           {}", self.text)?;
+        if let Some(base) = &self.base {
+            writeln!(f, "base           {base}")?;
+        }
+        writeln!(f, "rule-sources   {}", self.rule_sources)?;
         writeln!(
             f,
             "instructions   {} of {} ({:.3}%)",
@@ -137,6 +146,11 @@ impl fmt::Display for Stats {
                 "profile        {} samples, {} hot functions, {} guarded direct calls, {} specialized functions",
                 self.samples, self.hot, self.promoted, self.specialized
             )?;
+            writeln!(
+                f,
+                "call pairs     {} inlined, {} additional pairs passing arguments directly",
+                self.inlined_pairs, self.input_pairs
+            )?;
         }
         writeln!(
             f,
@@ -159,9 +173,45 @@ impl fmt::Display for Stats {
     }
 }
 
+// What can be left out of a translation, by the names of optimizations.toml with _ for -
+macro_rules! passes {
+    ($($name:ident)*) => {
+        #[derive(Clone, Copy)]
+        pub(crate) struct Passes {
+            $(pub $name: bool,)*
+        }
+
+        impl Passes {
+            const NAMES: &[&str] = &[$(stringify!($name)),*];
+
+            fn without(off: &BTreeSet<String>) -> Self {
+                let on = |name: &str| !off.contains(&name.replace('_', "-"));
+                Self { $($name: on(stringify!($name)),)* }
+            }
+
+            pub const ALL: Self = Self { $($name: true,)* };
+        }
+    };
+}
+passes! {
+    flags_from_operands one_nan_test_per_run doubles_in_scalar_locals divisions_written_back offsets_in_the_access
+    paired_saves returns_without_epilogue typed_leaf_calls inlined_callees guarded_calls jumps_by_table_index
+    shared_call_table_entries fixed_registers prefetches hot_functions_together
+    entities_in_update_order short_lived_blocks_apart shared_memory_bases
+}
+
+/// Whether the translator has a pass of this name
+pub fn is_pass(name: &str) -> bool {
+    matches!(
+        name,
+        "branch-hints" | "static-branch-hints" | "shared-cold-bodies"
+    ) || Passes::NAMES.contains(&name.replace('-', "_").as_str())
+}
+
 pub(crate) struct Env<'p> {
     pub p: &'p Program<'p>,
     pub trace: bool,
+    pub on: Passes,
     pub entries: BTreeMap<u64, u64>,
     // C functions standing in for guest code: imports at their stubs, hooks at the functions they replace
     pub imports: BTreeMap<u64, String>,
@@ -179,6 +229,9 @@ pub(crate) struct Env<'p> {
     // what functions whose address is taken read of the bank or return changed: a call through a pointer, which may
     // reach any of them, passes it and takes it back, and so does every function
     pub shared: Contract,
+    // functions the executable or the runtime has a pointer to
+    pub addressed: BTreeSet<u64>,
+    pub flag_results: BTreeSet<u64>,
     // entries that are no functions of their own: pieces of cut functions, and code only jumps lead to
     pub parts: BTreeSet<u64>,
 }
@@ -333,9 +386,11 @@ impl Env<'_> {
         }
     }
 
-    // Whether code entered at `a` may read the condition flags before setting them. A path ends at a call or return,
-    // across which the flags are undefined, and at an import, which never reads them.
     pub fn reads_flags(&self, a: u64) -> bool {
+        self.flags_from(a, true, self.flag_results.contains(&a))
+    }
+
+    pub fn flags_from(&self, a: u64, indirect: bool, result: bool) -> bool {
         let (mut seen, mut work) = (BTreeSet::new(), vec![a]);
         while let Some(a) = work.pop() {
             if self.imports.contains_key(&a) || !seen.insert(a) {
@@ -345,9 +400,12 @@ impl Env<'_> {
             use Opcode::*;
             let sets = match i.opcode {
                 Bcc(_) | CSEL | CSINC | CSINV | CSNEG | CCMP | CCMN | FCCMP | FCCMPE | FCSEL
-                | ADC | ADCS | SBC | SBCS | SETF8 | SETF16 | RMIF | BR => return true,
+                | ADC | ADCS | SBC | SBCS | SETF8 | SETF16 | RMIF => return true,
+                BR if indirect => return true,
                 MRS if i.operands[1] == Operand::SystemReg(NZCV) => return true,
-                RET if i.operands[0] != Operand::Register(SizeCode::X, 30) => return true,
+                RET if result || i.operands[0] != Operand::Register(SizeCode::X, 30) => {
+                    return true;
+                }
                 MSR => i.operands[0] == Operand::SystemReg(NZCV),
                 ADDS | SUBS | ANDS | BICS | FCMP | FCMPE => true,
                 _ => false,
@@ -403,6 +461,13 @@ fn cuts(env: &Env, start: u64, end: u64) -> Vec<u64> {
         .chain(env.p.call_sites.range(start..end).map(|(_, &(_, pad))| pad))
         .filter(|&a| a > start && a < end)
         .collect();
+    // Bound the exception paths V8 merges at one handler to limit compiler memory.
+    let mut from = start;
+    while let Some((&site, _)) = env.p.call_sites.range(from..end).nth(1024) {
+        let last = pieces.range(from + 1..=site).next_back();
+        from = last.copied().unwrap_or(site);
+        pieces.insert(from);
+    }
     loop {
         let piece = |a: u64| pieces.range(..=a).next_back().copied().unwrap_or(start);
         let crossing: Vec<u64> = branches
@@ -421,6 +486,7 @@ pub(crate) struct Lifted {
     // the function's C, with markers where `Stores::emit` puts the registers each store keeps
     pub c: String,
     pub callees: BTreeSet<u64>,
+    pub flag_results: BTreeSet<u64>,
     pub promotions: Vec<(String, String)>,
     // where its jump tables start
     pub tables: Vec<u64>,
@@ -442,8 +508,8 @@ pub fn defined(archive: &[u8]) -> Result<BTreeSet<String>> {
 
 // `runtime` names what the runtime defines: hook_<symbol> replaces that guest function; wrap_<symbol> replaces it
 // too, entered as wrap_<symbol>(c, f) with the translated original as f; the runtime's u64 sym_<symbol> holds the
-// guest address of that function or data symbol before main; and a weak import without imp_<name> resolves to 0 as
-// a dynamic linker leaves it.
+// guest address of that function or data symbol before main; off_<optimization> is 1 there if the translation leaves it
+// out; and a weak import without imp_<name> resolves to 0 as a dynamic linker leaves it.
 // `out` takes each file of the translation by name.
 pub fn translate(
     p: &Program,
@@ -452,6 +518,18 @@ pub fn translate(
     runtime: &BTreeSet<String>,
     profile: Option<&Path>,
     optimizations: &Optimizations,
+) -> Result<Stats> {
+    generate(p, out, trace, runtime, profile, optimizations, true)
+}
+
+pub(crate) fn generate(
+    p: &Program,
+    out: &mut Out,
+    trace: bool,
+    runtime: &BTreeSet<String>,
+    profile: Option<&Path>,
+    optimizations: &Optimizations,
+    check_base: bool,
 ) -> Result<Stats> {
     if p.arch != Architecture::Aarch64 {
         bail!("translation reads AArch64 only, not {:?}", p.arch);
@@ -462,6 +540,7 @@ pub fn translate(
         out(name, bytes)
     };
     let image = Image::new(p, runtime)?;
+    let switches = switches(optimizations, runtime)?;
     let imports: BTreeMap<u64, &str> = image
         .stubs
         .iter()
@@ -494,7 +573,8 @@ pub fn translate(
             .filter_map(|&(h, a)| Some((a?, h)))
     };
     // calls to a wrapped function enter w_<address>, which hands the wrapper the original
-    let mut wraps: BTreeMap<u64, String> = found("wrap_").map(|(a, h)| (a, h.clone())).collect();
+    let mut wraps: BTreeMap<u64, Vec<String>> =
+        found("wrap_").map(|(a, h)| (a, vec![h.clone()])).collect();
     let syms: Vec<(u64, &String)> = found("sym_").collect();
     let hooked = found("hook_")
         .map(|(a, h)| (a, h.clone()))
@@ -502,6 +582,7 @@ pub fn translate(
     let mut env = Env {
         p,
         trace,
+        on: Passes::ALL,
         guards: BTreeMap::new(),
         counted: BTreeMap::new(),
         entries: BTreeMap::new(),
@@ -528,6 +609,8 @@ pub fn translate(
         tables: BTreeSet::new(),
         bank: BTreeMap::new(),
         shared: Contract::default(),
+        addressed: BTreeSet::new(),
+        flag_results: BTreeSet::new(),
         parts: BTreeSet::new(),
     };
     let mut starts: BTreeSet<u64> = p
@@ -569,7 +652,6 @@ pub fn translate(
     }
 
     env.parts = pieces.clone();
-    env.parts = pieces.clone();
     let entries: Vec<u64> = env.entries.keys().copied().collect();
     loop {
         let found: Vec<bool> = entries
@@ -588,19 +670,39 @@ pub fn translate(
             break;
         }
     }
-    let (mut replacements, mut report) = optimizations.replacements(&env);
-    for (a, name) in replacements.iter().flat_map(|r| &r.hooks) {
-        let entered = if name.starts_with("wrap_") {
-            wraps.insert(*a, name.clone());
-            env.wraps.insert(*a);
-            format!("w_{a:x}")
-        } else {
-            env.entries.remove(a);
-            starts.remove(a);
-            name.clone()
-        };
-        if let Some(other) = env.imports.insert(*a, entered) {
-            bail!("{name} and {other} replace the same function");
+    let base = check_base.then(|| {
+        let bodies = env.entries.par_iter().map(|(&a, _)| {
+            let lifted = crate::sem::lift(&env, a, false, None);
+            digest(lifted.stores.plain(&lifted.c).as_bytes())
+        });
+        let common = digest(bodies.collect::<Vec<_>>().concat().as_bytes());
+        digest((common + &optimizations.sources).as_bytes())
+    });
+    let (mut holding, mut report) = optimizations.compare(&env);
+    env.on = Passes::without(optimizations.off());
+    for replacement in &mut holding.replacements {
+        for (a, name) in mem::take(&mut replacement.hooks) {
+            let entered = if name.starts_with("wrap_") {
+                let all = wraps.entry(a).or_default();
+                // The first of several rules is entered first and calls the next.
+                let mut own = name.clone();
+                if !all.is_empty() {
+                    write!(own, "_{}", all.len() + 1)?;
+                    replacement.rename(&name, &own);
+                }
+                all.push(own);
+                env.wraps.insert(a);
+                format!("w_{a:x}")
+            } else {
+                env.entries.remove(&a);
+                starts.remove(&a);
+                name.clone()
+            };
+            if let Some(other) = env.imports.insert(a, entered.clone())
+                && other != entered
+            {
+                bail!("{name} and {other} replace the same function");
+            }
         }
     }
     env.compute_nothrow();
@@ -628,25 +730,27 @@ pub fn translate(
         .map(|dir| Profile::read(dir, roots))
         .transpose()?
         .unwrap_or_default();
-    env.guards = profile.promotions(&env);
-    if !trace {
+    if env.on.guarded_calls {
+        env.guards = profile.promotions(&env);
+    }
+    if env.on.guarded_calls && !trace {
         env.counted = profile.frequent_targets(&env, &starts);
     }
-    let edited = optimizations.edited(&env);
+    let edited = optimizations.edited(&env, &report);
     let mut lifted: BTreeMap<u64, Lifted> = BTreeMap::new();
-    // functions the executable or the runtime has a pointer to
-    let mut addressed = p.addressed();
-    addressed.extend(syms.iter().map(|s| s.0));
+    env.addressed = p.addressed();
+    env.addressed.extend(syms.iter().map(|s| s.0));
     let mut todo: BTreeSet<u64> = env.entries.keys().copied().collect();
     let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    let needs = loop {
+    let mut needs = loop {
         while !todo.is_empty() {
             let results: Vec<(u64, Lifted)> = todo
                 .par_iter()
                 .map(|&a| {
                     let edited = edited.get(&a).copied();
-                    let hot = profile.hot(a) || edited.is_some();
-                    (a, crate::sem::lift(&env, a, hot, edited))
+                    let hot = profile.hot(a) || edited.flatten().is_some();
+                    let marked = edited.map(|vectors| vectors.unwrap_or(false));
+                    (a, crate::sem::lift(&env, a, hot, marked))
                 })
                 .collect();
             todo.clear();
@@ -666,6 +770,12 @@ pub fn translate(
             }
             // Callers are lifted again when a contract turns out larger than they knew. It only grows, so this ends.
             for (a, mut l) in results {
+                for &t in &l.flag_results {
+                    if env.flag_results.insert(t) {
+                        todo.insert(t);
+                        todo.extend(callers.get(&t).into_iter().flatten());
+                    }
+                }
                 let old = env.bank.get(&a).copied().unwrap_or_default();
                 l.stores.contract = l.stores.contract.join(old);
                 if l.stores.contract != old {
@@ -674,7 +784,7 @@ pub fn translate(
                 }
                 lifted.insert(a, l);
             }
-            for a in addressed.difference(&env.parts) {
+            for a in env.addressed.difference(&env.parts) {
                 // what one of them changes the others give back as they got it
                 let c = env.bank.get(a).copied().unwrap_or_default();
                 env.shared.reads |= c.reads | c.changes;
@@ -709,6 +819,12 @@ pub fn translate(
     };
 
     let order = profile.order(&lifted, &env)?;
+    let input_pairs = needs.direct_inputs(
+        &lifted,
+        profile
+            .frequent_calls()
+            .filter(|(a, _)| !edited.contains_key(a)),
+    );
     let mut texts: Vec<String> = lifted
         .values_mut()
         .collect::<Vec<_>>()
@@ -720,8 +836,32 @@ pub fn translate(
             stores.emit(&c, &needs, k, &env.nothrow)
         })
         .collect();
-    optimizations.edit(&env, &needs, edited.into_keys(), &mut texts, &mut report)?;
-    optimizations.copy(&env, &needs, &texts, &mut replacements)?;
+    let ahead = optimizations.edit(
+        &env,
+        &needs,
+        edited.into_keys(),
+        &holding,
+        &mut texts,
+        &mut report,
+    )?;
+    let replacements = &mut holding.replacements;
+    let beside = optimizations.beside(&report);
+    let mut direct = pieces;
+    for &a in env.entries.keys() {
+        let own = env.shares(a) || needs.unusual(a) || env.reads_flags(a);
+        if own && !env.addressed.contains(&a) {
+            direct.insert(a);
+        }
+    }
+    direct.retain(|a| !env.imports.contains_key(a));
+    optimizations.copy(
+        &env,
+        &needs,
+        &texts,
+        ahead,
+        replacements,
+        (&direct, &beside),
+    )?;
     // Rules are checked against each complete ordinary body. Only now add
     // profiled alternatives at surviving calls, identified by the return PC.
     for (text, f) in texts.iter_mut().zip(lifted.values()) {
@@ -731,17 +871,9 @@ pub fn translate(
             }
         }
     }
-
-    // Functions with a convention of their own that nothing has a pointer to. One traps.
-    let private: BTreeSet<u64> = env
-        .entries
-        .keys()
-        .filter(|a| {
-            let own = env.shares(**a) || needs.unusual(**a) || env.reads_flags(**a);
-            own && !addressed.contains(a)
-        })
-        .copied()
-        .collect();
+    for replacement in replacements.iter_mut() {
+        replacement.sample(&lifted, &profile, &needs, &texts);
+    }
 
     let texts_and_code = texts.iter().map(String::as_str);
     texts_and_code
@@ -783,6 +915,9 @@ pub fn translate(
     out("branches.txt", &recorded(profile_dir, "branches")?)?;
     let mut stats = Stats {
         samples: profile.samples,
+        base,
+        rule_sources: optimizations.sources.clone(),
+        input_pairs,
         optimizations: report,
         hot: order.len(),
         hooks: hooks.iter().filter(|(_, a)| a.is_some()).count(),
@@ -819,24 +954,33 @@ pub fn translate(
         decls.clear();
         anyhow::Ok(())
     };
+    let sizes = lifted.keys().copied().zip(texts.iter().map(String::len));
+    let specialized = match env.on.fixed_registers {
+        true => profile.registers(sizes),
+        false => BTreeSet::new(),
+    };
     // Keep the original index order through store analysis.
-    let inlines = if trace || order.is_empty() {
+    let inlines = if trace || order.is_empty() || !env.on.inlined_callees {
         BTreeMap::new()
     } else {
-        let counted = env.counted.iter().flat_map(|(site, targets)| {
-            let caller = env.entries.range(..=*site).next_back();
-            targets
-                .iter()
-                .filter_map(move |&t| caller.map(|(&a, _)| (a, t)))
-        });
+        let sampled = env.guards.iter().map(|(&site, &t)| (site, t));
+        let counted = env
+            .counted
+            .iter()
+            .flat_map(|(&site, targets)| targets.iter().map(move |&t| (site, t)));
         profile.inlines(
             lifted.keys().copied().zip(texts.iter().map(String::as_str)),
-            counted,
+            sampled.chain(counted).filter_map(|(site, t)| {
+                let (&a, _) = env.entries.range(..=site).next_back()?;
+                Some((a, site, t))
+            }),
+            &specialized,
         )
     };
-    let specialized = profile.registers(lifted.keys().copied().zip(texts.iter().map(String::len)));
+    stats.inlined_pairs = inlines.values().map(Vec::len).sum();
     let mut bodies: Vec<_> = lifted.iter().zip(&texts).collect();
-    if !order.is_empty() {
+    let together = env.on.hot_functions_together && !order.is_empty();
+    if together {
         bodies.sort_by_key(|((a, _), _)| order.get(a).copied());
     }
     let mut included = BTreeSet::new();
@@ -894,7 +1038,7 @@ pub fn translate(
         stats.divisions += l.divisions.len();
         stats.c_bytes += file.len() - start + c.len();
         extra += file.len() - start + c.len() - source.len();
-        if order.contains_key(a) {
+        if together && order.contains_key(a) {
             writeln!(file, "__attribute__((hot)) void f_{a:x}(Ctx *);").unwrap();
         }
         file.push_str(&c);
@@ -908,7 +1052,7 @@ pub fn translate(
         flush(out, &mut file, &mut decls, &mut n)?;
     }
     stats.files = n;
-    for r in &replacements {
+    for r in &holding.replacements {
         out(&format!("f_{}.c", r.rule), r.code.as_bytes())?;
     }
     out("rt.h", RT_H.as_bytes())?;
@@ -916,7 +1060,7 @@ pub fn translate(
         "dispatch.c",
         format!(
             "#include \"rt.h\"\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n{}{}\n#ifdef __cplusplus\n}}\n#endif\n",
-            dispatch(&env, &pieces, &private, &wraps, &syms, &order)?,
+            dispatch(&env, &direct, &wraps, (&syms, &switches), &order, &beside)?,
             image.describe(p)
         )
         .as_bytes(),
@@ -934,12 +1078,24 @@ pub fn translate(
         .as_bytes(),
     )?;
     stats.text = digest(format!("{written:?}").as_bytes());
+    stats.sources = written;
     Ok(stats)
 }
 
-// Every offset the Wasm instruction adds to a guest address is one that cannot wrap where the guest's sum does not.
-fn offsets(c: &str) -> Result<()> {
-    for (at, _) in c.match_indices("MEM(") {
+// The runtime's variables for what is left out and is neither a rule nor a pass
+fn switches(optimizations: &Optimizations, runtime: &BTreeSet<String>) -> Result<Vec<String>> {
+    let names = optimizations.off().iter();
+    let names = names.filter(|name| !optimizations.has(name) && !is_pass(name));
+    let switch = |name: &String| {
+        let switch = format!("off_{name}");
+        ensure!(runtime.contains(&switch), "nothing can leave out {name}");
+        Ok(switch)
+    };
+    names.map(switch).collect()
+}
+
+pub(crate) fn accesses(c: &str) -> impl Iterator<Item = (usize, &str, Option<u64>)> {
+    c.match_indices("MEM(").map(|(at, _)| {
         let mut depth = 0;
         let access = c[at..].split_inclusive(|x| {
             depth += i32::from(x == '(') - i32::from(x == ')');
@@ -947,7 +1103,13 @@ fn offsets(c: &str) -> Result<()> {
         });
         let access = access.into_iter().next().unwrap_or_default();
         let offset = access.trim_end_matches(')').rsplit_once(", ");
-        let offset = offset.and_then(|(_, k)| k.parse().ok());
+        (at, access, offset.and_then(|(_, k)| k.parse().ok()))
+    })
+}
+
+// Every offset the Wasm instruction adds to a guest address is one that cannot wrap where the guest's sum does not.
+fn offsets(c: &str) -> Result<()> {
+    for (_, access, offset) in accesses(c) {
         ensure!(offset.is_some_and(offset::folds), "the offset of {access}");
     }
     Ok(())
@@ -980,12 +1142,16 @@ pub fn translate_into(
     optimizations: &Optimizations,
 ) -> Result<Stats> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let mut written = BTreeSet::new();
-    let mut out = |name: &str, bytes: &[u8]| {
-        written.insert(name.to_owned());
-        write_if_changed(&dir.join(name), bytes)
-    };
+    let mut out = |name: &str, bytes: &[u8]| write_if_changed(&dir.join(name), bytes);
     let stats = translate(p, &mut out, trace, runtime, profile, optimizations)?;
+    write_if_changed(
+        &dir.join("sources.json"),
+        &serde_json::to_vec(&stats.sources)?,
+    )?;
+    write_if_changed(
+        &dir.join("clock-runtime"),
+        optimizations.clock_runtime().as_bytes(),
+    )?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path
@@ -995,7 +1161,7 @@ pub fn translate_into(
         let source = name.strip_suffix(".o").unwrap_or(name);
         if name.starts_with('f')
             && (source.ends_with(".c") || source.ends_with(".c.old"))
-            && !written.contains(source)
+            && !stats.sources.contains_key(source)
         {
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
@@ -1014,27 +1180,23 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 // The top 4 GiB of guest address space encodes runtime callbacks by Wasm table index.
 fn dispatch(
     env: &Env,
-    pieces: &BTreeSet<u64>,
-    private: &BTreeSet<u64>,
-    wraps: &BTreeMap<u64, String>,
-    syms: &[(u64, &String)],
+    direct: &BTreeSet<u64>,
+    wraps: &BTreeMap<u64, Vec<String>>,
+    (syms, switches): (&[(u64, &String)], &[String]),
     order: &BTreeMap<u64, usize>,
+    beside: &BTreeSet<u64>,
 ) -> Result<String> {
     // A guard can replace lookup only for the public function itself.
     // Check sampled and counted targets against the actual dispatch domain.
     for t in env.guards.values().chain(env.counted.values().flatten()) {
-        if !env.entries.contains_key(t)
-            || env.imports.contains_key(t)
-            || pieces.contains(t)
-            || private.contains(t)
-        {
+        if !env.entries.contains_key(t) || env.imports.contains_key(t) || direct.contains(t) {
             bail!("indirect call guard would bypass dispatch at {t:#x}");
         }
     }
     let mut targets: Vec<(u64, String)> = env
         .entries
         .keys()
-        .filter(|a| !pieces.contains(a) && !private.contains(a) && !wraps.contains_key(a))
+        .filter(|a| !direct.contains(a) && !wraps.contains_key(a))
         .map(|&a| (a, format!("f_{a:x}")))
         .chain(env.imports.iter().map(|(&a, n)| (a, n.clone())))
         .collect();
@@ -1060,7 +1222,8 @@ fn dispatch(
         // Each browser worker instantiates the whole Wasm function table.
         // Share entries for cold code, retaining direct calls for imports
         // and profiled targets (all relocated pointers without a profile).
-        let direct = env.imports.contains_key(a)
+        let direct = !env.on.shared_call_table_entries
+            || env.imports.contains_key(a)
             || order.contains_key(a)
             || (order.is_empty() && env.p.code_pointers.contains(a));
         let rank = if direct {
@@ -1082,9 +1245,18 @@ fn dispatch(
     for n in names {
         writeln!(c, "void {n}(Ctx *);").unwrap();
     }
-    for (a, w) in wraps {
-        writeln!(c, "void {w}(Ctx *, Fn *);\nvoid f_{a:x}(Ctx *);").unwrap();
-        writeln!(c, "void w_{a:x}(Ctx *c) {{ {w}(c, f_{a:x}); }}").unwrap();
+    for (a, all) in wraps {
+        let mut inner = format!("f_{a:x}");
+        writeln!(c, "void {inner}(Ctx *);").unwrap();
+        for (n, w) in all.iter().enumerate().rev() {
+            let name = match n {
+                0 => format!("w_{a:x}"),
+                _ => format!("w{}_{a:x}", n + 1),
+            };
+            writeln!(c, "void {w}(Ctx *, Fn *);").unwrap();
+            writeln!(c, "void {name}(Ctx *c) {{ {w}(c, {inner}); }}").unwrap();
+            inner = name;
+        }
     }
     if !syms.is_empty() {
         for (_, s) in syms {
@@ -1093,6 +1265,17 @@ fn dispatch(
         c.push_str("__attribute__((constructor)) static void syms(void) {");
         for (a, s) in syms {
             write!(c, " {s} = {:#x};", LOAD_BASE + a).unwrap();
+        }
+        c.push_str(" }\n");
+    }
+    // Before any other constructor
+    if !switches.is_empty() {
+        for (i, s) in switches.iter().enumerate() {
+            writeln!(c, "extern u32 off_{i} __asm__(\"{s}\");").unwrap();
+        }
+        c.push_str("__attribute__((constructor(101))) static void off(void) {");
+        for i in 0..switches.len() {
+            write!(c, " off_{i} = 1;").unwrap();
         }
         c.push_str(" }\n");
     }
@@ -1120,17 +1303,36 @@ fn dispatch(
             None => {}
         }
     }
+    c.push_str(
+        "};\nu32 border_on, border_done, border_pages[2][BORDER_PAGES];\nu64 border_list, border_next;\n\
+         __attribute__((weak)) void border_crossed(void) {}\n\
+         __attribute__((weak)) int border_written(u64 a, u32 n) { return 0; }\n\
+         __attribute__((weak)) void border_store(u64 a, u32 n, v128 v) {}\n\
+         __attribute__((weak)) int border_freed(u64 a) { return 0; }\n",
+    );
+    let mut crossed = "";
+    if !beside.is_empty() {
+        crossed = "if (__builtin_expect(border_on, 0) && !(near[h >> 3] >> (h & 7) & 1)) border_crossed(); ";
+        let near = |s: &Option<(u32, _, _)>| {
+            s.is_some_and(|(a, _, _)| beside.contains(&(u64::from(a) - LOAD_BASE)))
+        };
+        let near = slots.chunks(8).map(|some| {
+            let bits = some.iter().enumerate().map(|(i, s)| u8::from(near(s)) << i);
+            bits.sum::<u8>().to_string()
+        });
+        let near = near.collect::<Vec<_>>().join(",");
+        writeln!(c, "static const u8 near[] = {{{near}}};").unwrap();
+    }
     write!(
         c,
-        "}};
-u64 guest_find(u64 a) {{
+        "u64 guest_find(u64 a) {{
   if (a >> 32) return a >> 32 == 0xffffffffu && (u32)a ? a : 0;
   const u32 address = (u32)a;
   u32 mixed = {};
   for (u32 h = {};;) {{
     u32 value = guest_targets[h].address;
     if (!value) return 0;
-    if (value == address) return (u64)h + 1;
+    if (value == address) {{ {crossed}return (u64)h + 1; }}
     mixed = h + 1;
     h = {};
   }}
