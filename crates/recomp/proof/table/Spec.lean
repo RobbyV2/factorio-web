@@ -38,18 +38,31 @@ def lookup (path : Binary) (keys entries : Map) (count a result : Nat) : Prop :=
 -- The address in row i of the emitted table. It is an arbitrary function: `tested` finds out what a build has there.
 noncomputable def rows (i : Nat) : Nat := (Rt.guest_targets_address (.ofNat 32 i)).toNat
 
+abbrev Return (L R : Type) := Rt.Ctx → Rt.Mem → Rt.U64 → Rt.Step L R
+
+-- A linked callback can change memory before the caller sees the row.
+def finish {L R : Type} (b : Find.Border) (slot : Option Rt.U32) (c : Rt.Ctx) (m : Rt.Mem)
+    (ret : Return L R) (v : Rt.U64) : Rt.Step L R :=
+  match slot with
+  | none => ret c m v
+  | some i =>
+    if Find.nearBytes ≠ 0 ∧ b.active ≠ 0 ∧ (b.mask (i >>> 3)).getLsbD (i.toNat % 8) = false then
+      .call (.host "border_crossed") c m (fun c m => .throw c m) (fun c m _ => ret c m v)
+    else ret c m v
+
 /- guest_find in dispatch.c, over any table that passed the test. For every 64-bit address the search ends, below 2^32 at the row of that
 address, or at 0 with no row having it. Above, only callbacks, whose upper half is all ones, are passed on. -/
 def finds (hash : Map) (slot tag : Binary) : Prop :=
   ∃ k : Nat, 4 ≤ k ∧ k < 32 ∧
     let path := fun a => probe (fun i => slot (i+1) (2^k-1)) (tag (hash a) (32-k))
-    ∀ target entries, Tested path (2^k) target rows entries → ∀ a : Rt.U64, ∃ v : Rt.U64,
-      (∀ {L R : Type} (n : Nat) (c : Rt.Ctx) (m : Rt.Mem) (ret : Rt.U64 → Rt.Step L R), 2^k ≤ n →
-        Find.guest_find n c m a ret = ret v) ∧
+    ∀ target entries, Tested path (2^k) target rows entries → ∀ a : Rt.U64, ∃ slot v,
+      (∀ {L R : Type} (b : Find.Border) (n : Nat) (c : Rt.Ctx) (m : Rt.Mem) (ret : Return L R), 2^k ≤ n →
+        Find.guest_find b n c m a ret = finish b slot c m ret v) ∧
       if a.toNat < 2^32 then
-        (∃ i, i < 2^k ∧ rows i = a.toNat ∧ a.toNat ≠ 0 ∧ v.toNat = i+1) ∨
-        (v = 0#64 ∧ ∀ i, i < 2^k → rows i = a.toNat → a.toNat = 0)
-      else v = if a.toNat / 2^32 = 0xffffffff ∧ a.toNat % 2^32 ≠ 0 then a else 0#64
+        (∃ i, i < 2^k ∧ rows i = a.toNat ∧ a.toNat ≠ 0 ∧ v.toNat = i+1 ∧
+          slot = some (.ofNat 32 i) ∧ (Find.nearBytes = 0 ∨ i / 8 < Find.nearBytes)) ∨
+        (slot = none ∧ v = 0#64 ∧ ∀ i, i < 2^k → rows i = a.toNat → a.toNat = 0)
+      else slot = none ∧ v = if a.toNat / 2^32 = 0xffffffff ∧ a.toNat % 2^32 ≠ 0 then a else 0#64
 
 abbrev Select := Nat → Nat → Bool
 abbrev Guards := List (Nat × Nat) -- full guest address, callable entry

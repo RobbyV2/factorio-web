@@ -35,6 +35,24 @@ fn contents(entry: &mut Entry<impl Read>) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn version_number(text: &str) -> Option<[u16; 3]> {
+    let mut parts = text.splitn(3, '.');
+    let mut next = || parts.next()?.parse().ok();
+    Some([next()?, next()?, next()?])
+}
+
+// Libraries leave version strings of their own. Prefer a match in the archive name.
+pub fn version<'a>(exe: &'a [u8], file_name: &str) -> Option<&'a str> {
+    exe.split(|&b| b == 0)
+        .filter(|s| (5..=17).contains(&s.len()))
+        .filter_map(|s| {
+            let v = str::from_utf8(s).ok()?;
+            Some((v, version_number(v)?))
+        })
+        .max_by_key(|(v, numbers)| (file_name.contains(*v), *numbers))
+        .map(|(v, _)| v)
+}
+
 /// The executable comes first in the archive.
 pub fn identify(archive: impl Read, file_name: &str) -> Result<Value> {
     let mut archive = open(archive);
@@ -50,20 +68,7 @@ pub fn identify(archive: impl Read, file_name: &str) -> Result<Value> {
             Some([62, 0]) => "x86-64",
             _ => "unknown",
         };
-        let is_version = |s: &&str| {
-            let parts: Vec<_> = s.split('.').map(str::parse::<u16>).collect();
-            parts.len() == 3 && parts.iter().all(Result::is_ok)
-        };
-        // Libraries leave version strings of their own.
-        let version = exe
-            .split(|&b| b == 0)
-            .filter(|s| (5..=17).contains(&s.len()))
-            .filter_map(|s| str::from_utf8(s).ok())
-            .filter(is_version)
-            .max_by_key(|v| {
-                let parts: Vec<u16> = v.split('.').flat_map(str::parse).collect();
-                (file_name.contains(v), parts)
-            });
+        let version = version(&exe, file_name);
         let headless = exe.split(|&b| b == 0).any(|s| s == b"headless");
         return Ok(json!({"arch": arch, "version": version, "headless": headless}));
     }
@@ -164,6 +169,20 @@ mod tests {
         let mut xz = XzWriter::new(Vec::new(), XzOptions::with_preset(1))?;
         xz.write_all(&tar.into_inner()?)?;
         Ok(xz.finish()?)
+    }
+
+    #[test]
+    fn version_prefers_a_matching_name_then_the_largest_number() {
+        let exe = b"2.10.1\x002.9.4\x001.2.3\0";
+        assert_eq!(version(exe, "factorio_2.9.4.tar.xz"), Some("2.9.4"));
+        assert_eq!(version(exe, ""), Some("2.10.1"));
+        assert_eq!(version(exe, "game_3.0.0/bin/factorio"), Some("2.10.1"));
+    }
+
+    #[test]
+    fn version_requires_three_numbers_in_the_executable() {
+        let exe = b"\xff.2.3\x001.2\x001.2.3.4\x001.65536.0\x00v1.2.3\0";
+        assert_eq!(version(exe, "factorio_1.2.3.tar.xz"), None);
     }
 
     #[test]

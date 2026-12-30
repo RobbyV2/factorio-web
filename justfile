@@ -12,6 +12,7 @@ profiler := if env("HEAP_PROFILE", "0") == "1" { "record" } else { "profile" }
 
 just := just_executable()
 fw := "cargo run -q --release --locked -p fw --"
+rules := "crates/recomp/optimizations"
 relay := "third_party/epoxy-tls/target/release/epoxy-server"
 emsdk := "third_party/emsdk"
 emsdk_version := "7.0.5"
@@ -102,12 +103,6 @@ dir build=input:
 # Print the executable of that game
 exe build=input:
     @ls -d "$({{just}} dir {{build}})"/factorio/bin/*/factorio
-
-[private]
-[script]
-rules build:
-    dir=$({{just}} dir {{build}})
-    echo "crates/recomp/optimizations/${dir##*_}"
 
 # Summarize what the translator reads from that executable
 inspect build=input:
@@ -204,10 +199,8 @@ configure *choice:
 [script]
 translate build=input: runtime
     exe=$({{just}} exe {{build}})
-    rules=$({{just}} rules {{build}})
     profiles=games/profiles/{{build}}/$(git hash-object "$exe")
-    args=(--choice={{quote(optimizations)}})
-    if [[ -d $rules ]]; then args+=(--optimizations "$rules"); fi
+    args=(--optimizations {{rules}} --choice={{quote(optimizations)}})
     if [[ {{quote(pgo)}} == 1 ]] && compgen -G "$profiles/*.cpuprofile" >/dev/null; then args+=(--profile "$profiles"); fi
     {{fw}} translate "$exe" {{out}}{{build}} --runtime {{runtime}} "${args[@]}"
 
@@ -215,10 +208,12 @@ translate build=input: runtime
 [script]
 adapt build=input: runtime
     shopt -s nullglob
-    from=$(printf '%s\n' crates/recomp/optimizations/*/ | sort -V | tail -n1)
-    to=$({{just}} rules {{build}})
-    old=("build/game/factorio-{{build}}_$(basename "$from")"/factorio/bin/*/factorio)
-    {{fw}} adapt "$from" "$to" "$({{just}} exe {{build}})" --runtime {{runtime}} --texts build/adapt "${old[@]/#/--old=}"
+    exe=$({{just}} exe {{build}})
+    old=()
+    for file in build/game/factorio-{{build}}_*/factorio/bin/*/factorio; do
+        [[ $file -ef $exe ]] || old+=("--old=$file")
+    done
+    {{fw}} adapt "$exe" --optimizations {{rules}} --runtime {{runtime}} --texts build/adapt "${old[@]}"
 
 # List the optimizations, or those that have all the given tags: + is in the next build, - is left out
 optimizations *tags:
@@ -229,24 +224,15 @@ optimizations *tags:
 verify build=input: (translate build)
     cargo build -q --release --locked -p fw
     exe=$({{just}} exe {{build}})
-    rules=$({{just}} rules {{build}})
     dir={{out}}{{build}}
     # Translating again leaves unchanged files alone.
-    if [[ -f $dir/verified && ( ! -d $rules || ( -s $rules/translation && -z $(find "$rules" -newer "$dir/verified" -print -quit) ) ) \
-        && -z $(find "$dir" target/release/fw -maxdepth 1 -newer "$dir/verified" \
-        \( -name 'f*.c' -o -name dispatch.c -o -name rt.h -o -name fw \)) ]]; then exit 0; fi
-    args=()
-    if [[ -d $rules ]]; then args+=(--optimizations "$rules" --runtime {{runtime}}); fi
-    target/release/fw check "$exe" "$dir" --choice={{quote(optimizations)}} "${args[@]}"
-    if [[ ${#args[@]} != 0 && $(cat "$rules/executable" 2>/dev/null) == $(sha256sum "$exe" | cut -d' ' -f1) ]]; then
-        for choice in all default; do
-            text=$(target/release/fw translate "$exe" "$dir/plain" --choice=$choice --verify "${args[@]}" \
-                | awk '$1 ~ /^(text|base|rule-sources)$/ {print $2} $1 == "bodies" {print > "/dev/stderr"}')
-            if [[ $choice == all ]]; then everything=$text; fi
-        done
-        [[ ${everything#*$'\n'} == "${text#*$'\n'}" ]] || { echo "Different base translations" >&2; exit 1; }
-        printf '%s\n' "${text%%$'\n'*}" "$everything" > "$rules/translation"
+    if [[ -f $dir/verified ]]; then
+        shopt -s nullglob
+        changed=$(find {{rules}} "$exe" {{runtime}} target/release/fw "$dir"/{*.c,*.c.old,*.h,sources.json,clock-runtime} \
+            -newer "$dir/verified" -print -quit)
+        [[ -n $changed ]] || exit 0
     fi
+    target/release/fw check "$exe" "$dir" --choice={{quote(optimizations)}} --optimizations {{rules}} --runtime {{runtime}} --record
     touch "$dir/verified"
 
 # Record a save's profile for later builds, with HEAP_PROFILE=1 (64 bits only) its allocations
@@ -408,7 +394,7 @@ site build=input: (verify build) (web build) (cache build) (_link out + build)
 [script]
 kit: runtime wink sdl
     {{emsdk}}/upstream/bin/llvm-nm --defined-only --format=posix {{runtime}} 2>/dev/null | {{fw}} stand-in {{kit}} \
-        --optimizations crates/recomp/optimizations
+        --optimizations {{rules}}
     {{emxx}} {{cxxflags}} -### {{kit}}/dispatch.c -o {{kit}}/dispatch.c.o 2> {{kit}}/compile.txt
     if [[ {{bits}} == 64 ]]; then
         placement="-m{{bits}} -O1 -pthread {{exceptions}} -I{{kit}} crates/recomp/src/placement.cpp"
@@ -428,7 +414,7 @@ page: llvm
     # Translation peaks at 2.3 GB.
     RUSTFLAGS="{{remap}} -C link-arg=--max-memory=4294967296" cargo build -q --release --locked -p fw --lib --target wasm32-wasip1-threads
     {{fw}} page web build/llvm/bin/llvm target/wasm32-wasip1-threads/release/steps.wasm build/page \
-        --kit 32=build/kit --kit 64=build/kit64 --optimizations crates/recomp/optimizations
+        --kit 32=build/kit --kit 64=build/kit64 --optimizations {{rules}}
     # The licenses of all it redistributes
     shopt -s nullglob globstar
     dawn=("${XDG_CACHE_HOME:-$HOME/.cache}"/mesa-wink/dawn/src-*/)
@@ -480,16 +466,24 @@ prove module="": emsdk
     shopt -s nullglob
     # a module's imports that are files here, each behind its own
     need() { for i in $(sed -n 's/^import //p' "$1.lean"); do if [[ -f $i.lean ]]; then need "$i"; fi; done; echo "$1"; }
-    verified=0 translated=
-    for proof in crates/*/proof/*/ crates/recomp/optimizations/*/*/; do
+    proofs=(crates/*/proof/*/)
+    verified=0 translated= exe=
+    if [[ -z $1 || -f "{{rules}}/$1/Proof.lean" ]]; then
+        exe=$({{just}} exe)
+        dirs=$({{fw}} rules "$exe" --optimizations {{rules}})
+        if [[ -n $dirs ]]; then mapfile -t -O "${#proofs[@]}" proofs <<<"$dirs"; fi
+    fi
+    for proof in "${proofs[@]}"; do
+        proof=${proof%/}/
         name=$(basename "$proof")
         [[ -f ${proof}Proof.lean && ( -z $1 || $1 == "$name" ) ]] || continue
         dir=build/prove/$name src=${proof%/proof/*}/src/proof/$name.rs
         rm -rf "$dir" && mkdir -p "$dir" && cp crates/recomp/lean/*.lean "$proof"*.lean "$dir"
         if [[ -f ${proof}code ]]; then
+            [[ -n $exe ]] || exe=$({{just}} exe)
             if [[ -z $translated ]]; then {{just}} translate; translated=1; fi
             cp {{out}}{{input}}/*.lean "$dir"
-            {{fw}} lean "$({{just}} exe)" {{out}}{{input}} "${proof}code" "$dir"
+            {{fw}} lean "$exe" {{out}}{{input}} "${proof}code" "$dir"
             [[ -f $src ]] || src=crates/recomp/src/proof/offset.rs
         fi
         specs=$(cd "$dir" && need Spec | sort -u)

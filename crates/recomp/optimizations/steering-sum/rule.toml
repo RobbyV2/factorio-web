@@ -1,0 +1,22 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "fewer-instructions"]
+
+[functions]
+_ZN14WanderBehavior15executeInternalEv = "8be0a68eb39169660ce0b9d7499bc555af91b8c6a0e3d90d056e72fccee714cd"
+
+[[edit]]
+at = 0x5ec
+before = true
+insert = """{
+  f64x2 walk_ = (f64x2){((f64x2)v8)[0], ((f64x2)v9)[0]};
+  const f64x2 push_ = (f64x2){((f64x2)v0)[0], ((f64x2)v1)[0]};
+  const v128 sum_ = (v128)FV(vfadd, walk_, push_);
+  v8 = (v128){sum_[0]};
+  v9 = (v128){sum_[1]};
+  goto steering_merged;
+}
+"""
+
+[[edit]]
+at = 0x5f4
+before = true
+insert = "steering_merged: "

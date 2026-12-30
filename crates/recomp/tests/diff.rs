@@ -797,7 +797,7 @@ fn border() {
 #[test]
 fn beside() {
     let read = |path: &str| fs::read_to_string(path).unwrap();
-    let rule = "optimizations/2.1.25/units-beside-machines";
+    let rule = "optimizations/units-beside-machines";
     let mut units = read(&format!("{rule}/units.cpp"));
     let toml = read(&format!("{rule}/rule.toml"));
     let named = |part: &str| {

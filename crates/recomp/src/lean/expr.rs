@@ -523,6 +523,15 @@ impl<'a> Reader<'a> {
                 if let Some((name, ty)) = self.locals.get(&d.id[..]) {
                     return Ok(Place::Local(name.clone(), ty.clone()));
                 }
+                if self.open.contains("border")
+                    && self
+                        .text
+                        .globals
+                        .get("border_on")
+                        .is_some_and(|v| v.id == d.id)
+                {
+                    return Ok(Place::Value(value(n.typ()?, "border'.active".into())));
+                }
                 bail!("{} is no local", d.name)
             }
             "MemberExpr" if n.one()?.is_c() => Place::Slot(n.name.clone(), n.typ()?),
@@ -541,6 +550,21 @@ impl<'a> Reader<'a> {
             }
             "ArraySubscriptExpr" => {
                 let (base, index) = n.two()?;
+                if self.open.contains("border")
+                    && base.cast_kind == "ArrayToPointerDecay"
+                    && let Some(d) = base.one()?.bare().referenced_decl.as_deref()
+                    && d.name == "near"
+                {
+                    ensure!(
+                        self.text.globals.get("near").is_some_and(|v| v.id == d.id),
+                        "not the dispatch bitmap"
+                    );
+                    let i = self.expr(index)?;
+                    return Ok(Place::Value(value(
+                        n.typ()?,
+                        format!("border'.mask {}", i.a()),
+                    )));
+                }
                 if let Ok(Ty::Vec { t, w, .. }) = base.typ() {
                     let i = self.expr(index)?.constant;
                     let i = i.context("an index that is not constant")? as u32;
@@ -1675,7 +1699,7 @@ impl<'a> Reader<'a> {
 
         let mut code = h.name.clone();
         for g in &h.open {
-            if self.text.reading(g) {
+            if g == "border" || self.text.reading(g) {
                 self.open.insert(g.clone());
                 if !h.again {
                     code.push_str(&format!(" {g}'"));

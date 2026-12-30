@@ -309,6 +309,12 @@ impl Profile {
             .is_some_and(|&hits| hits >= self.threshold())
     }
 
+    // Each sampled function and its leaf have one external name across all replacements.
+    pub fn sample_once(&self, wrapped: &BTreeSet<u64>) -> impl FnMut(u64) -> bool {
+        let mut sampled = BTreeSet::new();
+        move |a| self.hot(a) && !wrapped.contains(&a) && sampled.insert(a)
+    }
+
     pub fn frequent_calls(&self) -> impl Iterator<Item = (u64, u64)> {
         let minimum = self.edge_threshold();
         self.local
@@ -589,6 +595,18 @@ fn slot(env: &Env, start: u64, site: u64, reg: Operand) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samplers_share_hot_callees() {
+        let mut profile = Profile::default();
+        profile.hits.extend([(4, 8), (8, 8), (12, 7)]);
+        let wrapped = BTreeSet::from([4]);
+        let mut sample = profile.sample_once(&wrapped);
+        assert!(!sample(4));
+        assert!(sample(8));
+        assert!(!sample(8));
+        assert!(!sample(12));
+    }
 
     #[test]
     fn lookup_profiles_keep_peak_rates_and_full_targets() {

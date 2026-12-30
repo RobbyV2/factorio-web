@@ -232,4 +232,25 @@ fn reads_helpers() {
             lean(&options, &[function], "", None).unwrap_or_else(|e| panic!("{function}: {e:#}"));
         assert!(text.contains(written), "{function}\n{text}");
     }
+    let find = |src: &str| lean(&options, &["guest_find"], src, None);
+    let source = "const Target guest_targets[16] = {};\n\
+                  __attribute__((weak)) void border_crossed(void) {}\n\
+                  u64 guest_find(u64 a) { return guest_targets[(u32)a & 15].address; }";
+    assert!(find(source).is_ok());
+    for (src, reason) in [
+        (
+            source.replace(".address;", ".address + __SIZEOF_POINTER__;"),
+            "different dispatch lookup on wasm32",
+        ),
+        (
+            format!(
+                "namespace other {{ static const Target guest_targets[16] = {{}}; }}\n{}",
+                source.replace("return guest_targets", "return other::guest_targets")
+            ),
+            "expected the dispatch table",
+        ),
+    ] {
+        let error = find(&src).expect_err("accepted a different lookup");
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+    }
 }

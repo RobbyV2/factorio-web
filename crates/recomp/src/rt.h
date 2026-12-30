@@ -111,6 +111,12 @@ void border_store(u64, u32, v128);
 int border_freed(u64);
 #ifdef __cplusplus
 }
+extern "C" Ctx guest_registers;
+template <u64 Key, u32 Bytes> inline u64 primary_cache(Ctx *c) {
+  alignas(16) static u8 storage[Bytes];
+  return c == &guest_registers && !border_on ? (u64)(__UINTPTR_TYPE__)storage : 0;
+}
+#define PRIMARY_CACHE(key, size) primary_cache<key, size>(c)
 #endif
 #define BORDER if (__builtin_expect(border_on, 0)) border_crossed()
 // Loads of 1 to 16 bytes that come before all loads behind them

@@ -871,8 +871,9 @@ pub(crate) fn generate(
             }
         }
     }
+    let mut sample = profile.sample_once(&env.wraps);
     for replacement in replacements.iter_mut() {
-        replacement.sample(&lifted, &profile, &needs, &texts);
+        replacement.sample(&lifted, &mut sample, &needs, &texts);
     }
 
     let texts_and_code = texts.iter().map(String::as_str);

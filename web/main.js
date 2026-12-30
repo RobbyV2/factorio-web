@@ -253,11 +253,9 @@ async function start() {
   }
   if (navigator.serviceWorker.controller != controller) return reload();
   // registration.update() alone takes 3 s in Chromium.
-  const compiled = controller && crossOriginIsolated ? compileGame() : null;
-  compiled?.catch(() => {});
+  let compiled, installed;
   // Without an adapter the game draws with WebGL2.
   const gpu = navigator.gpu?.requestAdapter();
-  let installed;
   if (controller) {
     const channel = new MessageChannel();
     controller.postMessage('build', [channel.port2]);
@@ -267,7 +265,18 @@ async function start() {
       if (!host.startsWith(`const build = ${JSON.stringify(await installed)};`)) await registration.update();
     };
     const timeout = new Promise((ok) => setTimeout(ok, 5000));
-    await Promise.race([check(), timeout]).catch((e) => console.warn(`No update check: ${e.message}`));
+    const checking = Promise.race([check(), timeout]).catch((e) => console.warn(`No update check: ${e.message}`));
+    // Activation and publishing a new build each reload the page.
+    if (crossOriginIsolated) {
+      const { scope } = registration;
+      const current = await (await caches.match(scope, { cacheName: scope }))?.text();
+      const stable = !current || current.startsWith(`${scope} local-`) || current == `${scope} ${await installed}`;
+      if (stable && !registration.installing && !registration.waiting) {
+        compiled = compileGame();
+        compiled.catch(() => {});
+      }
+    }
+    await checking;
   }
   const update = registration.installing ?? registration.waiting;
   if (update) {
@@ -296,7 +305,7 @@ async function start() {
     }
   };
   const overlap = (navigator.deviceMemory ?? 8) > 4 && !localStorage.getItem('memoryLimit');
-  const image = overlap ? fetch('image.bin').then((r) => r.ok ? r.arrayBuffer() : null).catch(() => null) : null;
+  const image = compiled && overlap ? fetch('image.bin').then((r) => r.ok ? r.arrayBuffer() : null).catch(() => null) : null;
   if (await prepare(registration.scope, await installed, running.signal, finish, overlap)) return reload();
   status.textContent = 'Starting Factorio';
   // Firefox asks the player, so only once. Chromium decides silently and may agree later.
@@ -328,12 +337,10 @@ async function start() {
     preRun: [() => (Module.ENV.WISP_URL = relay)],
     useRelay,
     locateFile: (path) => (path.endsWith('.wasm') ? 'game.wasm' : path),
-    instantiateWasm:
-      compiled &&
-      ((imports, done) =>
-        void compiled
-          .then(async (module) => done(await WebAssembly.instantiate(module, imports), module))
-          .catch((e) => Module.onAbort(e.message))),
+    instantiateWasm: (imports, done) =>
+      void (compiled ?? compileGame())
+        .then(async (module) => done(await WebAssembly.instantiate(module, imports), module))
+        .catch((e) => Module.onAbort(e.message)),
     // Defined here, output of every thread reaches the console.
     print: (text) => console.log(text),
     printErr: (text) => console.error(text),

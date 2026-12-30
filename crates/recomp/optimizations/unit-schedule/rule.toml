@@ -1,0 +1,64 @@
+replace = "command.cpp"
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "fewer-instructions", "skips-work"]
+
+[functions]
+_ZN11Commandable11runBehaviorEv = "ee0ccf8e1a4cc4c9b2b2bb7a04e3af75874369cdaa5a0fc47e3c4f907f22c8d6"
+_ZN12GotoBehavior15executeInternalEv = "e23479b12ab4c80a3fb39f629e3a4df551dedf1d49d46132530e08b79dbf7579"
+_ZN13GroupBehavior15executeInternalEv = "bc157c2c7f93c8a48a2edc929a647f00ddcdc33ca7b369513f2287e53bfe14eb"
+_ZN14WanderBehavior15executeInternalEv = "91ab514dd04aa9496e9cc85712ef217569e3b3cee377589353a9cd1ace550184"
+_ZN23HeuristicEntityIteratorI7SurfaceE20moveUntilEntityFoundEv = "5e23f48832556f21d5e9812093d28c3e50dad0ba18db8cfe45dba6abe512803e"
+_ZN7Command22updateOnBehaviorResultEN8Behavior6ResultE = "ecf262a1914f1380e1af25e0c48716e9c27ba52690568bc31b44d1e56f8a0b72"
+_ZNK12GroupCommand14getDistractionEv = "55c928a22c233faac093afc6ade2a7d346880b9570e68d4dc105ccc67d08f95e"
+_ZNK13WanderCommand14getDistractionEv = "5f670574a0564a2dcc729eb57914e07001c2229fc9cba5ebc070df3b9f2b0cba"
+_ZThn264_N4Unit6getMapEv = "340c509f20c2dec75543df37fe302a7dd8a214e084273f99fda209d95529a5f3"
+_ZThn264_NK4Unit16triggerOnNthTickEj = "5e73230516f07148f891f126ca794594071d7e2a0b73deb789fb961958fabee7"
+
+[[copy]]
+function = "_ZN11Commandable11runBehaviorEv"
+change = [
+  { old = "x8 = MEM(U64, x21, 0);\nx20 = 0ull | x0;", new = '''{
+  u64 method_ = MEM(U64, MEM(U64, x21, 0), 48);
+  u32 mode_ = 256;
+  if (method_ == @_ZNK13WanderCommand14getDistractionEv) mode_ = MEM(U8, x21, 8);
+  if (method_ == @_ZNK12GroupCommand14getDistractionEv) {
+    const u64 group_ = MEM(U8, x21, 41) == 1 ? MEM(U64, x21, 16) : 0;
+    if (!group_) mode_ = MEM(U8, x21, 40);
+    else if (!(MEM(U64, group_, 80) | MEM(U64, group_, 88))) {
+      // With no group command the two possible defaults are both nonzero.
+      mode_ = 1;
+    }
+  }
+  if (mode_ < 256 && !MEM(U64, x19, 40) && (!mode_ || MEM(U32, x19, 64) == 0x7fffffffu)) {
+    x20 = x0;
+    if (mode_) c->x[9] = 0x7fffffffu;
+    x10 = 0;
+    goto L+15c;
+  }
+}
+x8 = MEM(U64, x21, 0);
+x20 = 0ull | x0;''' },
+  { old = "L+16c:BARRIER; x8 = MEM(U64, x19, 0);\n", new = '''L+16c:BARRIER; x8 = MEM(U64, x19, 0);
+{
+  u64 method_ = MEM(U64, x8, 192);
+  if (method_ == @_ZThn264_NK4Unit16triggerOnNthTickEj && MEM(U64, x19, 24)) {
+    const u64 map_ = MEM(U64, x19 - 144, 0), id_ = MEM(U64, x19 - 104, 0);
+    const u64 tick_ = MEM(U64, map_, 400);
+    const u64 gap_ = tick_ < id_ ? id_ - tick_ : tick_ - id_;
+    const u64 unitPeriod_ = id_ / 181, tickPeriod_ = tick_ / 181;
+    const u64 phase_ = tick_ - 181 * tickPeriod_;
+    if (gap_ % 30 && id_ - 181 * unitPeriod_ != phase_) {
+      x1 = 181;
+      x9 = phase_;
+      x10 = unitPeriod_;
+      x11 = tick_;
+      x12 = tickPeriod_;
+      PX(1); PX(9); PX(10); PX(11); PX(12);
+      goto L+768;
+    }
+  }
+}
+''' },
+  { old = "guest_call(c, t_);, c->x[30] != @+60", new = '''if (t_ == @_ZThn264_N4Unit6getMapEv) c->x[0] = MEM(U64, x19 - 144, 0); else guest_call(c, t_);, c->x[30] != @+60''' },
+  { old = "guest_call(c, t_);, c->x[30] != @+77c", new = '''execute(c, t_);, c->x[30] != @+77c''' },
+  { old = "guest_call(c, t_);, c->x[30] != @+7c8", new = '''if (t_ == @_ZN7Command22updateOnBehaviorResultEN8Behavior6ResultE) c->x[0] = x1 & 255; else guest_call(c, t_);, c->x[30] != @+7c8''' },
+]

@@ -1,0 +1,15 @@
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "several-threads", "safe-relaxed", "differs-in-worker-scheduling"]
+replace = "jobs.cpp"
+
+[functions]
+"_ZNSt17_Function_handlerIFvSt16initializer_listIP22MultithreadedUpdatableEEZN3Map31createMultiThreadedUpdateRunnerEjE3$_0E9_M_invokeERKSt9_Any_dataOS3_" = "e4d60afd61001dbc6aebceef8d1308df695632065a4e5981d49cf5e5f39bb345"
+"_ZN3Map14updateEntitiesEb" = "2cee190d6ddbc4a4cd4dbcdcd5df4a95cb4d3fe41ab3564623fe2194b6b3e7be"
+"_ZN3Map18createUpdateRunnerEv" = "7caf2647ce9f914155538d934755a60469d524c1e4a0ff6218c73ceb8f7cac99"
+"_ZN10ThreadPool11synchronizeEv" = "4e3002679d8eee0a027318b1812a579965927ca53c7744a6e4a21b53fa63bef5"
+"_ZN19TurretTargetManager7prepareE7MapTickj" = "521a1286b50ddab575a16f9598976a47426d9036d007b70e0616d662d8ff0377"
+"_ZN19TurretTargetManager6updateEj" = "fa52c49ed77d7a51bf857f5799444abd99205573aa48ba3078c05e48f8d43d12"
+"_ZN19TurretTargetManager6finishEv" = "58a35123e7aacbb00457fe0850c48c07676f8dd617ddf9165cc61a00ea503f50"
+
+[[copy]]
+function = "_ZNSt17_Function_handlerIFvSt16initializer_listIP22MultithreadedUpdatableEEZN3Map31createMultiThreadedUpdateRunnerEjE3$_0E9_M_invokeERKSt9_Any_dataOS3_"
+change = [{ old = "(u32)(MEM(U32, x24, 24))", new = "8u", times = 3 }]

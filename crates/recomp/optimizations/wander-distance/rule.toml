@@ -1,0 +1,8 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "fewer-instructions"]
+
+[functions]
+_ZN14WanderBehavior15executeInternalEv = "8be0a68eb39169660ce0b9d7499bc555af91b8c6a0e3d90d056e72fccee714cd"
+
+[[edit]]
+at = 0x680
+insert = "distance.h"

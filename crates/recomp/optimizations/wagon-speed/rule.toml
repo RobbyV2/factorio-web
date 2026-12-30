@@ -1,0 +1,6 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "merges-calls"]
+replace = "speed.cpp"
+
+[functions]
+_ZN7Vehicle30checkApplySpeedChangedTriggersEd = "19cbb2b8e591419a415ba2c3cfd894402e8681c0d110be306f9f1334b85373b5"
+_ZNK7Vehicle31isStopTriggerConditionSatisfiedEd = "6a0672ce22acd6b3c70c9d06d1da022aa4efaad203ea7cbaccf216ecb65cd015"

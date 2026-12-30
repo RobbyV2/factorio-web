@@ -13,7 +13,6 @@ use crate::{
     Program,
     border::{self, Border},
     lift::{Env, LOAD_BASE, Lifted},
-    profile::Profile,
     sem::Needs,
 };
 
@@ -105,7 +104,7 @@ struct Edit {
     insert: String,
 }
 
-/// What was written against the code of one version of the game: `optimizations/<version>/`
+/// Rules selected for one game version.
 #[derive(Default)]
 pub struct Optimizations {
     version: String,
@@ -197,7 +196,7 @@ impl Optimizations {
         crate::defined(archive)
     }
 
-    /// `bundle` is JSON: the version, and the files of its folder by path, such as lane/rule.toml
+    /// `bundle` is a JSON pair of the game version and files keyed by path, such as `lane/rule.toml`.
     pub fn new(bundle: &[u8], program: &[u8]) -> Result<Self> {
         let (version, mut files): (_, BTreeMap<String, String>) = serde_json::from_slice(bundle)?;
         let mut rules = BTreeMap::new();
@@ -487,7 +486,7 @@ impl Replacement {
     pub(crate) fn sample(
         &mut self,
         lifted: &BTreeMap<u64, Lifted>,
-        profile: &Profile,
+        sample: &mut impl FnMut(u64) -> bool,
         needs: &Needs,
         texts: &[String],
     ) {
@@ -504,7 +503,8 @@ impl Replacement {
             for &t in &body.callees {
                 declarations.insert(format!("f_{t:x}"));
                 let size = texts[needs.index[&t]].len();
-                if size <= remaining && profile.hot(t) && selected.insert(t) {
+                if size <= remaining && sample(t) {
+                    selected.insert(t);
                     remaining -= size;
                     pending.push(t);
                 }

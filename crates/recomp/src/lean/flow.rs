@@ -54,6 +54,7 @@ pub(super) struct Block {
     pub exits: Vec<Exit>,
     // it calls something that takes a number of rounds
     pub rounds: bool,
+    pub guarded: bool,
 }
 
 pub(super) struct Reader<'a> {
@@ -392,7 +393,20 @@ impl<'a> Reader<'a> {
         if n.kind != "CallExpr" {
             return Ok(None);
         }
-        if self.mine(n).is_some() {
+        if let Some(f) = self.mine(n) {
+            // The weak definition in dispatch.c can be replaced at link time.
+            if self.open.contains("border") && f.name == "border_crossed" {
+                ensure!(
+                    n.inner.len() == 1
+                        && n.typ()? == Ty::Void
+                        && f.inner.iter().any(|a| a.kind == "WeakAttr"),
+                    "expected the weak dispatch callback"
+                );
+                return Ok(Some(Callee {
+                    code: "(.host \"border_crossed\")".into(),
+                    ty: Ty::Void,
+                }));
+            }
             return Ok(None);
         }
         let name = n.callee()?;
@@ -420,6 +434,13 @@ impl<'a> Reader<'a> {
             }));
         }
         let code = if let Some(a) = address("f_").or_else(|| address("inline_")) {
+            if n.guarded {
+                self.block.guarded = true;
+                let pad = self.pad();
+                self.line(&format!(
+                    "pick (fun (k : Ctx → Mem → Step L R) => if active' c m then .call (.host \"border_crossed\") c m ({pad}) (fun c m _ => k c m) else k c m) fun c m =>"
+                ));
+            }
             format!("(.guest {a:#x})")
         } else if ["imp_", "hook_", "w_"].iter().any(|p| name.starts_with(p)) {
             format!("(.host \"{name}\")")
@@ -441,19 +462,23 @@ impl<'a> Reader<'a> {
         Ok(Some(Callee { code, ty: Ty::Void }))
     }
 
-    // Writes the call. What follows it goes on in the same block, with a new Ctx and memory.
-    fn perform(&mut self, f: &Callee, to: &[&'a Node], local: Option<Place>) -> R {
-        self.read("c");
-        self.read("m");
-        self.tests += 1;
-        let pad = match self.around.pad.clone() {
+    fn pad(&mut self) -> String {
+        match self.around.pad.clone() {
             None => "fun c m => .throw c m".to_owned(),
             Some(label) => {
                 let state = self.state(&label);
                 self.visit(&label);
                 format!("fun c m => .goto .{label} {state}")
             }
-        };
+        }
+    }
+
+    // Writes the call. What follows it goes on in the same block, with a new Ctx and memory.
+    fn perform(&mut self, f: &Callee, to: &[&'a Node], local: Option<Place>) -> R {
+        self.read("c");
+        self.read("m");
+        self.tests += 1;
+        let pad = self.pad();
         let v = if to.is_empty() && local.is_none() {
             "_"
         } else {

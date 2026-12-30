@@ -1,0 +1,8 @@
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "reads-ahead", "safe-relaxed", "differs-in-unused-memory"]
+replace = "signals.cpp"
+sample = ["_ZN16TrainSignalLogic23tryToReserveSignalsUpToER5Traind"]
+
+[functions]
+_ZN16TrainSignalLogic23tryToReserveSignalsUpToER5Traind = "7a7e002acb3fcd928bc2cc0c83743154bdad26b99b4be1681ab7bed1948b634c"
+_ZN16TrainSignalLogic16canReserveSignalEP14RailSignalBasebP5Train16CheckSignalState = "5b4a0e1fd1536c558cb86ea5c8044505b92c18fc6adbfd45eb021d5ce06ce2a9"
+_ZN16TrainSignalLogic5clearER5TrainPSt3setIP14RailSignalBaseSt4lessIS4_ESaIS4_EE = "9ab6fd661bf8d83405494ddcad364510833adacdcfe12666262993a06ee748a5"

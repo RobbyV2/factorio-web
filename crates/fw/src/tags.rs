@@ -1,13 +1,8 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, fmt::Write, fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::{bundle, choice, choice::Entry, list};
+use crate::{catalog::Catalog, choice, choice::Entry, list};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const RULES: &str = "crates/recomp/optimizations";
@@ -23,7 +18,7 @@ const PLACE: &str = "webgl2-only webgpu-only 64-bit-only site-only needs-a-profi
 // The game world stays the same even with these. Without them, so do the picture and what the game reads.
 const DIFFERENCE: &str = "differs-in-camera-motion differs-in-unused-memory differs-in-draw-times differs-in-moment-of-saving \
     differs-in-moment-of-logging differs-in-sound-delay differs-in-distant-sprites differs-in-distant-shadows-and-smoke \
-    differs-in-smoothness-of-windows differs-in-smoothness-of-sounds";
+    differs-in-smoothness-of-windows differs-in-smoothness-of-sounds differs-in-worker-scheduling";
 // Nobody playing can tell, or a player can: that is off until asked for.
 const RELAXED: &str = "safe-relaxed unsafe-relaxed";
 
@@ -72,18 +67,22 @@ fn folders(dir: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-/// Every optimization, the rules named by version, or what is wrong with one
-pub fn read() -> Result<BTreeMap<String, Entry>> {
+pub fn catalog() -> Result<Catalog> {
+    Catalog::load(&Path::new(ROOT).join(RULES))
+}
+
+pub fn entries(catalog: &Catalog) -> Result<choice::List> {
     let mut entries = choice::general()?;
-    for folder in folders(RULES)?.iter().map(|v| folders(v)) {
-        for folder in folder? {
-            let text = fs::read_to_string(Path::new(ROOT).join(&folder).join("rule.toml"))
-                .with_context(|| folder.clone())?;
-            let mut entry: Entry = toml::from_str(&text).with_context(|| folder.clone())?;
-            let name = folder[RULES.len() + 1..].to_owned();
-            entry.files.push(folder);
+    for version in catalog.versions() {
+        for name in catalog.names(version) {
+            let folder = catalog.dir().join(name);
+            let text = fs::read_to_string(folder.join("rule.toml"))
+                .with_context(|| folder.display().to_string())?;
+            let mut entry: Entry =
+                toml::from_str(&text).with_context(|| folder.display().to_string())?;
+            entry.files.push(folder.to_string_lossy().into_owned());
             entry.switch = true;
-            entries.insert(name, entry);
+            entries.insert(format!("{version}/{name}"), entry);
         }
     }
     for (name, entry) in &entries {
@@ -113,13 +112,14 @@ pub fn read() -> Result<BTreeMap<String, Entry>> {
 /// A table of those that have all the given tags: + is in the build of a choice, - is left out, and the others always are
 pub fn table(tags: &[String], choice: &str) -> Result<String> {
     known(tags)?;
-    let mut entries = read()?;
+    let catalog = catalog()?;
+    let mut entries = entries(&catalog)?;
     let names: Vec<String> = entries.keys().cloned().collect();
+    let elsewhere = elsewhere(&names);
     let mut off = BTreeSet::new();
-    for folder in folders(RULES)? {
-        let version = &folder[RULES.len() + 1..];
-        let list = choice::list(&bundle(&Path::new(ROOT).join(&folder))?)?;
-        for name in choice::off(&list, choice, &elsewhere(&names))? {
+    for version in catalog.versions() {
+        let list = choice::list(&catalog.bundle(version)?)?;
+        for name in choice::off(&list, choice, &elsewhere)? {
             off.insert(format!("{version}/{name}"));
             off.insert(name);
         }
@@ -138,13 +138,6 @@ pub fn table(tags: &[String], choice: &str) -> Result<String> {
     Ok(table)
 }
 
-/// The folder of the newest version with rules
-pub fn newest() -> Result<PathBuf> {
-    let number = |f: &String| -> Vec<u32> { f.split(['/', '.']).flat_map(str::parse).collect() };
-    let newest = folders(RULES)?.into_iter().max_by_key(number);
-    Ok(Path::new(ROOT).join(newest.context("no rules of any version")?))
-}
-
 /// The names without their version
 pub fn elsewhere(names: &[String]) -> BTreeSet<&str> {
     let names = names.iter();
@@ -156,8 +149,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_entry_is_right() {
-        read().unwrap();
+    fn every_entry_is_right() -> Result<()> {
+        let catalog = catalog()?;
+        let entries = entries(&catalog)?;
+        for version in catalog.versions() {
+            let list = choice::list(&catalog.bundle(version)?)?;
+            for name in catalog.names(version) {
+                let entry = &entries[&format!("{version}/{name}")];
+                assert_eq!(entry.tags, list[name].tags);
+                assert!(
+                    entry
+                        .files
+                        .iter()
+                        .any(|p| Path::new(p) == catalog.dir().join(name))
+                );
+            }
+        }
+        Ok(())
     }
 
     // A switch is a pass of the translator, or the runtime looks it up in one of the files.

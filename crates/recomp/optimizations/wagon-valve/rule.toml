@@ -1,0 +1,11 @@
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "game-update", "skips-work"]
+replace = "valve.cpp"
+
+[functions]
+_ZNK10FluidWagon20getTankValvePositionEh9NamedBoolI15SnapToSpriteTagE = "2d61aa84adfaf4880f0ac2e478fe47ba2025daf28d2d75ebda2ca4f3c9bdc978"
+_ZNK12RollingStock11getDrawDataEv = "be8eeac61291a71d06b0e60f98efe32d6f1efcaa42498d8e0284e6c72bd759b1"
+_ZN15SimpleRailJoint11moveNaturalEd = "6a3220e322f23cd5dc2b5f7d961f398ef227d4b9e984d95039fe1cf17ce93963"
+_ZNK13RailPrototype9getHeightE13RailDirectiond = "a4576fe3c80f353c45af5d15ff2185d5fed68d1d0ccb8cdd82f7ab24a10524c2"
+_ZNK21StraightRailPrototype11getPositionEPK4Rail13RailDirectiond = "61ae63ab9448c787a85c97f74bb9970d306531e86b796a032d21689033eb6942"
+_ZNK6Vector14getOrientationEv = "485f6b0532eb60c1899b96cf0801ed053f880014384c9fe4e2922f2585df0b46"
+_ZN4Math4atanEd = "590d06481a5e64a937af3640808e5088175c1a7bc6a60f79c4a9def0308ab362"

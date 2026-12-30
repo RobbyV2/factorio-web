@@ -1,0 +1,47 @@
+tags = ["tested-byte-for-byte", "game-update", "reads-ahead", "safe-relaxed", "differs-in-unused-memory"]
+replace = "read.cpp"
+sample = [
+  "_ZN8Inserter6updateEv",
+  "_ZN4Unit6updateEv",
+  "_ZN15CraftingMachine6updateEv",
+  "_ZN24AutomatedTrainController6updateEv",
+  "_ZN3Lab6updateEv",
+  "_ZN8Asteroid6updateEv",
+  "_ZN17AsteroidCollector6updateEv",
+  "_ZN11MiningDrill6updateEv",
+  "_ZN12EnemySpawner6updateEv",
+  "_ZN13SpiderVehicle6updateEv",
+  "_ZN12OffshorePump6updateEv",
+  "_ZN7Reactor6updateEv",
+  "_ZN8Roboport6updateEv",
+]
+
+[functions]
+_ZN7Surface6updateEv = "37c0921f6c72df122d90a7ae2003ed383be668313d4ea69af77e79c0a19b03e9"
+_ZN3MapD2Ev = "bb9b57d3c994ea146441d83f91a1975ecb0c16371fbf620d30db38bba1a1f9e6"
+_ZN4Unit6updateEv = "62b0542196a9dd89661c27ff3a0f1f1bc53fb43068bf3bd93d7c9716502bcabb"
+_ZN8Inserter6updateEv = "e45eab5fb59c92877b4cce4ff8e128a37344c92495c8a6499d725b58a6b20011"
+_ZN15CraftingMachine6updateEv = "d11d0618a790a3f96117112004aac7e60282e1c73bb4802ea9478b3045f2ea5a"
+_ZN24AutomatedTrainController6updateEv = "1976bd5e77d77a2f889cf79f9685fb1db6c9bd3c0edb934d4480065d1f003c06"
+_ZN3Lab6updateEv = "137f38d14d4bd4b801e3d7ceb77aac17602fae553ef4e6bfffd42f80d75ce556"
+_ZN8Asteroid6updateEv = "a556f463bbfcb0e13388fd3c854fcf33b8d9e27c7e3753563e5b2c3c76e8c7ee"
+_ZN17AsteroidCollector6updateEv = "de233f1879429519fcedc8602af6586944d02e224570dbf1f927ca84e1a8c2db"
+_ZN11MiningDrill6updateEv = "cf42128ad8cb87a506515eb04937291a69346c462ed0809c1753b564fbeb416c"
+_ZN12EnemySpawner6updateEv = "531483a6272eb5aac6500e9dce017f4522adcb937d928d59f83a6a570ac95747"
+_ZN13SpiderVehicle6updateEv = "cf4eef785a255990d104848decbd9b11219904062f79df0bcf5c367fda932b56"
+_ZN12OffshorePump6updateEv = "66d41ef51df5ce732e5d7e2d7989bd9b267efb12cdbb26651d8cab23a1999a01"
+_ZN7Reactor6updateEv = "8a95b409caee850343b47e1fb7c7c33bdc1a3d86e0e3c1fa739fc966847675ae"
+_ZN8Roboport6updateEv = "af18fa8998d6d6a8e0980fd01cd93b2501dbf6622b68efdcb2234ebe4ebe71a8"
+
+[[edit]]
+function = "_ZN7Surface6updateEv"
+at = 0x3a58
+insert = """{
+  u64 at_ = x19 - 1 < (pages_ << 16) - 5489 ? x19 : 1;
+  (void)__atomic_load_n((volatile u8 *)M(at_) + 0, __ATOMIC_RELAXED);
+  (void)__atomic_load_n((volatile u8 *)M(at_) + 5184, __ATOMIC_RELAXED);
+  (void)__atomic_load_n((volatile u8 *)M(at_) + 5240, __ATOMIC_RELAXED);
+  (void)__atomic_load_n((volatile u8 *)M(at_) + 5288, __ATOMIC_RELAXED);
+  (void)__atomic_load_n((volatile u8 *)M(at_) + 5488, __ATOMIC_RELAXED);
+}
+"""

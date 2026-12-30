@@ -197,9 +197,27 @@ fn split(text: &str) -> Result<Vec<Source<'_>>> {
             text,
             entry: "",
         });
-        rest = &body[end + "\n#undef RA\n".len()..];
+        rest = body[end..]
+            .strip_prefix("\n#undef RA\n")
+            .context("end of function")?;
     }
     Ok(out)
+}
+
+pub fn edited(old: &str, new: &str, function: &str) -> Result<bool> {
+    fn body<'a>(text: &'a str, name: &str) -> Result<&'a str> {
+        let mut matches = split(text)?.into_iter().filter(|f| f.name == name);
+        let f = matches
+            .next()
+            .with_context(|| format!("no body for {name}"))?;
+        ensure!(matches.next().is_none(), "duplicate body for {name}");
+        ensure!(
+            f.text.starts_with(&format!("void {name}(Ctx *c) {{\n")),
+            "wrong signature for {name}"
+        );
+        Ok(f.text)
+    }
+    Ok(body(old, function)? != body(new, function)?)
 }
 
 // The functions of one emitted file, named by their C names; copies private to a file carry its name.
@@ -785,8 +803,13 @@ struct Pointers<'a> {
     table: BTreeMap<u64, &'a str>,
     // functions a runtime wrapper gets
     wrapped: HashSet<&'a str>,
+    chains: HashMap<u64, Vec<&'a str>>,
     // addresses the runtime takes itself
     taken: Vec<u64>,
+}
+
+pub fn wrappers<'a>(p: &Program, dispatch: &'a str) -> Result<HashMap<u64, Vec<&'a str>>> {
+    Ok(pointers(&Image(p, &[]), dispatch)?.chains)
 }
 
 // Each entry of the dispatch table must name the function at its address: directly, or through a group function whose
@@ -796,6 +819,7 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
     let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
     let (mut group, mut table) = ("", BTreeMap::new());
     let (mut wrapped, mut taken) = (HashSet::new(), Vec::new());
+    let mut chains = HashMap::<u64, Vec<&str>>::new();
     let mut within = HashMap::new();
     for line in dispatch.lines() {
         if let Some(rest) = line.strip_prefix("static void group_") {
@@ -817,6 +841,10 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
                 bail!("dispatch entry {line}")
             };
             let slot: usize = slot.parse()?;
+            ensure!(
+                slot == 0 || name.starts_with("group_"),
+                "dispatch entry {line}"
+            );
             let name = match name.strip_prefix("group_") {
                 Some(g) => *groups
                     .get(g)
@@ -864,6 +892,7 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
                 "wrapper {line}"
             );
             // Wrappers are emitted inside out, ending at the entry w_<address>.
+            chains.entry(a).or_default().push(wrapper);
             match within.insert(a, (n, name)) {
                 Some((inner, next)) => ensure!(
                     n.checked_add(1) == Some(inner) && f == next,
@@ -886,13 +915,19 @@ fn pointers<'a>(image: &Image, dispatch: &'a str) -> Result<Pointers<'a>> {
         }
     }
     ensure!(
-        within.values().all(|&(n, _)| n == 1),
+        within
+            .iter()
+            .all(|(a, &(n, name))| n == 1 && table.get(a) == Some(&name))
+            && table
+                .iter()
+                .all(|(a, t)| !t.starts_with("w_") || within.contains_key(a)),
         "incomplete wrapper chain"
     );
     ensure!(!table.is_empty(), "no dispatch table");
     Ok(Pointers {
         table,
         wrapped,
+        chains,
         taken,
     })
 }
@@ -1354,6 +1389,7 @@ pub fn run(p: &Program, out: &Path, inserts: &[Insert]) -> Result<Report> {
     let Pointers {
         table,
         wrapped,
+        chains: _,
         taken,
     } = pointers(&image, &dispatch)?;
     let mut pointed = wrapped;
@@ -2020,6 +2056,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_named_body_counts_as_an_edit() -> Result<()> {
+        let body = "#define RA GX(0)\nvoid f_1(Ctx *c) {\nreturn;\n}\n#undef RA\n";
+        let other = body.replace("f_1", "inline_1");
+        let before =
+            format!("void f_1(Ctx *);\n{other}__attribute__((hot)) void f_1(Ctx *);\n{body}");
+        let after = before.replacen("return;", "c->x[0] = 0;", 1);
+        assert!(!edited(&before, &after, "f_1")?);
+        assert!(edited(
+            &before,
+            &after.replace("return;", "c->x[1] = 0;"),
+            "f_1"
+        )?);
+        for bad in [
+            other,
+            format!("{before}{body}"),
+            body.replace("*c)", "*c, int i)"),
+            body.trim_end().into(),
+        ] {
+            assert!(edited(&bad, &before, "f_1").is_err());
+            assert!(edited(&before, &bad, "f_1").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wrappers_reach_the_original_in_order() {
         let symbols = BTreeMap::from([("wrap_walk".into(), true)]);
         let p = Program::stand_in(&symbols);
@@ -2033,6 +2094,10 @@ mod tests {
             text::BASE + a
         );
         let found = pointers(&image, &dispatch).unwrap();
+        assert_eq!(
+            found.chains[&a],
+            ["wrap_walk_3", "wrap_walk_2", "wrap_walk"]
+        );
         assert_eq!(found.wrapped.len(), 1);
         assert!(found.wrapped.contains(format!("f_{a:x}").as_str()));
         for (old, new) in [
@@ -2046,6 +2111,8 @@ mod tests {
             ("void w_", "void w1_"),
             ("void w_", "void missing_"),
             ("c, f_", "c, f_1"),
+            (", 0, w_", ", 0, f_"),
+            (", 0, w_", ", 1, w_"),
         ] {
             assert!(
                 pointers(&image, &dispatch.replace(old, new)).is_err(),

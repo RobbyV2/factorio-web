@@ -1,0 +1,129 @@
+# resting-turret-marks takes marks back that no longer hold.
+tags = ["tested-byte-for-byte", "tested-by-planted-mistakes", "game-update", "skips-work", "safe-relaxed", "differs-in-unused-memory"]
+needs = "resting-turret-marks"
+
+[functions]
+_ZNK16EntityWithHealth12getMaxHealthEv = "ed68ed4db35495256cf5e5d459ce01ded5b6c9a516229bb79ad6d8591f3afcda"
+_ZNK15EntityWithOwner10getQualityEv = "73cf75a48d5549d3d29add6d814eb2ca2f81681281fee41ab3f1a71a476cf1ad"
+_ZNK24EntityWithOwnerPrototype10hasQualityEv = "05ef5ce2a4a59c6efb5c79f997159aceb11143183b0bac60ac493dc795825bf1"
+__aarch64_ldadd8_acq_rel = "7c7131ce6d62d6e0400028ae683bd9dc5c5ea3421af9d46daaf7cc4f62e98bd6"
+_ZN19TurretTargetManager7prepareE7MapTickj = "72d73b5820467181f234f2bae7dee7a55252823b56a7c8eff0242cb59f9fb1b5"
+_ZN14TargetingLogic16findNearestEnemyER6Turret = "6f99d97f62e3f64bd2d4bd787d2728146e2a4ec0432a3bf6c986c8a3a56f8350"
+_ZN21TargetingLogicHelpersL18getTargetPredicateERK6Turret = "22acd2cf24b5f892e62075f4e0925692b551d6b38258d2f1ca82f2c116764e37"
+_ZNK6Turret16getRangeModifierEv = "bfac7242d3125a1dba40deee4ce9c6d6d53e2d2cc39c543ef3c63700b4e4920e"
+_ZNK15EntityWithOwner10getForceIDEv = "e90de5d65fc995b639c37fcda06fd3ed3dcebacfeb9b4ec6f426d90c4e553190"
+_ZN19TurretTargetManager6updateEj = "61cdb7a179d31b24a21afa66914e5b6bdc36642490dbe443a5c6c1169bb50166"
+_ZN19TurretTargetManager6finishEv = "d9991e2dba323e540f2e2b8b6d74d44eebfd8270e68ada6f4be8093f755e0b46"
+_ZN6Turret12finishUpdateEbb = "e747a533c8702897127eb25e2206b3156f5b57e3496e242dab2884f7dd8ad8fe"
+_ZNK6Turret17getAnimationSpeedERK20TurretAnimationSpeed = "77a1b2492df5c4b97dbb47d01e0b794b09302003ef883a0905e707921da4e0fb"
+_ZN6Turret17updateActiveStateEv = "c3ab4af8d7ac17d44eb54bbde7debbcedcd56ba63500387f0fb3fbcab0d5d6c5"
+_ZNK6Turret13hasToBeActiveEv = "f8230f727352f285907d3e6808ffbc026247067db699c6aa4284c52048890b8c"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x64
+before = true
+insert = """
+{
+  u64 offset_ = x20 & 7;
+  if (!x0) goto search;
+  if (x22 >= 128 && (!offset_ || MEM(U64, x21 + ((x20 - 1) << 3), 0) <= 8)) goto group_guard;
+  goto search;
+}
+"""
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x64
+before = true
+insert = "group_guard: "
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x64
+before = true
+insert = "idle.h"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x64
+before = true
+insert = "search: "
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x68
+insert = """
+{
+  // Only a null search and an animation fixed point can start a run.
+  u64 turret_ = MEM(U64, x23 + (x20 << 5), 8), table_ = MEM(U64, turret_, 0);
+  u64 prototype_, attack_, category_, bonus_;
+  f32 speed_, factor_ = 1.0f;
+  u32 was_, is_;
+  if (x0) goto moving;
+  if (MEM(U8, turret_, 336)) goto moving;
+  if (MEM(U8, turret_, 339)) goto moving;
+  if (MEM(U8, turret_, 209) != 3) goto moving;
+  if (MEM(U64, turret_, 392)) goto moving;
+  if (MEM(U64, table_, 4864) != @_ZNK6Turret13hasToBeActiveEv) goto moving;
+  prototype_ = MEM(U64, turret_, 72);
+  attack_ = MEM(U64, prototype_, 1840);
+  if (attack_) {
+    category_ = MEM(U64, attack_, 216);
+    // the game's assertion
+    if (category_ == MEM(U64, attack_, 224)) goto moving;
+    bonus_ = MEM(U64, MEM(U64, turret_, 152), 584);
+    factor_ = fcvt32(fadd64(MEM(F64, bonus_ + ((u64)MEM(U8, category_, 0) << 3), 0), 1.0));
+  }
+  speed_ = __builtin_bit_cast(f32, MEM(U32, prototype_ + (MEM(U8, turret_, 337) == 1 ? 9332 : 9328), 0));
+  was_ = MEM(U32, turret_, 380);
+  is_ = __builtin_bit_cast(u32, fminnm32(fadd32(__builtin_bit_cast(f32, was_), fmul32(speed_, factor_)), 1.0f));
+  if (is_ == 0x3f800000u) is_ = 0;
+  if (is_ != was_) goto moving;
+
+  goto single_idle;
+}
+"""
+
+[[edit]]
+function = "_ZN19TurretTargetManager6finishEv"
+at = 0x70
+insert = "skip.h"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x5c
+before = true
+insert = "claim.h"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x60
+before = true
+insert = "member: "
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x44
+insert = "next.h"
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x68
+insert = "single_idle: "
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x68
+insert = """
+{
+  u64 slot_ = x21 + (x20 << 3);
+  MEM(U64, slot_, 0) = 1;
+  goto L+44;
+}
+"""
+
+[[edit]]
+function = "_ZN19TurretTargetManager6updateEj"
+at = 0x68
+insert = "moving: "

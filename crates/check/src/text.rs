@@ -323,7 +323,8 @@ const COMPARES: [&str; 8] = [
     "csub32", "csub64", "cadd32", "cadd64", "cand32", "cand64", "cfcmp32", "cfcmp64",
 ];
 // the other names of rt.h an expression may use
-const HELPERS: [&str; 121] = [
+const HELPERS: [&str; 122] = [
+    "PRIMARY_CACHE",
     "border_list",
     "border_next",
     "border_done",

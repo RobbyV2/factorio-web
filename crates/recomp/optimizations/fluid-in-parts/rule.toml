@@ -1,0 +1,16 @@
+tags = ["tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "game-update", "several-threads", "fewer-instructions", "skips-work"]
+replace = "fluid.cpp"
+
+[functions]
+_ZN16FluidFlowManager7prepareE7MapTickj = "0d5e2e39da0e861bd1c4ff2634c9b51dc0c64d8754112ed0fd99f6840b84a496"
+_ZN16FluidFlowManager6finishEv = "4ea9c0a67067c59eca6a028255a382089f08892a79b496b469986ca4925a6233"
+_ZN16FluidFlowManager6updateEj = "add6db93ab5a4e79762b20a2088dacea580b8e40325487ea02516db01f5a4bed"
+_ZN11FluidBuffer11getFlowRateERKS_S1_ = "a8fbab662e34836bc5b029b6d67e3cd7524b6a53a5fbc3b2075ccd62cd45bbaa"
+_ZN11FluidBuffer9takeFluidER5Fluid24FixedPointNumberTemplateIlLj24ELb1EE = "0f24e1c037621cb7615c779f2eeebc850485d0e1037ac1c1ae54017ad9cf3dab"
+
+[[copy]]
+function = "_ZN16FluidFlowManager6updateEj"
+change = [
+  { old = "x24 = 0ull | 0ull;", new = "x24 = movePrefix(c, x19, x23);" },
+  { old = "x0 = x0 - x20;", new = "x0 = duration(x19, x0 - x20);" },
+]

@@ -38,7 +38,7 @@ pub struct Options<'a> {
     pub to: &'a [String],
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Node {
     id: String,
@@ -58,10 +58,12 @@ struct Node {
     selected: bool,
     is_arrow: bool,
     is_postfix: bool,
+    #[serde(skip)]
+    guarded: bool,
     inner: Vec<Node>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct Named {
     qual_type: String,
@@ -347,19 +349,21 @@ fn falls(stmts: &[Node]) -> bool {
 }
 
 // Macros whose expansion says less than their meaning. A jump calls the address or passes it on as a transfer.
-const PRELUDE: &str = r#"#include "rt.h"
+const PRELUDE: &str = r#"#include <rt.h>
 extern "C" void lean_barrier(void);
 extern "C" void lean_jump(Ctx *, u64);
 #undef BARRIER
 #define BARRIER lean_barrier()
 #undef BORDER
-#define BORDER
+#undef JUMP
+#define JUMP(a) { return lean_jump(c, a); }
+"#;
+
+const ALONE: &str = r#"#define BORDER
 #undef BORDER_MEM
 #define BORDER_MEM MEM
 #undef BORDER_STORE
 #define BORDER_STORE(...) 0
-#undef JUMP
-#define JUMP(a) { return lean_jump(c, a); }
 "#;
 
 // The address in the name of an emitted function or one of its copies
@@ -393,15 +397,29 @@ fn cut(text: &str, addresses: &[&str]) -> String {
 }
 
 // The declarations of the text, in a namespace of their own, or those of rt.h whose names contain `helper`
-fn parse(o: &Options, text: &str, helper: Option<&str>) -> Result<Vec<Node>> {
+fn parse(o: &Options, text: &str, helper: Option<&str>, subject: Subject) -> Result<Vec<Node>> {
     // the syntax tree leaves out what an __asm__ says
     for (i, _) in text.match_indices("__asm__") {
+        let alias = || {
+            let line = text[..i].rsplit('\n').next()?;
+            line.strip_prefix("extern u32 off_")?
+                .strip_suffix(' ')?
+                .parse::<u32>()
+                .ok()?;
+            let key = text[i..]
+                .lines()
+                .next()?
+                .strip_prefix("__asm__(\"off_")?
+                .strip_suffix("\");")?;
+            (!key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                .then_some(())
+        };
         let rest = text[i..]
             .strip_prefix("__asm__(\"\" : \"+r\"(")
             .and_then(|r| r.split_once("));"));
         let name = |s: &str| s.chars().all(|c| c.is_alphanumeric() || c == '_');
         ensure!(
-            rest.is_some_and(|(s, _)| name(s)),
+            rest.is_some_and(|(s, _)| name(s)) || alias().is_some(),
             "an __asm__ other than one that names a local"
         );
     }
@@ -410,12 +428,21 @@ fn parse(o: &Options, text: &str, helper: Option<&str>) -> Result<Vec<Node>> {
         .split_inclusive('\n')
         .partition(|l| l.starts_with("#include"));
     let includes = includes.concat().replace("#include \"rt.h\"\n", "");
+    let (bits, border) = match subject {
+        Subject::Wrapper { bits, .. } => (
+            bits,
+            "extern \"C\" void lean_border(void);\n#define BORDER lean_border()\n",
+        ),
+        Subject::Functions(bits) => (bits, ALONE),
+        Subject::Group => (64, ALONE),
+    };
     let text = format!(
-        "{PRELUDE}{includes}namespace lean_text {{\n{}\n}}\n",
+        "{PRELUDE}{border}{includes}namespace lean_text {{\n{}\n}}\n",
         code.concat()
     );
     let mut clang = Command::new(o.clang)
-        .args("--target=wasm64-unknown-emscripten -pthread -msimd128 -mtail-call -fwasm-exceptions".split(' '))
+        .arg(format!("--target=wasm{bits}-unknown-emscripten"))
+        .args("-pthread -msimd128 -mtail-call -fwasm-exceptions".split(' '))
         .args("-fno-strict-aliasing -ffp-contract=off -Wno-c++11-narrowing -Wno-c99-designator -w -x c++ -fsyntax-only -Xclang -ast-dump=json -Xclang".split(' '))
         .arg(format!("-ast-dump-filter={}", helper.unwrap_or("lean_text")))
         .arg("--sysroot")
@@ -450,6 +477,7 @@ struct Text<'a> {
     // the definition, by the id of any declaration
     bodies: HashMap<&'a str, &'a Node>,
     variables: HashMap<&'a str, &'a Node>,
+    globals: HashMap<&'a str, &'a Node>,
     // variables and enumerators with a value
     constants: HashMap<&'a str, &'a Node>,
     // by the name in C: the fields by theirs, with their names in Lean. A Ctx at the start is left out.
@@ -468,7 +496,13 @@ impl<'a> Text<'a> {
     fn new(nodes: &'a [Node]) -> R<Self> {
         let mut t = Self::default();
         let mut earlier = HashMap::new();
-        t.add(nodes, &mut earlier)?;
+        for n in nodes {
+            let top = match &n.kind[..] {
+                "NamespaceDecl" => &n.inner[..],
+                _ => std::slice::from_ref(n),
+            };
+            t.add(top, &mut earlier, true)?;
+        }
         // a definition also stands for the declarations before it
         for f in t.functions.clone() {
             let mut id = &f.previous_decl[..];
@@ -480,7 +514,12 @@ impl<'a> Text<'a> {
         Ok(t)
     }
 
-    fn add(&mut self, nodes: &'a [Node], earlier: &mut HashMap<&'a str, &'a str>) -> R {
+    fn add(
+        &mut self,
+        nodes: &'a [Node],
+        earlier: &mut HashMap<&'a str, &'a str>,
+        global: bool,
+    ) -> R {
         for n in nodes {
             match &n.kind[..] {
                 "FunctionDecl" => {
@@ -493,6 +532,9 @@ impl<'a> Text<'a> {
                 "VarDecl" | "EnumConstantDecl" => {
                     if n.kind == "VarDecl" {
                         self.variables.insert(&n.id, n);
+                        if global {
+                            self.globals.insert(&n.name, n);
+                        }
                     }
                     let fixed = n.kind != "VarDecl" || n.ty.qual_type.starts_with("const ");
                     if let Some(v) = n.inner.iter().find(|_| fixed) {
@@ -519,7 +561,7 @@ impl<'a> Text<'a> {
                 _ => {}
             }
             if n.kind != "FunctionDecl" || n.body().is_some() {
-                self.add(&n.inner, earlier)?;
+                self.add(&n.inner, earlier, global && n.kind == "LinkageSpecDecl")?;
             }
         }
         Ok(())
@@ -627,6 +669,44 @@ impl<'a> Text<'a> {
     fn body_of(&self, call: &Node) -> Option<&'a Node> {
         let d = call.inner.first()?.bare().referenced_decl.as_ref()?;
         self.bodies.get(&d.id[..]).copied()
+    }
+
+    fn dispatcher(&self, find: &Node, worker: bool) -> R {
+        fn count(n: &Node, test: &impl Fn(&Node) -> bool) -> usize {
+            usize::from(test(n)) + n.inner.iter().map(|c| count(c, test)).sum::<usize>()
+        }
+        for name in ["guest_targets", "near", "border_on"] {
+            let global = self.globals.get(name);
+            let reads = count(find, &|n| {
+                n.referenced_decl
+                    .as_ref()
+                    .is_some_and(|d| global.is_some_and(|v| v.id == d.id))
+            });
+            let bound = reads == count(find, &|n| n.names(name));
+            if name == "guest_targets" {
+                ensure!(reads == 1 && bound, "expected the dispatch table");
+                continue;
+            }
+            ensure!(
+                bound
+                    && reads == usize::from(worker)
+                    && (name != "near" || global.is_some() == worker),
+                "dispatch bitmap or flag {name} does not match the selected worker"
+            );
+        }
+        let crossed = self.function("border_crossed")?;
+        ensure!(
+            crossed.body().is_some_and(|b| b.inner.is_empty()),
+            "expected an empty border_crossed"
+        );
+        let calls = count(find, &|n| {
+            n.kind == "CallExpr" && self.body_of(n).is_some_and(|f| f.id == crossed.id)
+        });
+        ensure!(
+            calls == usize::from(worker),
+            "preprocessed dispatch callback does not match the selected worker"
+        );
+        Ok(())
     }
 
     fn reading(&self, name: &str) -> bool {
@@ -796,6 +876,31 @@ impl<'a> Text<'a> {
     ) -> R<Helper> {
         let mut r = Reader::new(self, 0);
         (r.helper, r.by_place) = (true, by_place);
+        if name == "guest_find" {
+            let bytes = match self.globals.get("near") {
+                Some(v) => match v.typ()? {
+                    Ty::Array(t, n)
+                        if n > 0
+                            && t.width() == 8
+                            && v.ty.qual_type.starts_with("const ")
+                            && has(v, "InitListExpr") =>
+                    {
+                        n
+                    }
+                    _ => bail!("the dispatch bitmap"),
+                },
+                None => 0,
+            };
+            let _ = writeln!(
+                self.out.borrow_mut(),
+                "\nstructure Border where\n  active : U32\n  mask : U32 → U8\n\ndef nearBytes : Nat := {bytes}"
+            );
+            r.open.insert("border".into());
+            self.kinds
+                .borrow_mut()
+                .insert("border".into(), "Border".into());
+            r.ever.extend(["c".to_owned(), "m".to_owned()]);
+        }
         let mut scope = HashSet::new();
         if let Some(ty) = &self.object {
             r.types.insert("own".to_owned(), ty.clone());
@@ -1216,7 +1321,26 @@ fn read<'a>(
 /// The definitions of functions of a text, or of all: an emitted one with its replacement beside it, any other by its
 /// own name
 pub fn lean(o: &Options, functions: &[&str], old: &str, new: Option<&str>) -> Result<String> {
-    translate(o, functions, old, new, false)
+    let read = |bits| translate(o, functions, old, new, Subject::Functions(bits));
+    let wide = read(64)?;
+    if functions.contains(&"guest_find") {
+        ensure!(read(32)? == wide, "different dispatch lookup on wasm32");
+    }
+    Ok(wide)
+}
+
+pub fn dispatch_bitmap(text: &str) -> R<Option<&str>> {
+    let mut masks = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("static const u8 near[] = "));
+    let mask = masks.next();
+    ensure!(masks.next().is_none(), "duplicate dispatch bitmap");
+    mask.map(|s| {
+        s.strip_prefix('{')
+            .and_then(|s| s.strip_suffix("};"))
+            .context("invalid dispatch bitmap")
+    })
+    .transpose()
 }
 
 pub fn group_member(o: &Options, function: &str, text: &str) -> Result<String> {
@@ -1225,7 +1349,20 @@ pub fn group_member(o: &Options, function: &str, text: &str) -> Result<String> {
         "expected a whole function"
     );
     ensure!(address(function).is_some(), "expected an emitted function");
-    translate(o, &[function], text, None, true)
+    translate(o, &[function], text, None, Subject::Group)
+}
+
+#[derive(Clone, Copy)]
+enum Subject<'a> {
+    Functions(u8),
+    Group,
+    Wrapper {
+        symbol: &'a str,
+        entry: u64,
+        bits: u8,
+        dispatch: &'a str,
+        worker: bool,
+    },
 }
 
 fn translate(
@@ -1233,7 +1370,7 @@ fn translate(
     functions: &[&str],
     old: &str,
     new: Option<&str>,
-    group: bool,
+    subject: Subject<'_>,
 ) -> Result<String> {
     let mut out = format!(
         "prelude\nimport Rt\nopen Rt\nset_option linter.unusedVariables false\nset_option maxRecDepth 100000\n\n/- As `fw lean` read it. Generated. -/\nnoncomputable section\nnamespace {}\n",
@@ -1245,7 +1382,8 @@ fn translate(
             [] => text.to_owned(),
             _ => cut(text, &addresses),
         };
-        let nodes = parse(o, &part, None).with_context(|| format!("reading the {which} text"))?;
+        let nodes =
+            parse(o, &part, None, subject).with_context(|| format!("reading the {which} text"))?;
         // The single-threaded model would erase the ordering of these accesses.
         fn ordered(n: &Node) -> bool {
             n.kind == "AtomicExpr"
@@ -1253,13 +1391,27 @@ fn translate(
                 || n.inner.iter().any(ordered)
         }
         ensure!(
-            !group || !nodes.iter().any(ordered),
+            !matches!(subject, Subject::Group) || !nodes.iter().any(ordered),
             "ordered access in group"
         );
         Ok::<_, anyhow::Error>(nodes)
     };
-    let old = nodes("old", old)?;
+    let source = old;
+    let old = nodes("old", source)?;
     let new = new.map(|t| nodes("new", t)).transpose()?;
+    let new = match (new, subject) {
+        (
+            Some(nodes),
+            Subject::Wrapper {
+                symbol,
+                entry,
+                dispatch,
+                worker,
+                ..
+            },
+        ) => Some(wrapped(nodes, symbol, entry, dispatch, worker)?),
+        (nodes, _) => nodes,
+    };
     let old = Text::new(&old)?;
     let new = new.as_deref().map(Text::new).transpose()?;
     let all: Vec<_> = old.functions.iter().map(|f| &f.name[..]).collect();
@@ -1281,12 +1433,22 @@ fn translate(
                 versions.push((which, v));
             }
             let within = functions.len() > 1;
-            emit(o, &versions, within.then_some(*name), &mut out)?;
+            emit(
+                o,
+                &versions,
+                within.then_some(*name),
+                matches!(subject, Subject::Wrapper { .. }),
+                &mut out,
+            )?;
         } else if old.functions.iter().any(|f| f.name == *name) {
-            old.helper(old.function(name)?)?;
+            let f = old.function(name)?;
+            if *name == "guest_find" {
+                old.dispatcher(f, dispatch_bitmap(source)?.is_some())?;
+            }
+            old.helper(f)?;
         } else {
             // of rt.h
-            let nodes = parse(o, "", Some(name))?;
+            let nodes = parse(o, "", Some(name), subject)?;
             let text = Text::new(&nodes)?;
             text.helper(text.function(name)?)?;
             let new = text.take(&out, [].iter());
@@ -1299,7 +1461,13 @@ fn translate(
     Ok(out)
 }
 
-fn emit(o: &Options, versions: &[(&str, Version)], within: Option<&str>, out: &mut String) -> R {
+fn emit(
+    o: &Options,
+    versions: &[(&str, Version)],
+    within: Option<&str>,
+    wrapper: bool,
+    out: &mut String,
+) -> R {
     let mut fields = BTreeMap::new();
     let mut labels = BTreeSet::new();
     let mut inner = BTreeSet::new();
@@ -1369,7 +1537,12 @@ fn emit(o: &Options, versions: &[(&str, Version)], within: Option<&str>, out: &m
     let mut known: HashMap<(String, String), String> = HashMap::new();
     for (version, v) in versions {
         let _ = write!(out, "\nnamespace {version}\n");
-        let n = |b: &Block| if b.rounds { " (n : Nat)" } else { "" };
+        let params = |rounds, guarded| match (rounds, guarded) {
+            (true, true) => " (n : Nat) (active' : Ctx → Mem → Bool)",
+            (false, true) => " (active' : Ctx → Mem → Bool)",
+            (true, false) => " (n : Nat)",
+            (false, false) => "",
+        };
         if o.from.is_none() {
             let args: String = v
                 .arguments
@@ -1379,7 +1552,7 @@ fn emit(o: &Options, versions: &[(&str, Version)], within: Option<&str>, out: &m
             let _ = write!(
                 out,
                 "\ndef entry{} (c : Ctx) (m : Mem){args} : Step L R :=\n  let r : R := {{}}\n{}",
-                n(&v.entry),
+                params(v.entry.rounds, v.entry.guarded),
                 trim(&render(&v.entry, &fields, true))
             );
         }
@@ -1393,17 +1566,22 @@ fn emit(o: &Options, versions: &[(&str, Version)], within: Option<&str>, out: &m
             let name = known
                 .entry((l.clone(), code))
                 .or_insert_with_key(|(l, code)| {
-                    let _ = write!(out, "\ndef {l}{} (s : St R) : Step L R :=\n{code}", n(b));
+                    let _ = write!(
+                        out,
+                        "\ndef {l}{} (s : St R) : Step L R :=\n{code}",
+                        params(b.rounds, b.guarded)
+                    );
                     format!("{version}.{l}")
                 });
             let given = if b.rounds { " n" } else { "" };
-            let _ = writeln!(arms, "  | .{l}, s => {name}{given} s");
+            let active = if b.guarded { " active'" } else { "" };
+            let _ = writeln!(arms, "  | .{l}, s => {name}{given}{active} s");
         }
         let rounds = v.blocks.values().any(|b| b.rounds);
         let _ = write!(
             out,
             "\ndef step{} : L → St R → Step L R\n{}\nend {version}\n",
-            if rounds { " (n : Nat)" } else { "" },
+            params(rounds, wrapper && *version == "New"),
             if arms.is_empty() {
                 "  | l, _ => nomatch l\n"
             } else {
@@ -1415,4 +1593,228 @@ fn emit(o: &Options, versions: &[(&str, Version)], within: Option<&str>, out: &m
         let _ = write!(out, "\nend {name}\n");
     }
     Ok(())
+}
+
+// Only a final call of the copy can share the wrapper's returns and unwind edges.
+fn wrapped(
+    nodes: Vec<Node>,
+    symbol: &str,
+    address: u64,
+    dispatch: &str,
+    worker: bool,
+) -> R<Vec<Node>> {
+    use crate::lift::LOAD_BASE;
+
+    fn bind(n: &mut Node, game: &str, targets: &mut HashMap<&str, (String, bool, bool)>) -> R {
+        if n.kind == "CallExpr"
+            && let [f, c] = &mut n.inner[..]
+        {
+            if f.cast_kind == "LValueToRValue"
+                && f.one()?
+                    .referenced_decl
+                    .as_ref()
+                    .is_some_and(|d| d.id == game)
+            {
+                ensure!(c.is_c(), "another context for the original");
+                f.cast_kind = "NoOp".to_owned();
+                return Ok(());
+            }
+            if f.cast_kind == "FunctionToPointerDecay"
+                && let [r] = &mut f.inner[..]
+                && let Some(d) = &mut r.referenced_decl
+                && d.name == "call"
+            {
+                ensure!(c.is_c(), "another context for a copy");
+                let (name, guarded, used) =
+                    targets.get_mut(&d.id[..]).context("unknown copy call")?;
+                d.name.clone_from(name);
+                n.guarded = *guarded;
+                *used = true;
+                return Ok(());
+            }
+        }
+        if n.kind == "CallExpr"
+            && let [f, c, a] = &n.inner[..]
+            && f.bare().names("guest_call")
+        {
+            ensure!(
+                c.is_c() && a.cast_kind == "LValueToRValue" && a.one()?.kind == "DeclRefExpr",
+                "expected an indirect guest call"
+            );
+        }
+        if let Some(d) = &n.referenced_decl {
+            ensure!(
+                d.id != game && d.name != "call",
+                "escaped wrapper argument or copy"
+            );
+            ensure!(
+                self::address(&d.name).is_none(),
+                "copy bypasses a helper for {}",
+                d.name
+            );
+        }
+        for child in &mut n.inner {
+            bind(child, game, targets)?;
+        }
+        Ok(())
+    }
+
+    let text = Text::new(&nodes)?;
+    let name = format!("wrap_{symbol}");
+    let mut gate = text.function(&name)?.clone();
+    let [ctx, game, body] = &mut gate.inner[..] else {
+        bail!("wrapper signature")
+    };
+    ensure!(
+        ctx.is_context()
+            && game.name == "game"
+            && game.ty.qual_type == "Fn *"
+            && body.kind == "CompoundStmt",
+        "wrapper parameters"
+    );
+    let last = body.inner.pop().context("empty wrapper")?;
+    let copy = text.body_of(&last).context("no final copy")?;
+    ensure!(
+        last.kind == "CallExpr" && last.callee()? == "call" && last.two()?.1.is_c(),
+        "expected call to copy"
+    );
+    let addr = |f: &Node| {
+        f.inner
+            .first()
+            .filter(|t| t.kind == "TemplateArgument")
+            .and_then(|t| t.value.as_u64())
+    };
+    ensure!(
+        addr(copy) == address.checked_add(LOAD_BASE) && addr(copy).is_some(),
+        "wrong copy"
+    );
+    let mut targets = HashMap::new();
+    for f in text
+        .functions
+        .iter()
+        .filter(|f| f.name == "call" && f.id != copy.id)
+    {
+        let Some(a) = addr(f) else { continue };
+        let name = format!(
+            "f_{:x}",
+            a.checked_sub(LOAD_BASE)
+                .context("copy target below image")?
+        );
+        let stmts = &f.body().context("copy helper")?.inner[..];
+        let (guarded, stmt) = match stmts {
+            [guard, s]
+                if guard.kind == "CallExpr"
+                    && guard.inner.len() == 1
+                    && guard.callee()? == "lean_border" =>
+            {
+                (true, s.bare())
+            }
+            [s] => (false, s.bare()),
+            _ => bail!("unexpected copy helper"),
+        };
+        let direct = stmt.kind == "ReturnStmt";
+        ensure!(
+            direct != dispatch.contains(&format!("] = {{{a:#x}, ")),
+            "wrong copy dispatch for {name}"
+        );
+        ensure!(
+            guarded == (worker && direct),
+            "wrong copy border for {name}"
+        );
+        if direct {
+            let tail = stmt.one()?;
+            ensure!(
+                tail.kind == "CallExpr" && tail.callee()? == name && tail.two()?.1.is_c(),
+                "wrong direct copy target"
+            );
+        } else {
+            let [_, c, arg] = &stmt.inner[..] else {
+                bail!("guest call arguments")
+            };
+            ensure!(
+                stmt.kind == "CallExpr"
+                    && stmt.callee()? == "guest_call"
+                    && c.is_c()
+                    && arg.kind == "SubstNonTypeTemplateParmExpr"
+                    && arg.two()?.1.kind == "IntegerLiteral"
+                    && arg
+                        .two()?
+                        .1
+                        .value
+                        .as_str()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        == Some(a),
+                "wrong guest copy target"
+            );
+        }
+        targets.insert(&f.id[..], (name, guarded, false));
+    }
+    body.inner.push(copy.body().context("copy body")?.clone());
+    bind(body, &game.id, &mut targets)?;
+    ensure!(
+        targets.values().all(|(_, _, used)| *used),
+        "unused copy helper"
+    );
+    gate.inner.remove(1);
+    gate.name = format!("f_{address:x}");
+    let mut functions = vec![gate];
+    for &helper in &text.functions {
+        if helper.name != name && helper.name != "call" {
+            ensure!(
+                !helper.inner.iter().any(Node::is_context),
+                "another context helper in wrapper"
+            );
+            functions.push(helper.clone());
+        }
+    }
+    Ok(functions)
+}
+
+pub fn wrapped_lean(
+    o: &Options,
+    symbol: &str,
+    entry: u64,
+    old: &str,
+    new: &str,
+    dispatch: &str,
+) -> R<String> {
+    let address = entry
+        .checked_add(crate::lift::LOAD_BASE)
+        .context("wrapper address")?;
+    let near = dispatch_bitmap(dispatch)?;
+    if let Some(near) = near {
+        let slot = format!("] = {{{address:#x}, 0, w_{entry:x}}},");
+        let row = dispatch
+            .lines()
+            .find_map(|line| line.strip_prefix('[')?.strip_suffix(&slot))
+            .context("missing wrapper dispatch")?
+            .parse::<usize>()?;
+        let bits = near
+            .split(',')
+            .nth(row / 8)
+            .context("missing wrapper bit")?
+            .parse::<u8>()?;
+        ensure!(
+            bits & (1 << (row % 8)) == 0,
+            "wrapper reachable with an active worker"
+        );
+    }
+    let read = |bits| {
+        translate(
+            o,
+            &[&format!("f_{entry:x}")],
+            old,
+            Some(new),
+            Subject::Wrapper {
+                symbol,
+                entry,
+                bits,
+                dispatch,
+                worker: near.is_some(),
+            },
+        )
+    };
+    let wide = read(64)?;
+    ensure!(read(32)? == wide, "different wrapper on wasm32");
+    Ok(wide)
 }

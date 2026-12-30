@@ -53,12 +53,20 @@ addToLibrary({
   },
 
   fork_ask__sig: 'vpi',
-  fork_ask__deps: ['$forks'],
+  fork_ask__deps: ['$forks', 'emscripten_unwind_to_js_event_loop'],
   fork_ask: (state, last) => {
     const word = new Int32Array(forks.parent.buffer, state, 1);
-    Atomics.store(word, 0, 1);
-    Atomics.notify(word, 0);
-    while (!last && Atomics.load(word, 0) == 1) Atomics.wait(word, 0, 1);
+    const publish = () => {
+      Atomics.store(word, 0, 1);
+      Atomics.notify(word, 0);
+    };
+    if (last) {
+      // Let the child leave Wasm before the parent terminates its worker.
+      queueMicrotask(publish);
+      _emscripten_unwind_to_js_event_loop();
+    }
+    publish();
+    while (Atomics.load(word, 0) == 1) Atomics.wait(word, 0, 1);
   },
 
   $forkWatch: (worker, copied, fail) => {

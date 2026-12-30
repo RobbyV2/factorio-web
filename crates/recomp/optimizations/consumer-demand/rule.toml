@@ -1,0 +1,12 @@
+tags = ["proven", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "game-update", "fewer-instructions"]
+
+[functions]
+_ZN18ElectricSubNetwork9getDemandERNS_19EnergySourceMappingE = "8fed34eff9a62645356011d7f997acc362370cecfffe8942bda52f2a600b8163"
+
+[[edit]]
+at = 0x14c
+insert = "demand.h"
+
+[[edit]]
+at = 0x2d8
+insert = "limited.h"

@@ -55,3 +55,14 @@ for (const copier of [context.forks.copier, null]) {
   assert.deepEqual(saved.subarray(slice, 2 * slice), live.subarray(slice, 2 * slice));
   assert.deepEqual(saved.subarray(3 * slice), live.subarray(3 * slice));
 }
+
+const done = new Int32Array(memory().buffer, 32, 1);
+const unwind = new Error('unwind');
+context.forks.parent = { buffer: done.buffer };
+context.queueMicrotask = queueMicrotask;
+context._emscripten_unwind_to_js_event_loop = () => { throw unwind; };
+const waiting = Atomics.waitAsync(done, 0, 0, 2000);
+assert.throws(() => context.fork_ask(done.byteOffset, 1), e => e === unwind);
+assert.equal(Atomics.load(done, 0), 0);
+assert.equal(await waiting.value, 'ok');
+assert.equal(Atomics.load(done, 0), 1);

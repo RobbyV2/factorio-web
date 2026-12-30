@@ -1,4 +1,4 @@
-#include "../../optimizations/2.1.25/belt-queues/belts.cpp"
+#include "../../optimizations/belt-queues/belts.cpp"
 
 namespace {
 u64 group[40][9], list[40], manager[25], output[24][7];

@@ -1,0 +1,10 @@
+tags = ["proven-in-part", "tested-byte-for-byte", "tested-by-checksum", "tested-by-planted-mistakes", "game-update", "skips-work"]
+
+[functions]
+_ZN24AutomatedTrainController18requestToOpenGatesEdR8TrainEnd7ForceID = "08eff8c49bac393071a494f5c4950b041bba37ae9f7544d330cfc77d8981b47a"
+_ZN4Rail18requestToOpenGatesE7ForceID = "1e01e198fddd876adb44695b556ded9e625a2337566d0008a859a77419accfd5"
+
+[[edit]]
+function = "_ZN24AutomatedTrainController18requestToOpenGatesEdR8TrainEnd7ForceID"
+at = 0x60
+insert = "gates.h"
